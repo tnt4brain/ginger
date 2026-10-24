@@ -16,6 +16,18 @@
         <Filename Value="GingerLexer.pas"/>
         <UnitName Value="GingerLexer"/>
       </Item>
+      <Item>
+        <Filename Value="GingerExprLexer.pas"/>
+        <UnitName Value="GingerExprLexer"/>
+      </Item>
+      <Item>
+        <Filename Value="GingerAst.pas"/>
+        <UnitName Value="GingerAst"/>
+      </Item>
+      <Item>
+        <Filename Value="GingerParser.pas"/>
+        <UnitName Value="GingerParser"/>
+      </Item>
     </Files>
     <RequiredPkgs>
       <Item>

@@ -3,7 +3,7 @@ program GingerTests;
 {$mode objfpc}{$H+}
 
 uses
-  consoletestrunner, TestGingerLexer;
+  consoletestrunner, TestGingerLexer, TestGingerExprLexer, TestGingerParser;
 
 var
   Application: TTestRunner;

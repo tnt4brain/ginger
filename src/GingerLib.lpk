@@ -36,6 +36,26 @@
         <Filename Value="GingerTemplateParser.pas"/>
         <UnitName Value="GingerTemplateParser"/>
       </Item>
+      <Item>
+        <Filename Value="GingerValue.pas"/>
+        <UnitName Value="GingerValue"/>
+      </Item>
+      <Item>
+        <Filename Value="GingerContext.pas"/>
+        <UnitName Value="GingerContext"/>
+      </Item>
+      <Item>
+        <Filename Value="GingerFilters.pas"/>
+        <UnitName Value="GingerFilters"/>
+      </Item>
+      <Item>
+        <Filename Value="GingerEval.pas"/>
+        <UnitName Value="GingerEval"/>
+      </Item>
+      <Item>
+        <Filename Value="GingerRender.pas"/>
+        <UnitName Value="GingerRender"/>
+      </Item>
     </Files>
     <RequiredPkgs>
       <Item>

@@ -579,7 +579,13 @@ begin
         if HasArg then
         begin
           if CurIsName('is') then
+          begin
+            // Test already owns the node it wraps (Test.Node = the old
+            // Result); freeing Test cascades to free that before raising,
+            // since nothing else holds a reference to either.
+            Test.Free;
             Fail('you cannot chain multiple tests with "is"');
+          end;
           ArgNode := ParsePrimary;
           ArgNode := ParsePostfix(ArgNode);
           Test.Args.Positional := [ArgNode];

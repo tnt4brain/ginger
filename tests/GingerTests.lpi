@@ -28,9 +28,6 @@
         <PackageName Value="fpcunittestrunner"/>
       </Item>
       <Item>
-        <PackageName Value="LCL"/>
-      </Item>
-      <Item>
         <PackageName Value="FCL"/>
       </Item>
     </RequiredPackages>
@@ -49,6 +46,14 @@
       </Unit>
       <Unit>
         <Filename Value="TestGingerParser.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="TestGingerEval.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="TestGingerRender.pas"/>
         <IsPartOfProject Value="True"/>
       </Unit>
     </Units>
@@ -70,6 +75,9 @@
         </Win32>
       </Options>
     </Linking>
+    <Other>
+      <CustomOptions Value="-gh"/>
+    </Other>
   </CompilerOptions>
   <Debugging>
     <Exceptions>

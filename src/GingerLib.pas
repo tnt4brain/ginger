@@ -9,7 +9,8 @@ interface
 
 uses
   GingerLexer, GingerExprLexer, GingerAst, GingerParser, GingerTemplateAst, 
-  GingerTemplateParser;
+  GingerTemplateParser, GingerValue, GingerContext, GingerFilters, GingerEval, 
+  GingerRender;
 
 implementation
 

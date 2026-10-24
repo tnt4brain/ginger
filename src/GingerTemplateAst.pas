@@ -39,6 +39,11 @@ type
   end;
   TGingerIfBranchArray = array of TGingerIfBranch;
 
+  // Frees branches built so far when an "if" fails to parse completely
+  // (e.g. missing {% endif %}), before a TGingerTplIf exists to own them.
+  procedure FreeIfBranches(var Branches: TGingerIfBranchArray);
+
+type
   // {% if %} ... {% elif %} ... {% else %} ... {% endif %}
   TGingerTplIf = class(TGingerTplNode)
   public
@@ -80,6 +85,20 @@ begin
     if I > 0 then Result := Result + ' ';
     Result := Result + Nodes[I].ToSExpr;
   end;
+end;
+
+procedure FreeIfBranches(var Branches: TGingerIfBranchArray);
+var
+  I: Integer;
+begin
+  // Indexed, not "for Branch in Branches" -- FreeTplNodes takes its array
+  // by var, which a for-in loop variable can't be passed as.
+  for I := 0 to High(Branches) do
+  begin
+    Branches[I].Cond.Free;
+    FreeTplNodes(Branches[I].Body);
+  end;
+  Branches := nil;
 end;
 
 { TGingerTplText }

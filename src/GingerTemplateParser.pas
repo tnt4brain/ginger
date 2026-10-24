@@ -124,49 +124,57 @@ var
 
 begin
   Nodes := [];
-  while True do
-  begin
-    if Cur.Kind = tkEOF then
+  try
+    while True do
     begin
-      StopKeyword := '';
-      if Length(EndKeywords) > 0 then
-        Fail('unexpected end of template, expected {% ' + EndKeywords[High(EndKeywords)] + ' %}');
-      Break;
-    end;
+      if Cur.Kind = tkEOF then
+      begin
+        StopKeyword := '';
+        if Length(EndKeywords) > 0 then
+          Fail('unexpected end of template, expected {% ' + EndKeywords[High(EndKeywords)] + ' %}');
+        Break;
+      end;
 
-    case Cur.Kind of
-      tkText:
-        begin
-          TextNode := TGingerTplText.Create;
-          TextNode.Text := Cur.Value;
-          Append(TextNode);
-          Advance;
-        end;
-      tkOutput:
-        begin
-          OutputNode := TGingerTplOutput.Create;
-          OutputNode.Expr := GingerParseExpr(Cur.Value);
-          Append(OutputNode);
-          Advance;
-        end;
-      tkStatement:
-        begin
-          Keyword := FirstWord(Cur.Value);
-          if TextIsOneOf(Keyword, EndKeywords) then
+      case Cur.Kind of
+        tkText:
           begin
-            StopKeyword := Keyword;
-            Exit(Nodes);
-          end
-          else if Keyword = 'if' then
-            Append(ParseIf)
-          else if Keyword = 'for' then
-            Append(ParseFor)
-          else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor']) then
-            Fail('unexpected {% ' + Keyword + ' %}, no matching opening tag')
-          else
-            Fail('unknown tag {% ' + Keyword + ' %}');
-        end;
+            TextNode := TGingerTplText.Create;
+            TextNode.Text := Cur.Value;
+            Append(TextNode);
+            Advance;
+          end;
+        tkOutput:
+          begin
+            OutputNode := TGingerTplOutput.Create;
+            OutputNode.Expr := GingerParseExpr(Cur.Value);
+            Append(OutputNode);
+            Advance;
+          end;
+        tkStatement:
+          begin
+            Keyword := FirstWord(Cur.Value);
+            if TextIsOneOf(Keyword, EndKeywords) then
+            begin
+              StopKeyword := Keyword;
+              Exit(Nodes);
+            end
+            else if Keyword = 'if' then
+              Append(ParseIf)
+            else if Keyword = 'for' then
+              Append(ParseFor)
+            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor']) then
+              Fail('unexpected {% ' + Keyword + ' %}, no matching opening tag')
+            else
+              Fail('unknown tag {% ' + Keyword + ' %}');
+          end;
+      end;
     end;
+  except
+    // A malformed template (unclosed if/for, stray endif/endfor, a bad
+    // expression) raises partway through; whatever this level already
+    // built into Nodes would otherwise leak since nothing else owns it.
+    FreeTplNodes(Nodes);
+    raise;
   end;
   Result := Nodes;
 end;
@@ -179,34 +187,47 @@ var
   StopKW: string;
 begin
   Branches := [];
+  Branch.Cond := nil;
 
-  Branch.Cond := GingerParseExpr(RestAfterFirstWord(Cur.Value));
-  Advance;
-  Branch.Body := ParseBody(['elif', 'else', 'endif'], StopKW);
-  SetLength(Branches, Length(Branches) + 1);
-  Branches[High(Branches)] := Branch;
-
-  while StopKW = 'elif' do
-  begin
+  try
     Branch.Cond := GingerParseExpr(RestAfterFirstWord(Cur.Value));
     Advance;
     Branch.Body := ParseBody(['elif', 'else', 'endif'], StopKW);
     SetLength(Branches, Length(Branches) + 1);
     Branches[High(Branches)] := Branch;
-  end;
+    Branch.Cond := nil; // ownership moved into Branches; don't double-free below
 
-  if StopKW = 'else' then
-  begin
-    Advance;
-    Branch.Cond := nil;
-    Branch.Body := ParseBody(['endif'], StopKW);
-    SetLength(Branches, Length(Branches) + 1);
-    Branches[High(Branches)] := Branch;
-  end;
+    while StopKW = 'elif' do
+    begin
+      Branch.Cond := GingerParseExpr(RestAfterFirstWord(Cur.Value));
+      Advance;
+      Branch.Body := ParseBody(['elif', 'else', 'endif'], StopKW);
+      SetLength(Branches, Length(Branches) + 1);
+      Branches[High(Branches)] := Branch;
+      Branch.Cond := nil;
+    end;
 
-  // ParseBody only returns with StopKeyword in the end-keyword set it was
-  // given, so StopKW = 'endif' is guaranteed here.
-  Advance; // consume "endif"
+    if StopKW = 'else' then
+    begin
+      Advance;
+      Branch.Cond := nil;
+      Branch.Body := ParseBody(['endif'], StopKW);
+      SetLength(Branches, Length(Branches) + 1);
+      Branches[High(Branches)] := Branch;
+    end;
+
+    // ParseBody only returns with StopKeyword in the end-keyword set it was
+    // given, so StopKW = 'endif' is guaranteed here.
+    Advance; // consume "endif"
+  except
+    // Branch.Cond is only non-nil here if it was parsed but not yet moved
+    // into Branches (the exception hit before that line); Branches itself
+    // may already hold earlier, fully-parsed branches that also need
+    // freeing, since no TGingerTplIf exists yet to own them.
+    Branch.Cond.Free;
+    FreeIfBranches(Branches);
+    raise;
+  end;
 
   Node := TGingerTplIf.Create;
   Node.Branches := Branches;
@@ -239,21 +260,30 @@ begin
 
   IterableTokens := Copy(HeaderTokens, InIdx + 1, Length(HeaderTokens) - (InIdx + 1));
   Node := TGingerTplFor.Create;
-  Node.VarName := VarName;
-  Node.Iterable := GingerParseExprTokens(IterableTokens);
+  try
+    Node.VarName := VarName;
+    Node.Iterable := GingerParseExprTokens(IterableTokens);
 
-  Body := ParseBody(['else', 'endfor'], StopKW);
-  if StopKW = 'else' then
-  begin
-    Advance;
-    ElseBody := ParseBody(['endfor'], StopKW);
-  end
-  else
-    ElseBody := [];
-  Advance; // consume "endfor"
+    Body := ParseBody(['else', 'endfor'], StopKW);
+    if StopKW = 'else' then
+    begin
+      Advance;
+      ElseBody := ParseBody(['endfor'], StopKW);
+    end
+    else
+      ElseBody := [];
+    Advance; // consume "endfor"
 
-  Node.Body := Body;
-  Node.ElseBody := ElseBody;
+    Node.Body := Body;
+    Node.ElseBody := ElseBody;
+  except
+    // Node already owns whatever of Iterable/Body/ElseBody got assigned
+    // before the exception (the rest stays nil); its destructor frees
+    // exactly that, so a single Free is enough -- no TGingerTplFor exists
+    // in Nodes yet for anything else to clean this up.
+    Node.Free;
+    raise;
+  end;
   Result := Node;
 end;
 

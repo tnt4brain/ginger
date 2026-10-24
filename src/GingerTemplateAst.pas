@@ -64,6 +64,27 @@ type
     function ToSExpr: string; override;
   end;
 
+  // {% set VarName = Expr %}               (Body empty, Expr assigned)
+  // {% set VarName %} Body {% endset %}    (Expr nil, Body the rendered source)
+  TGingerTplSet = class(TGingerTplNode)
+  public
+    VarName: string;
+    Expr: TGingerNode;
+    Body: TGingerTplNodeArray;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
+  // {% with Names[0]=Exprs[0], Names[1]=Exprs[1], ... %} Body {% endwith %}
+  TGingerTplWith = class(TGingerTplNode)
+  public
+    Names: array of string;
+    Exprs: TGingerNodeArray;
+    Body: TGingerTplNodeArray;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
 implementation
 
 procedure FreeTplNodes(var Nodes: TGingerTplNodeArray);
@@ -164,6 +185,46 @@ function TGingerTplFor.ToSExpr: string;
 begin
   Result := '(for ' + VarName + ' ' + DumpNode(Iterable) + ' (' +
     DumpTplNodes(Body) + ') (' + DumpTplNodes(ElseBody) + '))';
+end;
+
+{ TGingerTplSet }
+
+destructor TGingerTplSet.Destroy;
+begin
+  Expr.Free;
+  FreeTplNodes(Body);
+  inherited Destroy;
+end;
+
+function TGingerTplSet.ToSExpr: string;
+begin
+  if Assigned(Expr) then
+    Result := '(set ' + VarName + ' ' + DumpNode(Expr) + ')'
+  else
+    Result := '(set ' + VarName + ' (' + DumpTplNodes(Body) + '))';
+end;
+
+{ TGingerTplWith }
+
+destructor TGingerTplWith.Destroy;
+begin
+  FreeNodes(Exprs);
+  FreeTplNodes(Body);
+  inherited Destroy;
+end;
+
+function TGingerTplWith.ToSExpr: string;
+var
+  I: Integer;
+  S: string;
+begin
+  S := '';
+  for I := 0 to High(Names) do
+  begin
+    if I > 0 then S := S + ' ';
+    S := S + '(' + Names[I] + ' ' + DumpNode(Exprs[I]) + ')';
+  end;
+  Result := '(with (' + S + ') (' + DumpTplNodes(Body) + '))';
 end;
 
 end.

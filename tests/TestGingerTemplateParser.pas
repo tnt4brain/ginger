@@ -24,6 +24,12 @@ type
     procedure TestSimpleFor;
     // TestForLoop.test_else
     procedure TestForElse;
+    // TestSet.test_normal
+    procedure TestInlineSet;
+    // TestSet.test_block
+    procedure TestBlockSet;
+    // TestWith.test_with
+    procedure TestSimpleWith;
     procedure TestPlainTextAndOutputMixedIn;
     procedure TestUnclosedIfIsAnError;
     procedure TestStrayEndforIsAnError;
@@ -102,6 +108,51 @@ begin
   try
     AssertEquals(1, Length(Nodes));
     AssertEquals('(for item (name seq) ((text XXX)) ((text ...)))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestInlineSet;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% set foo = 1 %}
+  Nodes := GingerParseTemplate('{% set foo = 1 %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(set foo (int 1))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestBlockSet;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% set foo %}42{% endset %}
+  Nodes := GingerParseTemplate('{% set foo %}42{% endset %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(set foo ((text 42)))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestSimpleWith;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% with a=42, b=23 %}{{ a }} = {{ b }}{% endwith %}
+  Nodes := GingerParseTemplate('{% with a=42, b=23 %}{{ a }} = {{ b }}{% endwith %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals(
+      '(with ((a (int 42)) (b (int 23))) ' +
+      '((output (name a)) (text  = ) (output (name b))))',
+      Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);
   end;

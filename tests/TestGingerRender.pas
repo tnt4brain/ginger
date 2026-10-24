@@ -30,6 +30,17 @@ type
     procedure TestIfComplete;             // TestIfCondition.test_complete
     procedure TestMixedTextAndOutput;
     procedure TestTrailingNewlineStripped;
+    // TestSet.test_normal
+    procedure TestSetNormal;
+    // TestSet.test_block
+    procedure TestSetBlock;
+    // Set inside "if" leaks out (no new scope); set inside "for" does not.
+    procedure TestSetLeaksFromIf;
+    procedure TestSetDoesNotLeakFromFor;
+    // TestWith.test_with
+    procedure TestWith;
+    // TestWith.test_with_argument_scoping
+    procedure TestWithArgumentScoping;
   end;
 
 implementation
@@ -124,6 +135,43 @@ procedure TTestGingerRender.TestTrailingNewlineStripped;
 begin
   // Jinja's default keep_trailing_newline=False.
   AssertEquals('x', RenderOf('x' + #10));
+end;
+
+procedure TTestGingerRender.TestSetNormal;
+begin
+  AssertEquals('1', RenderOf('{% set foo = 1 %}{{ foo }}'));
+end;
+
+procedure TTestGingerRender.TestSetBlock;
+begin
+  AssertEquals('42', RenderOf('{% set foo %}42{% endset %}{{ foo }}'));
+end;
+
+procedure TTestGingerRender.TestSetLeaksFromIf;
+begin
+  // "if" introduces no new scope: the set is visible after endif.
+  AssertEquals('1', RenderOf('{% if true %}{% set x = 1 %}{% endif %}{{ x }}'));
+end;
+
+procedure TTestGingerRender.TestSetDoesNotLeakFromFor;
+begin
+  // "for" introduces a scope: the set does not survive past endfor.
+  Ctx.SetVar('seq', GingerList([GingerInt(1)]));
+  AssertEquals('', RenderOf('{% for i in seq %}{% set x = 1 %}{% endfor %}{{ x }}'));
+end;
+
+procedure TTestGingerRender.TestWith;
+begin
+  AssertEquals('42 = 23', RenderOf('{% with a=42, b=23 %}{{ a }} = {{ b }}{% endwith %}'));
+  // The bindings do not survive past endwith.
+  AssertEquals(' = ', RenderOf('{% with a=42, b=23 %}{% endwith %}{{ a }} = {{ b }}'));
+end;
+
+procedure TTestGingerRender.TestWithArgumentScoping;
+begin
+  Ctx.SetVar('e', GingerStr('E'));
+  AssertEquals('1 = 2 = 2 = E = 5', RenderOf(
+    '{% with a=1, b=2, c=b, d=e, e=5 %}{{ a }} = {{ b }} = {{ c }} = {{ d }} = {{ e }}{% endwith %}'));
 end;
 
 initialization

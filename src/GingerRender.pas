@@ -74,6 +74,24 @@ begin
         end;
         Ctx.PopFrame;
       end;
+    end
+    else if Node is TGingerTplSet then
+    begin
+      if Assigned(TGingerTplSet(Node).Expr) then
+        Ctx.SetVar(TGingerTplSet(Node).VarName,
+          GingerEvalExpr(TGingerTplSet(Node).Expr, Ctx))
+      else
+        Ctx.SetVar(TGingerTplSet(Node).VarName,
+          GingerStr(RenderBody(TGingerTplSet(Node).Body, Ctx)));
+    end
+    else if Node is TGingerTplWith then
+    begin
+      Ctx.PushFrame;
+      for J := 0 to High(TGingerTplWith(Node).Names) do
+        Ctx.SetVar(TGingerTplWith(Node).Names[J],
+          GingerEvalExpr(TGingerTplWith(Node).Exprs[J], Ctx));
+      Result := Result + RenderBody(TGingerTplWith(Node).Body, Ctx);
+      Ctx.PopFrame;
     end;
   end;
 end;

@@ -11,8 +11,9 @@ type
   EGingerTemplateParseError = class(Exception);
 
 // Parses a full template source into a flat top-level node list (the
-// implicit root "body"). {% if/elif/else/endif %} and
-// {% for ... in ... / else / endfor %} are recognized; any other
+// implicit root "body"). {% if/elif/else/endif %}, {% for ... in ... /
+// else / endfor %}, {% set name = expr %} / {% set name %}...{% endset %},
+// and {% with name=expr, ... %}...{% endwith %} are recognized; any other
 // {% ... %} keyword is a parse error (not yet implemented).
 function GingerParseTemplate(const Source: string): TGingerTplNodeArray;
 
@@ -79,6 +80,8 @@ type
 
     function ParseIf: TGingerTplNode;
     function ParseFor: TGingerTplNode;
+    function ParseSet: TGingerTplNode;
+    function ParseWith: TGingerTplNode;
   public
     constructor Create(const ATokens: TGingerTokenArray);
     // Consumes nodes up to (not including) a tkStatement whose first word is
@@ -92,6 +95,53 @@ begin
   inherited Create;
   Tokens := ATokens;
   Pos := 0;
+end;
+
+type
+  TGingerExprTokenArrayArray = array of TGingerExprTokenArray;
+
+// Splits Tokens (as returned by GingerLexExpr, so ending in etkEOF) on
+// top-level commas (bracket depth 0) into segments, each still ending with
+// its own synthetic EOF so GingerParseExprTokens can be called on a slice
+// directly. An empty Tokens (just EOF) yields no segments.
+function SplitTopLevelCommas(const Tokens: TGingerExprTokenArray): TGingerExprTokenArrayArray;
+var
+  Segments: TGingerExprTokenArrayArray;
+  SegStart, Depth, I: Integer;
+  Eof: TGingerExprToken;
+
+  procedure Flush(EndIdx: Integer);
+  var
+    Seg: TGingerExprTokenArray;
+  begin
+    Seg := Copy(Tokens, SegStart, EndIdx - SegStart);
+    SetLength(Seg, Length(Seg) + 1);
+    Seg[High(Seg)] := Eof;
+    SetLength(Segments, Length(Segments) + 1);
+    Segments[High(Segments)] := Seg;
+  end;
+
+begin
+  Eof := Tokens[High(Tokens)]; // etkEOF
+  Segments := [];
+  if High(Tokens) = 0 then Exit(Segments); // just EOF: no segments
+  Depth := 0;
+  SegStart := 0;
+  for I := 0 to High(Tokens) - 1 do
+  begin
+    if Tokens[I].Kind = etkOp then
+    begin
+      if TextIsOneOf(Tokens[I].Text, ['(', '[', '{']) then Inc(Depth)
+      else if TextIsOneOf(Tokens[I].Text, [')', ']', '}']) then Dec(Depth)
+      else if (Depth = 0) and (Tokens[I].Text = ',') then
+      begin
+        Flush(I);
+        SegStart := I + 1;
+      end;
+    end;
+  end;
+  Flush(High(Tokens));
+  Result := Segments;
 end;
 
 function TTplParser.Cur: TGingerToken;
@@ -162,7 +212,11 @@ begin
               Append(ParseIf)
             else if Keyword = 'for' then
               Append(ParseFor)
-            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor']) then
+            else if Keyword = 'set' then
+              Append(ParseSet)
+            else if Keyword = 'with' then
+              Append(ParseWith)
+            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith']) then
               Fail('unexpected {% ' + Keyword + ' %}, no matching opening tag')
             else
               Fail('unknown tag {% ' + Keyword + ' %}');
@@ -281,6 +335,82 @@ begin
     // before the exception (the rest stays nil); its destructor frees
     // exactly that, so a single Free is enough -- no TGingerTplFor exists
     // in Nodes yet for anything else to clean this up.
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
+function TTplParser.ParseSet: TGingerTplNode;
+var
+  Node: TGingerTplSet;
+  HeaderTokens, ExprTokens: TGingerExprTokenArray;
+  StopKW: string;
+begin
+  HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
+  if (High(HeaderTokens) < 1) or (HeaderTokens[0].Kind <> etkName) then
+    Fail('expected a name after "set"');
+
+  Node := TGingerTplSet.Create;
+  try
+    Node.VarName := HeaderTokens[0].Text;
+
+    if HeaderTokens[1].Kind = etkEOF then
+    begin
+      // {% set name %} Body {% endset %} -- block form
+      Advance;
+      Node.Body := ParseBody(['endset'], StopKW);
+      Advance; // consume "endset"
+    end
+    else
+    begin
+      // {% set name = expr %} -- inline form
+      if (HeaderTokens[1].Kind <> etkOp) or (HeaderTokens[1].Text <> '=') then
+        Fail('expected "=" after the name in "set"');
+      ExprTokens := Copy(HeaderTokens, 2, Length(HeaderTokens) - 2);
+      Node.Expr := GingerParseExprTokens(ExprTokens);
+      Advance; // consume the "set" statement; no end tag in this form
+    end;
+  except
+    // Node already owns whatever of Expr/Body got assigned before the
+    // exception; its destructor frees exactly that.
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
+function TTplParser.ParseWith: TGingerTplNode;
+var
+  Node: TGingerTplWith;
+  HeaderTokens: TGingerExprTokenArray;
+  Segments: TGingerExprTokenArrayArray;
+  SegTokens: TGingerExprTokenArray;
+  I: Integer;
+  StopKW: string;
+begin
+  HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
+  Advance;
+
+  Node := TGingerTplWith.Create;
+  try
+    Segments := SplitTopLevelCommas(HeaderTokens);
+    for I := 0 to High(Segments) do
+    begin
+      SegTokens := Segments[I];
+      if (High(SegTokens) < 1) or (SegTokens[0].Kind <> etkName) or
+         (SegTokens[1].Kind <> etkOp) or (SegTokens[1].Text <> '=') then
+        Fail('expected "name = expr" in "with"');
+      SetLength(Node.Names, Length(Node.Names) + 1);
+      Node.Names[High(Node.Names)] := SegTokens[0].Text;
+      SetLength(Node.Exprs, Length(Node.Exprs) + 1);
+      Node.Exprs[High(Node.Exprs)] :=
+        GingerParseExprTokens(Copy(SegTokens, 2, Length(SegTokens) - 2));
+    end;
+
+    Node.Body := ParseBody(['endwith'], StopKW);
+    Advance; // consume "endwith"
+  except
     Node.Free;
     raise;
   end;

@@ -1,0 +1,150 @@
+unit GingerTemplateAst;
+
+{$mode objfpc}{$H+}
+
+interface
+
+uses
+  SysUtils, GingerAst;
+
+type
+  TGingerTplNode = class abstract
+  public
+    function ToSExpr: string; virtual; abstract;
+  end;
+
+  TGingerTplNodeArray = array of TGingerTplNode;
+
+  procedure FreeTplNodes(var Nodes: TGingerTplNodeArray);
+  function DumpTplNodes(const Nodes: TGingerTplNodeArray): string;
+
+type
+  TGingerTplText = class(TGingerTplNode)
+  public
+    Text: string;
+    function ToSExpr: string; override;
+  end;
+
+  // {{ Expr }}
+  TGingerTplOutput = class(TGingerTplNode)
+  public
+    Expr: TGingerNode;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
+  TGingerIfBranch = record
+    Cond: TGingerNode;  // nil for the final "else" branch
+    Body: TGingerTplNodeArray;
+  end;
+  TGingerIfBranchArray = array of TGingerIfBranch;
+
+  // {% if %} ... {% elif %} ... {% else %} ... {% endif %}
+  TGingerTplIf = class(TGingerTplNode)
+  public
+    Branches: TGingerIfBranchArray;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
+  // {% for Var in Iterable %} Body {% else %} ElseBody {% endfor %}
+  // ElseBody runs when Iterable is empty, same as Jinja's for/else.
+  TGingerTplFor = class(TGingerTplNode)
+  public
+    VarName: string;
+    Iterable: TGingerNode;
+    Body: TGingerTplNodeArray;
+    ElseBody: TGingerTplNodeArray;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
+implementation
+
+procedure FreeTplNodes(var Nodes: TGingerTplNodeArray);
+var
+  I: Integer;
+begin
+  for I := 0 to High(Nodes) do
+    Nodes[I].Free;
+  Nodes := nil;
+end;
+
+function DumpTplNodes(const Nodes: TGingerTplNodeArray): string;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 0 to High(Nodes) do
+  begin
+    if I > 0 then Result := Result + ' ';
+    Result := Result + Nodes[I].ToSExpr;
+  end;
+end;
+
+{ TGingerTplText }
+
+function TGingerTplText.ToSExpr: string;
+begin
+  Result := '(text ' + Text + ')';
+end;
+
+{ TGingerTplOutput }
+
+destructor TGingerTplOutput.Destroy;
+begin
+  Expr.Free;
+  inherited Destroy;
+end;
+
+function TGingerTplOutput.ToSExpr: string;
+begin
+  Result := '(output ' + DumpNode(Expr) + ')';
+end;
+
+{ TGingerTplIf }
+
+destructor TGingerTplIf.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to High(Branches) do
+  begin
+    Branches[I].Cond.Free;
+    FreeTplNodes(Branches[I].Body);
+  end;
+  inherited Destroy;
+end;
+
+function TGingerTplIf.ToSExpr: string;
+var
+  I: Integer;
+  S: string;
+begin
+  S := '';
+  for I := 0 to High(Branches) do
+  begin
+    if I > 0 then S := S + ' ';
+    S := S + '(branch ' + DumpNode(Branches[I].Cond) + ' (' +
+      DumpTplNodes(Branches[I].Body) + '))';
+  end;
+  Result := '(if ' + S + ')';
+end;
+
+{ TGingerTplFor }
+
+destructor TGingerTplFor.Destroy;
+begin
+  Iterable.Free;
+  FreeTplNodes(Body);
+  FreeTplNodes(ElseBody);
+  inherited Destroy;
+end;
+
+function TGingerTplFor.ToSExpr: string;
+begin
+  Result := '(for ' + VarName + ' ' + DumpNode(Iterable) + ' (' +
+    DumpTplNodes(Body) + ') (' + DumpTplNodes(ElseBody) + '))';
+end;
+
+end.

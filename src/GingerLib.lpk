@@ -28,6 +28,14 @@
         <Filename Value="GingerParser.pas"/>
         <UnitName Value="GingerParser"/>
       </Item>
+      <Item>
+        <Filename Value="GingerTemplateAst.pas"/>
+        <UnitName Value="GingerTemplateAst"/>
+      </Item>
+      <Item>
+        <Filename Value="GingerTemplateParser.pas"/>
+        <UnitName Value="GingerTemplateParser"/>
+      </Item>
     </Files>
     <RequiredPkgs>
       <Item>

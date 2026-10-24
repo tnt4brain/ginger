@@ -15,6 +15,11 @@ type
 // produces a TGingerTuple, same as Jinja's own "{{ 1, 2 }}" => (1, 2).
 function GingerParseExpr(const Source: string): TGingerNode;
 
+// Same as GingerParseExpr, but over an already-tokenized slice. Used by
+// GingerTemplateParser to parse the "x in y" iterable part of a "{% for %}"
+// header, where the tokens either side of the keyword "in" are split first.
+function GingerParseExprTokens(const Tokens: TGingerExprTokenArray): TGingerNode;
+
 implementation
 
 type
@@ -785,16 +790,21 @@ begin
   Result := Dict;
 end;
 
-function GingerParseExpr(const Source: string): TGingerNode;
+function GingerParseExprTokens(const Tokens: TGingerExprTokenArray): TGingerNode;
 var
   P: TParser;
 begin
-  P := TParser.Create(GingerLexExpr(Source));
+  P := TParser.Create(Tokens);
   try
     Result := P.ParseTop;
   finally
     P.Free;
   end;
+end;
+
+function GingerParseExpr(const Source: string): TGingerNode;
+begin
+  Result := GingerParseExprTokens(GingerLexExpr(Source));
 end;
 
 end.

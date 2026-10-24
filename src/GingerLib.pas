@@ -8,7 +8,8 @@ unit GingerLib;
 interface
 
 uses
-  GingerLexer, GingerExprLexer, GingerAst, GingerParser;
+  GingerLexer, GingerExprLexer, GingerAst, GingerParser, GingerTemplateAst, 
+  GingerTemplateParser;
 
 implementation
 

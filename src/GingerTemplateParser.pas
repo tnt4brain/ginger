@@ -1,0 +1,273 @@
+unit GingerTemplateParser;
+
+{$mode objfpc}{$H+}
+
+interface
+
+uses
+  SysUtils, GingerLexer, GingerExprLexer, GingerAst, GingerParser, GingerTemplateAst;
+
+type
+  EGingerTemplateParseError = class(Exception);
+
+// Parses a full template source into a flat top-level node list (the
+// implicit root "body"). {% if/elif/else/endif %} and
+// {% for ... in ... / else / endfor %} are recognized; any other
+// {% ... %} keyword is a parse error (not yet implemented).
+function GingerParseTemplate(const Source: string): TGingerTplNodeArray;
+
+implementation
+
+function FirstWord(const S: string): string;
+var
+  I: Integer;
+begin
+  I := 1;
+  while (I <= Length(S)) and not (S[I] in [' ', #9, #10, #13]) do Inc(I);
+  Result := Copy(S, 1, I - 1);
+end;
+
+function RestAfterFirstWord(const S: string): string;
+var
+  I: Integer;
+begin
+  I := 1;
+  while (I <= Length(S)) and not (S[I] in [' ', #9, #10, #13]) do Inc(I);
+  Result := Trim(Copy(S, I, Length(S) - I + 1));
+end;
+
+function TextIsOneOf(const S: string; const Options: array of string): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := Low(Options) to High(Options) do
+    if S = Options[I] then Exit(True);
+end;
+
+// Index (in Tokens) of the first Name "in" at bracket depth 0, scanning from
+// StartIdx and stopping before the trailing etkEOF; -1 if none found. Depth
+// tracking means "in" inside a nested [...]/(...)/{...} (unlikely in a loop
+// header, but cheap to get right) does not get mistaken for the loop's own.
+function FindTopLevelIn(const Tokens: TGingerExprTokenArray; StartIdx: Integer): Integer;
+var
+  I, Depth: Integer;
+begin
+  Depth := 0;
+  for I := StartIdx to High(Tokens) - 1 do
+  begin
+    if Tokens[I].Kind = etkOp then
+    begin
+      if TextIsOneOf(Tokens[I].Text, ['(', '[', '{']) then Inc(Depth)
+      else if TextIsOneOf(Tokens[I].Text, [')', ']', '}']) then Dec(Depth);
+    end
+    else if (Depth = 0) and (Tokens[I].Kind = etkName) and (Tokens[I].Text = 'in') then
+      Exit(I);
+  end;
+  Result := -1;
+end;
+
+type
+  TTplParser = class
+  private
+    Tokens: TGingerTokenArray;
+    Pos: Integer;
+
+    function Cur: TGingerToken;
+    procedure Advance;
+    procedure Fail(const Msg: string);
+
+    function ParseIf: TGingerTplNode;
+    function ParseFor: TGingerTplNode;
+  public
+    constructor Create(const ATokens: TGingerTokenArray);
+    // Consumes nodes up to (not including) a tkStatement whose first word is
+    // in EndKeywords, or up to tkEOF when EndKeywords is empty (top level).
+    // StopKeyword reports which one was found ('' at EOF).
+    function ParseBody(const EndKeywords: array of string; out StopKeyword: string): TGingerTplNodeArray;
+  end;
+
+constructor TTplParser.Create(const ATokens: TGingerTokenArray);
+begin
+  inherited Create;
+  Tokens := ATokens;
+  Pos := 0;
+end;
+
+function TTplParser.Cur: TGingerToken;
+begin
+  Result := Tokens[Pos];
+end;
+
+procedure TTplParser.Advance;
+begin
+  if Pos < High(Tokens) then Inc(Pos);
+end;
+
+procedure TTplParser.Fail(const Msg: string);
+begin
+  raise EGingerTemplateParseError.Create('Ginger: ' + Msg);
+end;
+
+function TTplParser.ParseBody(const EndKeywords: array of string; out StopKeyword: string): TGingerTplNodeArray;
+var
+  Nodes: TGingerTplNodeArray;
+  Keyword: string;
+  TextNode: TGingerTplText;
+  OutputNode: TGingerTplOutput;
+
+  procedure Append(Node: TGingerTplNode);
+  begin
+    SetLength(Nodes, Length(Nodes) + 1);
+    Nodes[High(Nodes)] := Node;
+  end;
+
+begin
+  Nodes := [];
+  while True do
+  begin
+    if Cur.Kind = tkEOF then
+    begin
+      StopKeyword := '';
+      if Length(EndKeywords) > 0 then
+        Fail('unexpected end of template, expected {% ' + EndKeywords[High(EndKeywords)] + ' %}');
+      Break;
+    end;
+
+    case Cur.Kind of
+      tkText:
+        begin
+          TextNode := TGingerTplText.Create;
+          TextNode.Text := Cur.Value;
+          Append(TextNode);
+          Advance;
+        end;
+      tkOutput:
+        begin
+          OutputNode := TGingerTplOutput.Create;
+          OutputNode.Expr := GingerParseExpr(Cur.Value);
+          Append(OutputNode);
+          Advance;
+        end;
+      tkStatement:
+        begin
+          Keyword := FirstWord(Cur.Value);
+          if TextIsOneOf(Keyword, EndKeywords) then
+          begin
+            StopKeyword := Keyword;
+            Exit(Nodes);
+          end
+          else if Keyword = 'if' then
+            Append(ParseIf)
+          else if Keyword = 'for' then
+            Append(ParseFor)
+          else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor']) then
+            Fail('unexpected {% ' + Keyword + ' %}, no matching opening tag')
+          else
+            Fail('unknown tag {% ' + Keyword + ' %}');
+        end;
+    end;
+  end;
+  Result := Nodes;
+end;
+
+function TTplParser.ParseIf: TGingerTplNode;
+var
+  Node: TGingerTplIf;
+  Branches: TGingerIfBranchArray;
+  Branch: TGingerIfBranch;
+  StopKW: string;
+begin
+  Branches := [];
+
+  Branch.Cond := GingerParseExpr(RestAfterFirstWord(Cur.Value));
+  Advance;
+  Branch.Body := ParseBody(['elif', 'else', 'endif'], StopKW);
+  SetLength(Branches, Length(Branches) + 1);
+  Branches[High(Branches)] := Branch;
+
+  while StopKW = 'elif' do
+  begin
+    Branch.Cond := GingerParseExpr(RestAfterFirstWord(Cur.Value));
+    Advance;
+    Branch.Body := ParseBody(['elif', 'else', 'endif'], StopKW);
+    SetLength(Branches, Length(Branches) + 1);
+    Branches[High(Branches)] := Branch;
+  end;
+
+  if StopKW = 'else' then
+  begin
+    Advance;
+    Branch.Cond := nil;
+    Branch.Body := ParseBody(['endif'], StopKW);
+    SetLength(Branches, Length(Branches) + 1);
+    Branches[High(Branches)] := Branch;
+  end;
+
+  // ParseBody only returns with StopKeyword in the end-keyword set it was
+  // given, so StopKW = 'endif' is guaranteed here.
+  Advance; // consume "endif"
+
+  Node := TGingerTplIf.Create;
+  Node.Branches := Branches;
+  Result := Node;
+end;
+
+function TTplParser.ParseFor: TGingerTplNode;
+var
+  Node: TGingerTplFor;
+  HeaderTokens: TGingerExprTokenArray;
+  InIdx: Integer;
+  IterableTokens: TGingerExprTokenArray;
+  VarName: string;
+  Body, ElseBody: TGingerTplNodeArray;
+  StopKW: string;
+begin
+  HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
+  Advance;
+
+  if (Length(HeaderTokens) < 2) or (HeaderTokens[0].Kind <> etkName) then
+    Fail('expected a loop variable name after "for"');
+  VarName := HeaderTokens[0].Text;
+
+  InIdx := FindTopLevelIn(HeaderTokens, 1);
+  if InIdx < 0 then
+    Fail('expected "in" in a "for" loop header');
+  // Multiple loop variables ("for a, b in pairs") are not supported yet.
+  if InIdx <> 1 then
+    Fail('multiple loop variables ("for a, b in ...") are not supported yet');
+
+  IterableTokens := Copy(HeaderTokens, InIdx + 1, Length(HeaderTokens) - (InIdx + 1));
+  Node := TGingerTplFor.Create;
+  Node.VarName := VarName;
+  Node.Iterable := GingerParseExprTokens(IterableTokens);
+
+  Body := ParseBody(['else', 'endfor'], StopKW);
+  if StopKW = 'else' then
+  begin
+    Advance;
+    ElseBody := ParseBody(['endfor'], StopKW);
+  end
+  else
+    ElseBody := [];
+  Advance; // consume "endfor"
+
+  Node.Body := Body;
+  Node.ElseBody := ElseBody;
+  Result := Node;
+end;
+
+function GingerParseTemplate(const Source: string): TGingerTplNodeArray;
+var
+  P: TTplParser;
+  StopKW: string;
+begin
+  P := TTplParser.Create(GingerLex(Source));
+  try
+    Result := P.ParseBody([], StopKW);
+  finally
+    P.Free;
+  end;
+end;
+
+end.

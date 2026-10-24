@@ -1,0 +1,13 @@
+# Lazarus / Free Pascal build output
+lib/
+backup/
+*.exe
+*.dll
+*.o
+*.ppu
+*.compiled
+*.a
+*.rsj
+*.bak
+*.dbg
+*.lps

@@ -6,7 +6,7 @@ program GingerTests;
 uses
   {$ifdef windows}Windows,{$endif}
   consoletestrunner, TestGingerLexer, TestGingerExprLexer, TestGingerParser,
-  TestGingerTemplateParser, TestGingerEval, TestGingerRender;
+  TestGingerTemplateParser, TestGingerEval, TestGingerRender, TestGingerLoader;
 
 var
   Application: TTestRunner;

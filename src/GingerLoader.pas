@@ -1,0 +1,167 @@
+unit GingerLoader;
+
+{$mode objfpc}{$H+}
+
+interface
+
+uses
+  Classes, SysUtils, GingerTemplateAst, GingerTemplateParser, GingerContext, GingerRender;
+
+type
+  // Returns True and the template's source in Source, or False for "no such
+  // template" (the environment decides the exception, not the loader).
+  TGingerLoaderFunc = function(const Name: string; out Source: string): Boolean of object;
+
+  EGingerTemplateNotFound = class(Exception);
+
+  // An in-memory name -> source map. For embedded templates and for tests
+  // that should not depend on real files on disk.
+  TGingerDictLoader = class
+  private
+    Names: array of string;
+    Sources: array of string;
+  public
+    procedure SetTemplate(const Name, Source: string);
+    function Load(const Name: string; out Source: string): Boolean;
+  end;
+
+  // Name is a relative path resolved under BaseDir. A Name that resolves
+  // outside BaseDir (e.g. "../secret") is rejected (Load returns False) --
+  // a template name is caller-controlled input, not necessarily trusted.
+  TGingerFileSystemLoader = class
+  private
+    FBaseDir: string; // always ExpandFileName'd, with a trailing path delimiter
+  public
+    constructor Create(const ABaseDir: string);
+    function Load(const Name: string; out Source: string): Boolean;
+  end;
+
+  // Owns a loader and caches every template it has parsed, by name, for its
+  // own lifetime (no mtime-based reloading -- recreate the environment to
+  // pick up edits).
+  TGingerEnvironment = class
+  private
+    FLoader: TGingerLoaderFunc;
+    CacheNames: array of string;
+    CacheNodes: array of TGingerTplNodeArray;
+    function FindCached(const Name: string; out Nodes: TGingerTplNodeArray): Boolean;
+  public
+    destructor Destroy; override;
+    property Loader: TGingerLoaderFunc read FLoader write FLoader;
+    // Raises EGingerTemplateNotFound if Loader is unassigned or returns False.
+    function GetTemplate(const Name: string): TGingerTplNodeArray;
+    function RenderTemplate(const Name: string; Ctx: TGingerContext): string;
+  end;
+
+implementation
+
+{ TGingerDictLoader }
+
+procedure TGingerDictLoader.SetTemplate(const Name, Source: string);
+var
+  I: Integer;
+begin
+  for I := 0 to High(Names) do
+    if Names[I] = Name then
+    begin
+      Sources[I] := Source;
+      Exit;
+    end;
+  SetLength(Names, Length(Names) + 1);
+  SetLength(Sources, Length(Sources) + 1);
+  Names[High(Names)] := Name;
+  Sources[High(Sources)] := Source;
+end;
+
+function TGingerDictLoader.Load(const Name: string; out Source: string): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to High(Names) do
+    if Names[I] = Name then
+    begin
+      Source := Sources[I];
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+{ TGingerFileSystemLoader }
+
+constructor TGingerFileSystemLoader.Create(const ABaseDir: string);
+begin
+  inherited Create;
+  FBaseDir := IncludeTrailingPathDelimiter(ExpandFileName(ABaseDir));
+end;
+
+function TGingerFileSystemLoader.Load(const Name: string; out Source: string): Boolean;
+var
+  FullPath: string;
+  SL: TStringList;
+begin
+  Result := False;
+  FullPath := ExpandFileName(FBaseDir + Name);
+  // Must still live under FBaseDir after resolving "..": a plain prefix
+  // check on the *resolved* path, not the raw Name, is what actually
+  // stops traversal.
+  if Copy(FullPath, 1, Length(FBaseDir)) <> FBaseDir then Exit;
+  if not FileExists(FullPath) then Exit;
+
+  SL := TStringList.Create;
+  try
+    SL.LoadFromFile(FullPath);
+    Source := SL.Text;
+    Result := True;
+  finally
+    SL.Free;
+  end;
+end;
+
+{ TGingerEnvironment }
+
+destructor TGingerEnvironment.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to High(CacheNodes) do
+    FreeTplNodes(CacheNodes[I]);
+  inherited Destroy;
+end;
+
+function TGingerEnvironment.FindCached(const Name: string; out Nodes: TGingerTplNodeArray): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to High(CacheNames) do
+    if CacheNames[I] = Name then
+    begin
+      Nodes := CacheNodes[I];
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+function TGingerEnvironment.GetTemplate(const Name: string): TGingerTplNodeArray;
+var
+  Source: string;
+  Nodes: TGingerTplNodeArray;
+begin
+  if FindCached(Name, Nodes) then Exit(Nodes);
+
+  if not Assigned(FLoader) or not FLoader(Name, Source) then
+    raise EGingerTemplateNotFound.CreateFmt('Ginger: template not found: %s', [Name]);
+
+  Nodes := GingerParseTemplate(Source);
+  SetLength(CacheNames, Length(CacheNames) + 1);
+  SetLength(CacheNodes, Length(CacheNodes) + 1);
+  CacheNames[High(CacheNames)] := Name;
+  CacheNodes[High(CacheNodes)] := Nodes;
+  Result := Nodes;
+end;
+
+function TGingerEnvironment.RenderTemplate(const Name: string; Ctx: TGingerContext): string;
+begin
+  Result := GingerRenderTemplate(GetTemplate(Name), Ctx);
+end;
+
+end.

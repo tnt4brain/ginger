@@ -56,6 +56,10 @@
         <Filename Value="GingerRender.pas"/>
         <UnitName Value="GingerRender"/>
       </Item>
+      <Item>
+        <Filename Value="GingerLoader.pas"/>
+        <UnitName Value="GingerLoader"/>
+      </Item>
     </Files>
     <RequiredPkgs>
       <Item>

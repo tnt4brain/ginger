@@ -103,6 +103,12 @@ type
     procedure TestCallerAcceptsKeywordArguments;
     procedure TestMacroRecursionBeyondDepthCapRaisesCleanly;
     procedure TestMacroRecursionWellUnderDepthCapSucceeds;
+    // Ported directly from Jinja's tests/test_core_tags.py /
+    // test_inheritance.py (TestMacros/TestInheritance), as parity
+    // checks against our ADR-0010..0014 implementation.
+    procedure TestUpstreamThreeLevelSuperChain;
+    procedure TestUpstreamCallerUndefinedWithoutCallBlock;
+    procedure TestUpstreamCallBlockInsideFor;
   end;
 
 implementation
@@ -767,6 +773,33 @@ procedure TTestGingerRender.TestMacroRecursionWellUnderDepthCapSucceeds;
 begin
   AssertEquals('10987654321', RenderOf(
     '{% macro f(n) %}{% if n > 0 %}{{ n }}{{ f(n - 1) }}{% endif %}{% endmacro %}{{ f(10) }}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamThreeLevelSuperChain;
+begin
+  // test_inheritance.py::TestInheritance.test_super
+  Dict.SetTemplate('a.txt',
+    '{% block intro %}INTRO{% endblock %}|BEFORE|{% block data %}INNER{% endblock %}|AFTER');
+  Dict.SetTemplate('b.txt', '{% extends "a.txt" %}{% block data %}({{ super() }}){% endblock %}');
+  Dict.SetTemplate('c.txt',
+    '{% extends "b.txt" %}{% block intro %}--{{ super() }}--{% endblock %}' +
+    '{% block data %}[{{ super() }}]{% endblock %}');
+  AssertEquals('--INTRO--|BEFORE|[(INNER)]|AFTER', Env.RenderTemplate('c.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestUpstreamCallerUndefinedWithoutCallBlock;
+begin
+  // test_core_tags.py::TestMacros.test_caller_undefined
+  AssertEquals('False', RenderOf(
+    '{% macro foo() %}{{ caller is defined }}{% endmacro %}{{ foo() }}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamCallBlockInsideFor;
+begin
+  // test_core_tags.py::TestForLoop.test_call_in_loop
+  AssertEquals('[1][2][3]', RenderOf(
+    '{% macro dump(x) %}[{{ caller() }}]{% endmacro %}' +
+    '{% for item in [1, 2, 3] %}{% call dump(item) %}{{ item }}{% endcall %}{% endfor %}'));
 end;
 
 initialization

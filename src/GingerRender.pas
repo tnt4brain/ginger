@@ -918,12 +918,22 @@ begin
       // frame 0 too (the first-ever PushFrame above makes it the one
       // DumpFrame(0) harvests) -- filtered back out here so it never
       // shows up as a spurious "ns.self" on the imported namespace.
+      // ADR-0035: a leading-underscore top-level name (macro or
+      // {% set %} var alike) is filtered the same way -- ground-truthed:
+      // "{% import x as mod %}{{ mod._m() }}" raises UndefinedError
+      // upstream, i.e. the module namespace itself never carries it,
+      // not a per-access check. (The *other* half of ADR-0035 -- a
+      // leading underscore in "{% from x import name %}" -- is a pure
+      // parse-time rejection of the source name, handled entirely in
+      // GingerTemplateParser.pas's ParseFromImport; nothing to do here
+      // for that form.)
       Result := ModuleCtx.DumpFrame(0);
       if Result.Kind = gvDict then
       begin
         Filtered := GingerEmptyDict;
         for J := 0 to High(Result.DictKeys) do
-          if Result.DictKeys[J] <> 'self' then
+          if (Result.DictKeys[J] <> 'self') and
+             ((Length(Result.DictKeys[J]) = 0) or (Result.DictKeys[J][1] <> '_')) then
             Filtered := GingerDictSet(Filtered, Result.DictKeys[J], Result.DictVals[J]);
         Result := Filtered;
       end;

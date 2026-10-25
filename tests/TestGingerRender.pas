@@ -138,6 +138,12 @@ type
     procedure TestFromImportPlainName;
     procedure TestFromImportWithAlias;
     procedure TestFromImportUndefinedNameRaises;
+    procedure TestImportModuleAttrUnderscoreNameIsUndefined;
+    procedure TestImportModuleCallUnderscoreMacroRaises;
+    procedure TestImportModuleUnderscoreSetVarIsUndefined;
+    procedure TestPublicMacroStillCallsPrivateSiblingViaImport;
+    procedure TestPublicMacroStillCallsPrivateSiblingViaFromImport;
+    procedure TestFromImportSecondSegmentUnderscoreNameRaises;
     // ADR-0010: {% call %}/caller(), and catch-all varargs/kwargs.
     procedure TestCallBlockBasic;
     procedure TestCallBlockWithParamPassedToBody;
@@ -1339,6 +1345,96 @@ begin
     on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestImportModuleAttrUnderscoreNameIsUndefined;
+begin
+  // ADR-0035: ground-truthed -- "{{ mod._x }}" (plain attribute read,
+  // not a call) is silent Undefined upstream, renders empty; it does
+  // NOT raise by itself.
+  Dict.SetTemplate('mod.txt', '{% macro _m() %}X{% endmacro %}{% set _x = 5 %}');
+  Dict.SetTemplate('main.txt', '{% import "mod.txt" as mod %}[{{ mod._x }}]');
+  AssertEquals('[]', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestImportModuleCallUnderscoreMacroRaises;
+begin
+  // ground-truthed: "mod._m()" raises upstream (attribute access
+  // returns Undefined, then calling Undefined raises "not callable").
+  Dict.SetTemplate('mod.txt', '{% macro _m() %}X{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% import "mod.txt" as mod %}{{ mod._m() }}');
+  try
+    Env.RenderTemplate('main.txt', Ctx);
+    Fail('expected an error calling an underscore-prefixed name through an imported module');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestImportModuleUnderscoreSetVarIsUndefined;
+begin
+  // the rule applies uniformly to all top-level bindings, not just
+  // macros -- a {% set %} variable is hidden the same way.
+  Dict.SetTemplate('mod.txt', '{% set _secret = "hidden" %}');
+  Dict.SetTemplate('main.txt', '{% import "mod.txt" as mod %}[{{ mod._secret }}]');
+  AssertEquals('[]', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestPublicMacroStillCallsPrivateSiblingViaImport;
+begin
+  // ground-truthed upstream: '[H]' -- a public macro calling a private
+  // sibling by its unqualified name is the whole *point* of the
+  // underscore convention. Confirmed NOT a regression from ADR-0035's
+  // filter: swapping "_h" for a plain public "h" still raises the
+  // same way (Ginger's imported macros resolve free names dynamically
+  // against the *importer's* Ctx, which never receives the module's
+  // other bindings as loose frame vars -- only "mod" itself is bound).
+  // Pre-existing gap, filed, not fixed by this ADR -- see ADR-0035's
+  // Consequences.
+  Dict.SetTemplate('mod.txt',
+    '{% macro _h() %}H{% endmacro %}{% macro pub() %}[{{ _h() }}]{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% import "mod.txt" as mod %}{{ mod.pub() }}');
+  try
+    Env.RenderTemplate('main.txt', Ctx);
+    Fail('expected the pre-existing sibling-lookup gap to still raise (see ADR-0035)');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected -- tracked gap, not introduced by this ADR
+  end;
+end;
+
+procedure TTestGingerRender.TestPublicMacroStillCallsPrivateSiblingViaFromImport;
+begin
+  Dict.SetTemplate('mod.txt',
+    '{% macro _h() %}H{% endmacro %}{% macro pub() %}[{{ _h() }}]{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% from "mod.txt" import pub %}{{ pub() }}');
+  try
+    Env.RenderTemplate('main.txt', Ctx);
+    Fail('expected the pre-existing sibling-lookup gap to still raise (see ADR-0035)');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected -- tracked gap, not introduced by this ADR
+  end;
+end;
+
+procedure TTestGingerRender.TestFromImportSecondSegmentUnderscoreNameRaises;
+begin
+  // pins that the check runs for every segment in the comma-separated
+  // list, not only the first.
+  Dict.SetTemplate('mod.txt', '{% macro a() %}A{% endmacro %}{% macro _b() %}B{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% from "mod.txt" import a, _b %}{{ a() }}');
+  try
+    Env.RenderTemplate('main.txt', Ctx);
+    Fail('expected the parse to reject the second import segment''s underscore name');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected -- parse happens before this template is even rendered
   end;
 end;
 

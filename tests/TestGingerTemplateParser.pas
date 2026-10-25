@@ -67,6 +67,9 @@ type
     procedure TestMacroWithDefault;
     procedure TestSimpleImport;
     procedure TestFromImportWithAlias;
+    procedure TestFromImportUnderscoreNameRaises;
+    procedure TestFromImportUnderscoreNameWithAliasStillRaises;
+    procedure TestFromImportPublicNameToUnderscoreAliasDoesNotRaise;
     procedure TestSimpleCallBlock;
     procedure TestCallBlockWithParams;
     procedure TestCallBlockWithDefaultParam;
@@ -425,6 +428,47 @@ begin
   try
     AssertEquals(1, Length(Nodes));
     AssertEquals('(from-import (str forms.txt) ((input ) (textarea ta)))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestFromImportUnderscoreNameRaises;
+begin
+  // ADR-0035: parse-time, fires on the source name even when the
+  // referenced template doesn't exist -- no render step needed to see it.
+  try
+    GingerParseTemplate('{% from "nonexistent.txt" import _m %}');
+    Fail('expected parsing to reject an underscore-prefixed import name');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestFromImportUnderscoreNameWithAliasStillRaises;
+begin
+  // the check is against the source name, not the local alias
+  try
+    GingerParseTemplate('{% from "forms.txt" import _m as y %}');
+    Fail('expected parsing to reject an underscore-prefixed import name even when aliased');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestFromImportPublicNameToUnderscoreAliasDoesNotRaise;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // aliasing a public source name TO an underscore-prefixed local name is fine
+  Nodes := GingerParseTemplate('{% from "forms.txt" import input as _input %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(from-import (str forms.txt) ((input _input)))', Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);
   end;

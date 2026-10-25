@@ -705,6 +705,14 @@ begin
       SegTokens := Segments[I];
       if (High(SegTokens) < 0) or (SegTokens[0].Kind <> etkName) then
         Fail('expected a name in "from ... import"');
+      // ADR-0035: ground-truthed as a pure parse-time check, independent
+      // of whether the named template even exists -- upstream's own
+      // TemplateAssertionError fires on the *source* name being
+      // imported, never the local alias (`import pub as _p` is fine;
+      // `import _m as y` still raises), so this must run against
+      // SegTokens[0].Text, not whatever alias follows.
+      if (Length(SegTokens[0].Text) > 0) and (SegTokens[0].Text[1] = '_') then
+        Fail('names starting with an underscore cannot be imported');
       SetLength(Node.ImportNames, Length(Node.ImportNames) + 1);
       SetLength(Node.ImportAliases, Length(Node.ImportAliases) + 1);
       Node.ImportNames[High(Node.ImportNames)] := SegTokens[0].Text;

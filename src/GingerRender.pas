@@ -132,6 +132,11 @@ type
     Ctx: TGingerContext;
     Lookup: TGingerTemplateLookup;
     Overrides: TGingerBlockOverrideArray;
+    // Computed once, at macro-definition time, from the macro's own body
+    // (see GingerTemplateAst.pas's TplNodesReferenceName) -- whether this
+    // specific macro accepts an excess-positional/-keyword catch-all or a
+    // {% call %}-supplied caller (ADR-0010).
+    UsesVarargs, UsesKwargs, UsesCaller: Boolean;
     function Call(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): string;
   end;
@@ -141,20 +146,42 @@ function TGingerMacroCallable.Call(const Positional: TGingerValueArray;
 var
   Bound: array of Boolean;
   I, J: Integer;
-  Found: Boolean;
+  Found, HaveCaller: Boolean;
+  ExtraPositional, ExtraKwValues: TGingerValueArray;
+  ExtraKwNames: array of string;
+  ExtraDict, CallerVal: TGingerValue;
 begin
-  if Length(Positional) > Length(ParamNames) then
+  if (Length(Positional) > Length(ParamNames)) and not UsesVarargs then
     raise EGingerEvalError.Create('Ginger: too many positional arguments for this macro');
   SetLength(Bound, Length(ParamNames));
   Ctx.PushFrame;
   try
     for I := 0 to High(Positional) do
     begin
-      Ctx.SetVar(ParamNames[I], Positional[I]);
-      Bound[I] := True;
+      if I <= High(ParamNames) then
+      begin
+        Ctx.SetVar(ParamNames[I], Positional[I]);
+        Bound[I] := True;
+      end
+      else
+      begin
+        SetLength(ExtraPositional, Length(ExtraPositional) + 1);
+        ExtraPositional[High(ExtraPositional)] := Positional[I];
+      end;
     end;
+    if UsesVarargs then
+      Ctx.SetVar('varargs', GingerList(ExtraPositional));
+
+    HaveCaller := False;
+    CallerVal := GingerUndefined;
     for I := 0 to High(KwNames) do
     begin
+      if KwNames[I] = 'caller' then
+      begin
+        CallerVal := KwValues[I];
+        HaveCaller := True;
+        Continue;
+      end;
       Found := False;
       for J := 0 to High(ParamNames) do
         if ParamNames[J] = KwNames[I] then
@@ -167,8 +194,30 @@ begin
           Break;
         end;
       if not Found then
-        raise EGingerEvalError.Create('Ginger: unexpected keyword argument "' + KwNames[I] + '"');
+      begin
+        if UsesKwargs then
+        begin
+          SetLength(ExtraKwNames, Length(ExtraKwNames) + 1);
+          SetLength(ExtraKwValues, Length(ExtraKwValues) + 1);
+          ExtraKwNames[High(ExtraKwNames)] := KwNames[I];
+          ExtraKwValues[High(ExtraKwValues)] := KwValues[I];
+        end
+        else
+          raise EGingerEvalError.Create('Ginger: unexpected keyword argument "' + KwNames[I] + '"');
+      end;
     end;
+    if UsesKwargs then
+    begin
+      ExtraDict := GingerEmptyDict;
+      for I := 0 to High(ExtraKwNames) do
+        ExtraDict := GingerDictSet(ExtraDict, ExtraKwNames[I], ExtraKwValues[I]);
+      Ctx.SetVar('kwargs', ExtraDict);
+    end;
+    // A "caller" keyword is never "unexpected" -- a {% call %} always
+    // supplies one, whether or not this macro reads it (ADR-0010).
+    if UsesCaller and HaveCaller then
+      Ctx.SetVar('caller', CallerVal);
+
     for I := 0 to High(ParamNames) do
       if not Bound[I] then
       begin
@@ -179,6 +228,52 @@ begin
     Result := RenderBody(Body, Ctx, Lookup, Overrides);
   finally
     Ctx.PopFrame;
+  end;
+end;
+
+// {% call(params) macro_call_expr %} Body {% endcall %} (ADR-0010): Body
+// becomes the "caller" argument passed to whatever macro_call_expr
+// invokes. Ctx/Lookup/Overrides captured here are the *call site's* --
+// CallSiteDepth (Ctx.FrameDepth at construction, before the invoked
+// macro pushes its own frame) lets Call hide every frame the macro
+// pushed on top for the duration of rendering Body, so a macro
+// parameter never shadows a same-named call-site variable inside the
+// passed-in block (dynamic scoping, ADR-0009, otherwise leaks the
+// macro's own frame into content that was never the macro's to begin
+// with).
+type
+  TGingerCallerCallable = class
+  private
+    ParamNames: array of string;
+    Body: TGingerTplNodeArray;
+    Ctx: TGingerContext;
+    Lookup: TGingerTemplateLookup;
+    Overrides: TGingerBlockOverrideArray;
+    CallSiteDepth: Integer;
+    function Call(const Positional: TGingerValueArray;
+      const KwNames: array of string; const KwValues: TGingerValueArray): string;
+  end;
+
+function TGingerCallerCallable.Call(const Positional: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): string;
+var
+  Hidden: TGingerHiddenFrames;
+  I: Integer;
+begin
+  if Length(Positional) > Length(ParamNames) then
+    raise EGingerEvalError.Create('Ginger: too many positional arguments for this caller()');
+  Hidden := Ctx.HideFramesAbove(CallSiteDepth);
+  try
+    Ctx.PushFrame;
+    try
+      for I := 0 to High(Positional) do
+        Ctx.SetVar(ParamNames[I], Positional[I]);
+      Result := RenderBody(Body, Ctx, Lookup, Overrides);
+    finally
+      Ctx.PopFrame;
+    end;
+  finally
+    Ctx.UnhideFrames(Hidden);
   end;
 end;
 
@@ -280,6 +375,12 @@ var
   Macro: TGingerMacroCallable;
   BindName: string;
   Found: Boolean;
+  CallBlk: TGingerTplCallBlock;
+  CallNode: TGingerCall;
+  CalleeVal: TGingerValue;
+  CallerObj: TGingerCallerCallable;
+  Positional, KwValues: TGingerValueArray;
+  KwNames: TGingerStringArray;
 begin
   Result := '';
   for I := 0 to High(Nodes) do
@@ -405,6 +506,9 @@ begin
       Macro.Ctx := Ctx;
       Macro.Lookup := Lookup;
       Macro.Overrides := Overrides;
+      Macro.UsesVarargs := TplNodesReferenceName(Macro.Body, 'varargs');
+      Macro.UsesKwargs := TplNodesReferenceName(Macro.Body, 'kwargs');
+      Macro.UsesCaller := TplNodesReferenceName(Macro.Body, 'caller');
       Ctx.SetVar(TGingerTplMacro(Node).Name, GingerCallable(@Macro.Call));
     end
     else if Node is TGingerTplImport then
@@ -432,6 +536,31 @@ begin
           BindName := TGingerTplFromImport(Node).ImportNames[J];
         Ctx.SetVar(BindName, ImportedVal);
       end;
+    end
+    else if Node is TGingerTplCallBlock then
+    begin
+      CallBlk := TGingerTplCallBlock(Node);
+      CallNode := TGingerCall(CallBlk.CallExpr); // parser guarantees TGingerCall
+      CalleeVal := GingerEvalExpr(CallNode.Callee, Ctx);
+      if CalleeVal.Kind <> gvCallable then
+        raise EGingerEvalError.Create('Ginger: {% call %} target is not callable');
+      GingerEvalArgs(CallNode.Args, Ctx, Positional, KwNames, KwValues);
+
+      CallerObj := TGingerCallerCallable.Create;
+      Ctx.OwnObject(CallerObj); // freed when the frame holding this scope pops
+      CallerObj.ParamNames := CallBlk.ParamNames;
+      CallerObj.Body := CallBlk.Body;
+      CallerObj.Ctx := Ctx;
+      CallerObj.Lookup := Lookup;
+      CallerObj.Overrides := Overrides;
+      CallerObj.CallSiteDepth := Ctx.FrameDepth;
+
+      SetLength(KwNames, Length(KwNames) + 1);
+      SetLength(KwValues, Length(KwValues) + 1);
+      KwNames[High(KwNames)] := 'caller';
+      KwValues[High(KwValues)] := GingerCallable(@CallerObj.Call);
+
+      Result := Result + TGingerCallableFunc(CalleeVal.CallableVal)(Positional, KwNames, KwValues);
     end;
   end;
 end;

@@ -75,6 +75,15 @@ type
     procedure TestFromImportPlainName;
     procedure TestFromImportWithAlias;
     procedure TestFromImportUndefinedNameRaises;
+    // ADR-0010: {% call %}/caller(), and catch-all varargs/kwargs.
+    procedure TestCallBlockBasic;
+    procedure TestCallBlockWithParamPassedToBody;
+    procedure TestCallerSeesCallSiteScopeNotMacroParams;
+    procedure TestMacroVarargsCatchesExtraPositional;
+    procedure TestMacroKwargsCatchesExtraKeyword;
+    procedure TestMacroWithoutVarargsStillRaisesOnExtraPositional;
+    procedure TestMacroWithoutKwargsStillRaisesOnUnknownKeyword;
+    procedure TestCallBlockThroughImport;
   end;
 
 implementation
@@ -491,6 +500,83 @@ begin
     on E: Exception do
       ; // expected
   end;
+end;
+
+procedure TTestGingerRender.TestCallBlockBasic;
+begin
+  AssertEquals('<div>Hi</div>', RenderOf(
+    '{% macro wrapper() %}<div>{{ caller() }}</div>{% endmacro %}' +
+    '{% call wrapper() %}Hi{% endcall %}'));
+end;
+
+procedure TTestGingerRender.TestCallBlockWithParamPassedToBody;
+begin
+  AssertEquals('[1][2][3]', RenderOf(
+    '{% macro dump(items) %}{% for i in items %}{{ caller(i) }}{% endfor %}{% endmacro %}' +
+    '{% call(x) dump([1, 2, 3]) %}[{{ x }}]{% endcall %}'));
+end;
+
+procedure TTestGingerRender.TestCallerSeesCallSiteScopeNotMacroParams;
+begin
+  // caller()'s own scope is the call site's, not the invoking macro's --
+  // the macro parameter "user" must not shadow the call site's "user"
+  // inside the block passed to {% call %} (ADR-0010, point 3).
+  Ctx.SetVar('user', GingerStr('call-site-user'));
+  AssertEquals('[call-site-user]', RenderOf(
+    '{% macro wrap(user) %}[{{ caller() }}]{% endmacro %}' +
+    '{% call wrap("macro-user") %}{{ user }}{% endcall %}'));
+end;
+
+procedure TTestGingerRender.TestMacroVarargsCatchesExtraPositional;
+begin
+  AssertEquals('1:[2, 3]', RenderOf(
+    '{% macro f(a) %}{{ a }}:{{ varargs }}{% endmacro %}{{ f(1, 2, 3) }}'));
+  // No overflow: varargs is still a list (empty), never undefined.
+  AssertEquals('1:[]', RenderOf(
+    '{% macro f(a) %}{{ a }}:{{ varargs }}{% endmacro %}{{ f(1) }}'));
+end;
+
+procedure TTestGingerRender.TestMacroKwargsCatchesExtraKeyword;
+begin
+  AssertEquals('1:{''b'': 2}', RenderOf(
+    '{% macro f(a) %}{{ a }}:{{ kwargs }}{% endmacro %}{{ f(1, b=2) }}'));
+end;
+
+procedure TTestGingerRender.TestMacroWithoutVarargsStillRaisesOnExtraPositional;
+begin
+  // A macro that never references "varargs" still rejects extra
+  // positional args outright -- the catch-all is opt-in per macro.
+  try
+    RenderOf('{% macro f(a) %}{{ a }}{% endmacro %}{{ f(1, 2) }}');
+    Fail('expected an error for too many positional macro arguments');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestMacroWithoutKwargsStillRaisesOnUnknownKeyword;
+begin
+  try
+    RenderOf('{% macro f(a) %}{{ a }}{% endmacro %}{{ f(a=1, zzz=2) }}');
+    Fail('expected an error for an unknown macro keyword argument');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestCallBlockThroughImport;
+begin
+  // forms.txt's top level owns both a macro and a caller() callable
+  // (from its own {% call %} block) -- guards ImportModuleNamespace's
+  // ownership-transfer loop against a non-TGingerMacroCallable owned
+  // object (ADR-0010).
+  Dict.SetTemplate('forms.txt',
+    '{% macro wrapper() %}<{{ caller() }}>{% endmacro %}' +
+    '{% call wrapper() %}X{% endcall %}');
+  Dict.SetTemplate('main.txt', '[{% import "forms.txt" as forms %}]');
+  AssertEquals('[]', Env.RenderTemplate('main.txt', Ctx));
 end;
 
 initialization

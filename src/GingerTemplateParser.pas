@@ -19,12 +19,16 @@ function GingerParseTemplate(const Source: string): TGingerTplNodeArray;
 
 implementation
 
+// '(' also ends the keyword, not just whitespace -- {% call(user) f() %}
+// has no space between "call" and its param list (ADR-0010), unlike every
+// other keyword here, which is always followed by a space before anything
+// else can start.
 function FirstWord(const S: string): string;
 var
   I: Integer;
 begin
   I := 1;
-  while (I <= Length(S)) and not (S[I] in [' ', #9, #10, #13]) do Inc(I);
+  while (I <= Length(S)) and not (S[I] in [' ', #9, #10, #13, '(']) do Inc(I);
   Result := Copy(S, 1, I - 1);
 end;
 
@@ -33,7 +37,7 @@ var
   I: Integer;
 begin
   I := 1;
-  while (I <= Length(S)) and not (S[I] in [' ', #9, #10, #13]) do Inc(I);
+  while (I <= Length(S)) and not (S[I] in [' ', #9, #10, #13, '(']) do Inc(I);
   Result := Trim(Copy(S, I, Length(S) - I + 1));
 end;
 
@@ -109,6 +113,7 @@ type
     function ParseMacro: TGingerTplNode;
     function ParseImport: TGingerTplNode;
     function ParseFromImport: TGingerTplNode;
+    function ParseCallBlock: TGingerTplNode;
   public
     constructor Create(const ATokens: TGingerTokenArray);
     // Consumes nodes up to (not including) a tkStatement whose first word is
@@ -253,9 +258,11 @@ begin
               Append(ParseImport)
             else if Keyword = 'from' then
               Append(ParseFromImport)
+            else if Keyword = 'call' then
+              Append(ParseCallBlock)
             else if Keyword = 'extends' then
               Fail('{% extends %} must be the first tag in the template')
-            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith', 'endblock', 'endmacro']) then
+            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith', 'endblock', 'endmacro', 'endcall']) then
               Fail('unexpected {% ' + Keyword + ' %}, no matching opening tag')
             else
               Fail('unknown tag {% ' + Keyword + ' %}');
@@ -642,6 +649,79 @@ begin
     end;
 
     Advance;
+  except
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
+function TTplParser.ParseCallBlock: TGingerTplNode;
+var
+  Node: TGingerTplCallBlock;
+  HeaderTokens, ParamToks, SegTokens, CallExprToks: TGingerExprTokenArray;
+  Segments: TGingerExprTokenArrayArray;
+  Depth, I, CloseIdx: Integer;
+  CallNode: TGingerNode;
+  StopKW: string;
+begin
+  HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
+
+  Node := TGingerTplCallBlock.Create;
+  try
+    if (HeaderTokens[0].Kind = etkOp) and (HeaderTokens[0].Text = '(') then
+    begin
+      Depth := 1;
+      CloseIdx := -1;
+      for I := 1 to High(HeaderTokens) - 1 do
+      begin
+        if HeaderTokens[I].Kind = etkOp then
+        begin
+          if TextIsOneOf(HeaderTokens[I].Text, ['(', '[', '{']) then
+            Inc(Depth)
+          else if TextIsOneOf(HeaderTokens[I].Text, [')', ']', '}']) then
+          begin
+            Dec(Depth);
+            if Depth = 0 then
+            begin
+              CloseIdx := I;
+              Break;
+            end;
+          end;
+        end;
+      end;
+      if CloseIdx < 0 then Fail('unterminated parameter list in "call"');
+
+      ParamToks := Copy(HeaderTokens, 1, CloseIdx - 1);
+      SetLength(ParamToks, Length(ParamToks) + 1);
+      ParamToks[High(ParamToks)] := HeaderTokens[High(HeaderTokens)]; // eof
+
+      Segments := SplitTopLevelCommas(ParamToks);
+      for I := 0 to High(Segments) do
+      begin
+        SegTokens := Segments[I];
+        if (High(SegTokens) < 0) or (SegTokens[0].Kind <> etkName) then
+          Fail('expected a parameter name in "call(...)"');
+        SetLength(Node.ParamNames, Length(Node.ParamNames) + 1);
+        Node.ParamNames[High(Node.ParamNames)] := SegTokens[0].Text;
+      end;
+
+      CallExprToks := Copy(HeaderTokens, CloseIdx + 1, Length(HeaderTokens) - (CloseIdx + 1));
+    end
+    else
+      CallExprToks := HeaderTokens;
+
+    CallNode := GingerParseExprTokens(CallExprToks);
+    if not (CallNode is TGingerCall) then
+    begin
+      CallNode.Free;
+      Fail('{% call %} must call a macro, e.g. "{% call foo(x) %}"');
+    end;
+    Node.CallExpr := CallNode;
+
+    Advance;
+    Node.Body := ParseBody(['endcall'], StopKW);
+    Advance; // consume "endcall"
   except
     Node.Free;
     raise;

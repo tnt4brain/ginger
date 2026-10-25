@@ -156,6 +156,25 @@ type
     function ToSExpr: string; override;
   end;
 
+  // {% call ParamNames %} CallExpr {% endcall %} Body {% endcall %} --
+  // ParamNames may be empty ({% call f() %}). CallExpr must be a
+  // TGingerCall (enforced by the parser); it is evaluated and invoked
+  // with Body made available to it as the special "caller" argument
+  // (ADR-0010).
+  TGingerTplCallBlock = class(TGingerTplNode)
+  public
+    ParamNames: array of string;
+    CallExpr: TGingerNode;
+    Body: TGingerTplNodeArray;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
+// True if any node in Nodes (descending into every body a node carries)
+// contains a TGingerNameNode spelled Name -- see GingerAst.pas's
+// ExprReferencesName for the rationale (ADR-0010).
+function TplNodesReferenceName(const Nodes: TGingerTplNodeArray; const Name: string): Boolean;
+
 implementation
 
 procedure FreeTplNodes(var Nodes: TGingerTplNodeArray);
@@ -409,6 +428,101 @@ begin
     S := S + '(' + ImportNames[I] + ' ' + ImportAliases[I] + ')';
   end;
   Result := '(from-import ' + DumpNode(NameExpr) + ' (' + S + '))';
+end;
+
+{ TGingerTplCallBlock }
+
+destructor TGingerTplCallBlock.Destroy;
+begin
+  CallExpr.Free;
+  FreeTplNodes(Body);
+  inherited Destroy;
+end;
+
+function TGingerTplCallBlock.ToSExpr: string;
+var
+  I: Integer;
+  S: string;
+begin
+  S := '';
+  for I := 0 to High(ParamNames) do
+  begin
+    if I > 0 then S := S + ' ';
+    S := S + ParamNames[I];
+  end;
+  Result := '(call (' + S + ') ' + DumpNode(CallExpr) + ' (' + DumpTplNodes(Body) + '))';
+end;
+
+function TplNodesReferenceName(const Nodes: TGingerTplNodeArray; const Name: string): Boolean;
+var
+  I, J: Integer;
+  Node: TGingerTplNode;
+begin
+  Result := False;
+  for I := 0 to High(Nodes) do
+  begin
+    Node := Nodes[I];
+    if Node is TGingerTplOutput then
+    begin
+      if ExprReferencesName(TGingerTplOutput(Node).Expr, Name) then Exit(True);
+    end
+    else if Node is TGingerTplIf then
+    begin
+      for J := 0 to High(TGingerTplIf(Node).Branches) do
+        if ExprReferencesName(TGingerTplIf(Node).Branches[J].Cond, Name) or
+           TplNodesReferenceName(TGingerTplIf(Node).Branches[J].Body, Name) then Exit(True);
+    end
+    else if Node is TGingerTplFor then
+    begin
+      if ExprReferencesName(TGingerTplFor(Node).Iterable, Name) or
+         TplNodesReferenceName(TGingerTplFor(Node).Body, Name) or
+         TplNodesReferenceName(TGingerTplFor(Node).ElseBody, Name) then Exit(True);
+    end
+    else if Node is TGingerTplSet then
+    begin
+      if ExprReferencesName(TGingerTplSet(Node).Expr, Name) or
+         TplNodesReferenceName(TGingerTplSet(Node).Body, Name) then Exit(True);
+    end
+    else if Node is TGingerTplWith then
+    begin
+      for J := 0 to High(TGingerTplWith(Node).Exprs) do
+        if ExprReferencesName(TGingerTplWith(Node).Exprs[J], Name) then Exit(True);
+      if TplNodesReferenceName(TGingerTplWith(Node).Body, Name) then Exit(True);
+    end
+    else if Node is TGingerTplBlock then
+    begin
+      if TplNodesReferenceName(TGingerTplBlock(Node).Body, Name) then Exit(True);
+    end
+    else if Node is TGingerTplInclude then
+    begin
+      if ExprReferencesName(TGingerTplInclude(Node).NameExpr, Name) then Exit(True);
+    end
+    else if Node is TGingerTplExtends then
+    begin
+      if ExprReferencesName(TGingerTplExtends(Node).ParentExpr, Name) then Exit(True);
+      for J := 0 to High(TGingerTplExtends(Node).BlockBodies) do
+        if TplNodesReferenceName(TGingerTplExtends(Node).BlockBodies[J], Name) then Exit(True);
+    end
+    else if Node is TGingerTplMacro then
+    begin
+      for J := 0 to High(TGingerTplMacro(Node).ParamDefaults) do
+        if ExprReferencesName(TGingerTplMacro(Node).ParamDefaults[J], Name) then Exit(True);
+      if TplNodesReferenceName(TGingerTplMacro(Node).Body, Name) then Exit(True);
+    end
+    else if Node is TGingerTplImport then
+    begin
+      if ExprReferencesName(TGingerTplImport(Node).NameExpr, Name) then Exit(True);
+    end
+    else if Node is TGingerTplFromImport then
+    begin
+      if ExprReferencesName(TGingerTplFromImport(Node).NameExpr, Name) then Exit(True);
+    end
+    else if Node is TGingerTplCallBlock then
+    begin
+      if ExprReferencesName(TGingerTplCallBlock(Node).CallExpr, Name) or
+         TplNodesReferenceName(TGingerTplCallBlock(Node).Body, Name) then Exit(True);
+    end;
+  end;
 end;
 
 end.

@@ -37,6 +37,9 @@ type
     procedure TestMacroWithDefault;
     procedure TestSimpleImport;
     procedure TestFromImportWithAlias;
+    procedure TestSimpleCallBlock;
+    procedure TestCallBlockWithParams;
+    procedure TestCallBlockRejectsNonCallExpr;
     procedure TestPlainTextAndOutputMixedIn;
     procedure TestUnclosedIfIsAnError;
     procedure TestStrayEndforIsAnError;
@@ -263,6 +266,47 @@ begin
     AssertEquals('(from-import (str forms.txt) ((input ) (textarea ta)))', Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestSimpleCallBlock;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% call f() %}...{% endcall %}
+  Nodes := GingerParseTemplate('{% call f() %}...{% endcall %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(call () (call (name f) (args ) (kwargs )) ((text ...)))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestCallBlockWithParams;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% call(user) f(list) %}...{% endcall %}
+  Nodes := GingerParseTemplate('{% call(user) f(list) %}...{% endcall %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals(
+      '(call (user) (call (name f) (args (name list)) (kwargs )) ((text ...)))',
+      Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestCallBlockRejectsNonCallExpr;
+begin
+  try
+    GingerParseTemplate('{% call 1 + 1 %}...{% endcall %}');
+    Fail('expected a parse error for "{% call %}" not calling a macro');
+  except
+    on E: Exception do
+      ; // expected
   end;
 end;
 

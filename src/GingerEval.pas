@@ -7,20 +7,27 @@ interface
 uses
   SysUtils, Math, GingerValue, GingerContext, GingerAst, GingerFilters;
 
-function GingerEvalExpr(Node: TGingerNode; Ctx: TGingerContext): TGingerValue;
-
-implementation
-
 type
   TGingerStringArray = array of string;
 
-function EvalArgs(const Args: TGingerArgs; Ctx: TGingerContext;
+function GingerEvalExpr(Node: TGingerNode; Ctx: TGingerContext): TGingerValue;
+
+// Evaluates a call/filter/test's Args into the (Positional, KwNames,
+// KwValues) shape every TGingerCallableFunc takes. Exported (not just
+// GingerEvalExpr's own implementation helper) so GingerRender.pas can
+// reuse it for {% call %} (ADR-0010) instead of re-evaluating args itself.
+procedure GingerEvalArgs(const Args: TGingerArgs; Ctx: TGingerContext;
   out Positional: TGingerValueArray; out KwNames: TGingerStringArray;
-  out KwValues: TGingerValueArray): TGingerValue;
+  out KwValues: TGingerValueArray);
+
+implementation
+
+procedure GingerEvalArgs(const Args: TGingerArgs; Ctx: TGingerContext;
+  out Positional: TGingerValueArray; out KwNames: TGingerStringArray;
+  out KwValues: TGingerValueArray);
 var
   I: Integer;
 begin
-  Result := GingerUndefined; // unused; keeps the signature pattern uniform
   SetLength(Positional, Length(Args.Positional));
   for I := 0 to High(Args.Positional) do
     Positional[I] := GingerEvalExpr(Args.Positional[I], Ctx);
@@ -347,7 +354,7 @@ begin
   if Node is TGingerFilter then
   begin
     V := GingerEvalExpr(TGingerFilter(Node).Node, Ctx);
-    EvalArgs(TGingerFilter(Node).Args, Ctx, Positional, KwNames, KwValues);
+    GingerEvalArgs(TGingerFilter(Node).Args, Ctx, Positional, KwNames, KwValues);
     if not GingerLookupFilter(TGingerFilter(Node).FilterName, FilterFunc) then
       raise EGingerEvalError.Create('Ginger: no filter named "' + TGingerFilter(Node).FilterName + '"');
     Exit(FilterFunc(V, Positional, KwNames, KwValues));
@@ -356,7 +363,7 @@ begin
   if Node is TGingerTest then
   begin
     V := GingerEvalExpr(TGingerTest(Node).Node, Ctx);
-    EvalArgs(TGingerTest(Node).Args, Ctx, Positional, KwNames, KwValues);
+    GingerEvalArgs(TGingerTest(Node).Args, Ctx, Positional, KwNames, KwValues);
     if not GingerLookupTest(TGingerTest(Node).TestName, TestFunc) then
       raise EGingerEvalError.Create('Ginger: no test named "' + TGingerTest(Node).TestName + '"');
     OK := TestFunc(V, Positional);
@@ -369,7 +376,7 @@ begin
     V := GingerEvalExpr(TGingerCall(Node).Callee, Ctx);
     if V.Kind = gvCallable then
     begin
-      EvalArgs(TGingerCall(Node).Args, Ctx, Positional, KwNames, KwValues);
+      GingerEvalArgs(TGingerCall(Node).Args, Ctx, Positional, KwNames, KwValues);
       Exit(GingerStr(TGingerCallableFunc(V.CallableVal)(Positional, KwNames, KwValues)));
     end;
     raise EGingerEvalError.Create('Ginger: function calls are not supported yet');

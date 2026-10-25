@@ -10,6 +10,13 @@ uses
 type
   TGingerObjectArray = array of TObject;
 
+  // What HideFramesAbove set aside, for UnhideFrames to put back (ADR-0010).
+  TGingerHiddenFrames = record
+    Frames: array of TGingerValueArray;
+    FrameNames: array of array of string;
+    OwnedObjects: array of array of TObject;
+  end;
+
   // A stack of name->value frames. Innermost frame (last in Frames) is
   // searched first, so a `for` loop variable shadows an outer name of the
   // same spelling and is gone the moment its frame is popped.
@@ -44,6 +51,18 @@ type
     // callable's lifetime from a throwaway module context to the real
     // one, before the throwaway context is torn down.
     function TakeOwnedObjects(FrameIndex: Integer): TGingerObjectArray;
+    // How many frames are currently on the stack -- a caller() callable
+    // (ADR-0010) records this at the call site, before the invoked
+    // macro pushes its own frame, so it can later tell which frames on
+    // top are the macro's own and not the call site's.
+    function FrameDepth: Integer;
+    // Temporarily removes every frame above Depth (without freeing their
+    // owned objects, unlike PopFrame) and hands them back so a caller()
+    // callable can render its Body against the call site's scope even
+    // while invoked from deeper inside the macro's own frames (ADR-0010).
+    // UnhideFrames puts them back; always pair the two in a try/finally.
+    function HideFramesAbove(Depth: Integer): TGingerHiddenFrames;
+    procedure UnhideFrames(const Hidden: TGingerHiddenFrames);
   end;
 
 implementation
@@ -117,6 +136,37 @@ begin
   if (FrameIndex < 0) or (FrameIndex > High(OwnedObjects)) then Exit(nil);
   Result := OwnedObjects[FrameIndex];
   OwnedObjects[FrameIndex] := nil;
+end;
+
+function TGingerContext.FrameDepth: Integer;
+begin
+  Result := Length(Frames);
+end;
+
+function TGingerContext.HideFramesAbove(Depth: Integer): TGingerHiddenFrames;
+begin
+  Result.Frames := Copy(Frames, Depth, Length(Frames) - Depth);
+  Result.FrameNames := Copy(FrameNames, Depth, Length(FrameNames) - Depth);
+  Result.OwnedObjects := Copy(OwnedObjects, Depth, Length(OwnedObjects) - Depth);
+  SetLength(Frames, Depth);
+  SetLength(FrameNames, Depth);
+  SetLength(OwnedObjects, Depth);
+end;
+
+procedure TGingerContext.UnhideFrames(const Hidden: TGingerHiddenFrames);
+var
+  OldLen, I: Integer;
+begin
+  OldLen := Length(Frames);
+  SetLength(Frames, OldLen + Length(Hidden.Frames));
+  SetLength(FrameNames, OldLen + Length(Hidden.FrameNames));
+  SetLength(OwnedObjects, OldLen + Length(Hidden.OwnedObjects));
+  for I := 0 to High(Hidden.Frames) do
+  begin
+    Frames[OldLen + I] := Hidden.Frames[I];
+    FrameNames[OldLen + I] := Hidden.FrameNames[I];
+    OwnedObjects[OldLen + I] := Hidden.OwnedObjects[I];
+  end;
 end;
 
 function TGingerContext.DumpFrame(FrameIndex: Integer): TGingerValue;

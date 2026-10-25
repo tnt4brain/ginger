@@ -161,7 +161,7 @@ end;
 
 function TGingerEnvironment.RenderTemplate(const Name: string; Ctx: TGingerContext): string;
 begin
-  Result := GingerRenderTemplate(GetTemplate(Name), Ctx);
+  Result := GingerRenderTemplate(GetTemplate(Name), Ctx, @GetTemplate);
 end;
 
 end.

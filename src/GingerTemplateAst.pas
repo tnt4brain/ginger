@@ -85,6 +85,39 @@ type
     function ToSExpr: string; override;
   end;
 
+  // {% block BlockName %} Body {% endblock %}
+  // Body is this template's own content for the block: the default, when
+  // this template is the one actually rendered, or the fallback a child
+  // extending it did not override.
+  TGingerTplBlock = class(TGingerTplNode)
+  public
+    BlockName: string;
+    Body: TGingerTplNodeArray;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
+  // {% include NameExpr %} -- NameExpr must evaluate to a string.
+  TGingerTplInclude = class(TGingerTplNode)
+  public
+    NameExpr: TGingerNode;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
+  // A template whose first tag is {% extends ParentExpr %}. Everything
+  // after it was parsed, then sorted: a top-level TGingerTplBlock became
+  // one (BlockNames[i], BlockBodies[i]) override; anything else at the top
+  // level was discarded (see ADR-0007) and is not represented here at all.
+  TGingerTplExtends = class(TGingerTplNode)
+  public
+    ParentExpr: TGingerNode;
+    BlockNames: array of string;
+    BlockBodies: array of TGingerTplNodeArray;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
 implementation
 
 procedure FreeTplNodes(var Nodes: TGingerTplNodeArray);
@@ -225,6 +258,58 @@ begin
     S := S + '(' + Names[I] + ' ' + DumpNode(Exprs[I]) + ')';
   end;
   Result := '(with (' + S + ') (' + DumpTplNodes(Body) + '))';
+end;
+
+{ TGingerTplBlock }
+
+destructor TGingerTplBlock.Destroy;
+begin
+  FreeTplNodes(Body);
+  inherited Destroy;
+end;
+
+function TGingerTplBlock.ToSExpr: string;
+begin
+  Result := '(block ' + BlockName + ' (' + DumpTplNodes(Body) + '))';
+end;
+
+{ TGingerTplInclude }
+
+destructor TGingerTplInclude.Destroy;
+begin
+  NameExpr.Free;
+  inherited Destroy;
+end;
+
+function TGingerTplInclude.ToSExpr: string;
+begin
+  Result := '(include ' + DumpNode(NameExpr) + ')';
+end;
+
+{ TGingerTplExtends }
+
+destructor TGingerTplExtends.Destroy;
+var
+  I: Integer;
+begin
+  ParentExpr.Free;
+  for I := 0 to High(BlockBodies) do
+    FreeTplNodes(BlockBodies[I]);
+  inherited Destroy;
+end;
+
+function TGingerTplExtends.ToSExpr: string;
+var
+  I: Integer;
+  S: string;
+begin
+  S := '';
+  for I := 0 to High(BlockNames) do
+  begin
+    if I > 0 then S := S + ' ';
+    S := S + '(' + BlockNames[I] + ' (' + DumpTplNodes(BlockBodies[I]) + '))';
+  end;
+  Result := '(extends ' + DumpNode(ParentExpr) + ' (' + S + '))';
 end;
 
 end.

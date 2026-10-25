@@ -82,6 +82,9 @@ type
     function ParseFor: TGingerTplNode;
     function ParseSet: TGingerTplNode;
     function ParseWith: TGingerTplNode;
+    function ParseBlock: TGingerTplNode;
+    function ParseInclude: TGingerTplNode;
+    function ParseExtends: TGingerTplNode;
   public
     constructor Create(const ATokens: TGingerTokenArray);
     // Consumes nodes up to (not including) a tkStatement whose first word is
@@ -216,7 +219,13 @@ begin
               Append(ParseSet)
             else if Keyword = 'with' then
               Append(ParseWith)
-            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith']) then
+            else if Keyword = 'block' then
+              Append(ParseBlock)
+            else if Keyword = 'include' then
+              Append(ParseInclude)
+            else if Keyword = 'extends' then
+              Fail('{% extends %} must be the first tag in the template')
+            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith', 'endblock']) then
               Fail('unexpected {% ' + Keyword + ' %}, no matching opening tag')
             else
               Fail('unknown tag {% ' + Keyword + ' %}');
@@ -417,6 +426,86 @@ begin
   Result := Node;
 end;
 
+function TTplParser.ParseBlock: TGingerTplNode;
+var
+  Node: TGingerTplBlock;
+  HeaderTokens: TGingerExprTokenArray;
+  StopKW: string;
+begin
+  HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
+  if (HeaderTokens[0].Kind <> etkName) or (HeaderTokens[1].Kind <> etkEOF) then
+    Fail('expected a single name after "block" (block modifiers like "scoped" are not supported yet)');
+
+  Node := TGingerTplBlock.Create;
+  try
+    Node.BlockName := HeaderTokens[0].Text;
+    Advance;
+    Node.Body := ParseBody(['endblock'], StopKW);
+    Advance; // consume "endblock" (a trailing name after it, if any, is ignored)
+  except
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
+function TTplParser.ParseInclude: TGingerTplNode;
+var
+  Node: TGingerTplInclude;
+begin
+  Node := TGingerTplInclude.Create;
+  try
+    Node.NameExpr := GingerParseExpr(RestAfterFirstWord(Cur.Value));
+    Advance;
+  except
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
+function TTplParser.ParseExtends: TGingerTplNode;
+var
+  Node: TGingerTplExtends;
+  Rest: TGingerTplNodeArray;
+  StopKW: string;
+  I: Integer;
+  Blk: TGingerTplBlock;
+begin
+  Node := TGingerTplExtends.Create;
+  try
+    Node.ParentExpr := GingerParseExpr(RestAfterFirstWord(Cur.Value));
+    Advance;
+    Rest := ParseBody([], StopKW);
+    try
+      // Sort the child's remaining body: a top-level block becomes a
+      // named override; anything else produces no output once a template
+      // extends something (ADR-0007), so it is simply freed here.
+      for I := 0 to High(Rest) do
+      begin
+        if Rest[I] is TGingerTplBlock then
+        begin
+          Blk := TGingerTplBlock(Rest[I]);
+          SetLength(Node.BlockNames, Length(Node.BlockNames) + 1);
+          SetLength(Node.BlockBodies, Length(Node.BlockBodies) + 1);
+          Node.BlockNames[High(Node.BlockNames)] := Blk.BlockName;
+          Node.BlockBodies[High(Node.BlockBodies)] := Blk.Body;
+          Blk.Body := nil; // ownership moved into Node; avoid a double free
+          Blk.Free;
+        end
+        else
+          Rest[I].Free;
+      end;
+    finally
+      Rest := nil; // every element was freed or ownership-moved above
+    end;
+  except
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
 function GingerParseTemplate(const Source: string): TGingerTplNodeArray;
 var
   P: TTplParser;
@@ -424,7 +513,10 @@ var
 begin
   P := TTplParser.Create(GingerLex(Source));
   try
-    Result := P.ParseBody([], StopKW);
+    if (P.Cur.Kind = tkStatement) and (FirstWord(P.Cur.Value) = 'extends') then
+      Result := [P.ParseExtends]
+    else
+      Result := P.ParseBody([], StopKW);
   finally
     P.Free;
   end;

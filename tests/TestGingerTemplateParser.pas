@@ -30,6 +30,9 @@ type
     procedure TestBlockSet;
     // TestWith.test_with
     procedure TestSimpleWith;
+    procedure TestSimpleBlock;
+    procedure TestSimpleInclude;
+    procedure TestExtendsCollectsBlocksAndDropsOther;
     procedure TestPlainTextAndOutputMixedIn;
     procedure TestUnclosedIfIsAnError;
     procedure TestStrayEndforIsAnError;
@@ -152,6 +155,51 @@ begin
     AssertEquals(
       '(with ((a (int 42)) (b (int 23))) ' +
       '((output (name a)) (text  = ) (output (name b))))',
+      Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestSimpleBlock;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% block body %}...{% endblock %}
+  Nodes := GingerParseTemplate('{% block body %}...{% endblock %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(block body ((text ...)))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestSimpleInclude;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% include "greeting.txt" %}
+  Nodes := GingerParseTemplate('{% include "greeting.txt" %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(include (str greeting.txt))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestExtendsCollectsBlocksAndDropsOther;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% extends "base.txt" %}XXX{% block body %}...{% endblock %}
+  Nodes := GingerParseTemplate(
+    '{% extends "base.txt" %}XXX{% block body %}...{% endblock %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals(
+      '(extends (str base.txt) ((body ((text ...)))))',
       Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);

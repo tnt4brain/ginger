@@ -7,12 +7,14 @@ interface
 uses
   Classes, SysUtils, fpcunit, testregistry,
   GingerValue, GingerContext, GingerTemplateAst, GingerTemplateParser,
-  GingerFilters, GingerRender;
+  GingerFilters, GingerRender, GingerLoader;
 
 type
   TTestGingerRender = class(TTestCase)
   private
     Ctx: TGingerContext;
+    Dict: TGingerDictLoader;
+    Env: TGingerEnvironment;
     function RenderOf(const Source: string): string;
   protected
     procedure SetUp; override;
@@ -41,6 +43,17 @@ type
     procedure TestWith;
     // TestWith.test_with_argument_scoping
     procedure TestWithArgumentScoping;
+    // Ported from Jinja's tests/test_inheritance.py.
+    procedure TestIncludeBasic;
+    procedure TestIncludeSharesCallerContext;
+    procedure TestIncludeScopingDoesNotLeak;
+    procedure TestIncludeMissingTemplateRaises;
+    procedure TestExtendsOverridesOneBlock;
+    procedure TestExtendsFallsBackToDefaultBlock;
+    procedure TestExtendsDiscardsNonBlockContent;
+    procedure TestExtendsMultiLevelChainNearestOverrideWins;
+    procedure TestExtendsMustBeFirstTagIsAnError;
+    procedure TestExtendsWithoutEnvironmentRaises;
   end;
 
 implementation
@@ -61,11 +74,16 @@ procedure TTestGingerRender.SetUp;
 begin
   GingerRegisterBuiltins;
   Ctx := TGingerContext.Create;
+  Dict := TGingerDictLoader.Create;
+  Env := TGingerEnvironment.Create;
+  Env.Loader := @Dict.Load;
 end;
 
 procedure TTestGingerRender.TearDown;
 begin
   Ctx.Free;
+  Env.Free;
+  Dict.Free;
 end;
 
 procedure TTestGingerRender.TestForSimple;
@@ -172,6 +190,109 @@ begin
   Ctx.SetVar('e', GingerStr('E'));
   AssertEquals('1 = 2 = 2 = E = 5', RenderOf(
     '{% with a=1, b=2, c=b, d=e, e=5 %}{{ a }} = {{ b }} = {{ c }} = {{ d }} = {{ e }}{% endwith %}'));
+end;
+
+procedure TTestGingerRender.TestIncludeBasic;
+begin
+  Dict.SetTemplate('main.txt', '{% include "greeting.txt" %}');
+  Dict.SetTemplate('greeting.txt', 'Hello!');
+  AssertEquals('Hello!', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestIncludeSharesCallerContext;
+begin
+  Dict.SetTemplate('main.txt', '{% include "partial.txt" %}');
+  Dict.SetTemplate('partial.txt', 'Hello, {{ name }}!');
+  Ctx.SetVar('name', GingerStr('World'));
+  AssertEquals('Hello, World!', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestIncludeScopingDoesNotLeak;
+begin
+  Dict.SetTemplate('main.txt', '{% include "partial.txt" %}{{ x }}');
+  Dict.SetTemplate('partial.txt', '{% set x = 1 %}');
+  AssertEquals('', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestIncludeMissingTemplateRaises;
+begin
+  Dict.SetTemplate('main.txt', '{% include "nope.txt" %}');
+  try
+    Env.RenderTemplate('main.txt', Ctx);
+    Fail('expected EGingerTemplateNotFound for a missing included template');
+  except
+    on E: EGingerTemplateNotFound do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestExtendsOverridesOneBlock;
+begin
+  Dict.SetTemplate('base.txt',
+    '[{% block title %}Default Title{% endblock %}] [{% block body %}Default Body{% endblock %}]');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block title %}Child Title{% endblock %}');
+  AssertEquals('[Child Title] [Default Body]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestExtendsFallsBackToDefaultBlock;
+begin
+  Dict.SetTemplate('base.txt', '{% block body %}Default{% endblock %}');
+  Dict.SetTemplate('child.txt', '{% extends "base.txt" %}');
+  AssertEquals('Default', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestExtendsDiscardsNonBlockContent;
+begin
+  Dict.SetTemplate('base.txt', '[{% block body %}Default{% endblock %}]');
+  // Text and output outside any block, in a template that extends, never
+  // reach the rendered output (ADR-0007).
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}this text is never rendered{{ 1 / 0 }}' +
+    '{% block body %}Override{% endblock %}');
+  AssertEquals('[Override]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestExtendsMultiLevelChainNearestOverrideWins;
+begin
+  Dict.SetTemplate('base.txt',
+    '[{% block a %}A-base{% endblock %}] [{% block b %}B-base{% endblock %}]');
+  Dict.SetTemplate('mid.txt',
+    '{% extends "base.txt" %}{% block a %}A-mid{% endblock %}{% block b %}B-mid{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "mid.txt" %}{% block a %}A-child{% endblock %}');
+  // "a" is overridden at the child level (nearest wins over mid's own
+  // override); "b" is not touched by the child, so mid's override stands.
+  AssertEquals('[A-child] [B-mid]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestExtendsMustBeFirstTagIsAnError;
+begin
+  try
+    GingerParseTemplate('x{% extends "base.txt" %}');
+    Fail('expected a parse error when "extends" is not the first tag');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestExtendsWithoutEnvironmentRaises;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  Nodes := GingerParseTemplate('{% extends "base.txt" %}');
+  try
+    try
+      GingerRenderTemplate(Nodes, Ctx); // no Lookup
+      Fail('expected an error for {% extends %} with no environment');
+    except
+      on E: Exception do
+        ; // expected
+    end;
+  finally
+    FreeTplNodes(Nodes);
+  end;
 end;
 
 initialization

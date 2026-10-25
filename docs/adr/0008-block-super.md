@@ -113,3 +113,12 @@ of the expression language. The minimal `gvCallable` kind is narrow by
 design - it exists to make `super` a value, not to open up user-defined
 functions - so macros and general callables remain a distinct, larger,
 still-unscheduled piece of work.
+
+## Correction (ADR-0017, 2026-10-25)
+Point 1's "same name twice in an if/else → first occurrence wins" was
+never checked against real Jinja, and was wrong: Jinja raises `block
+'name' defined twice` at compile time for *any* repeated block name,
+if/else included, never evaluating which branch would run. ADR-0017
+corrects this to match - it is now a parse-time error, not a
+first-wins pick - after the old assumption masked a real rendering bug
+once ADR-0014 added `RegisterOwnBlocks`.

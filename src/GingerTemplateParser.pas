@@ -802,16 +802,20 @@ begin
 end;
 
 // Moves this template's own *top-level* {% macro %}/{% import %}/
-// {% from import %}/{% set %} nodes out of Nodes and into Ext.Preamble,
-// nilling the moved slots so a later FreeTplNodes(Nodes) does not
-// double-free them. Deliberately not recursive -- a macro/import/set
-// nested inside an if/for/with here is still ordinary non-block
-// content once the template extends something, discarded exactly as
-// before (ADR-0018 only restores the top-level case real Jinja
-// templates actually rely on: "extend layout, then {% from "forms"
-// import field %}, then call it inside a block" and "{% extends
-// "layout" %}{% set active_page = ... %}"). Must run before
-// CollectBlocks, which moves/nils block bodies out of the same array.
+// {% from import %}/{% set %} (either form) nodes out of Nodes and
+// into Ext.Preamble, nilling the moved slots so a later
+// FreeTplNodes(Nodes) does not double-free them. Deliberately not
+// recursive -- a macro/import/set nested inside an if/for/with here
+// is still ordinary non-block content once the template extends
+// something, discarded exactly as before (ADR-0018 only restores the
+// top-level case real Jinja templates actually rely on: "extend
+// layout, then {% from "forms" import field %}, then call it inside
+// a block" and "{% extends "layout" %}{% set active_page = ... %}").
+// Must run *after* CollectBlocks has already moved any {% block %}
+// nested inside a block-form {% set %}'s Body out to Ext -- otherwise
+// moving that set node here first would take the nested block with
+// it, dropping it from the override chain entirely (the bug the
+// ADR-0018 fix corrected; see ParseExtends's call order).
 procedure ExtractPreamble(Nodes: TGingerTplNodeArray; Ext: TGingerTplExtends);
 var
   I: Integer;
@@ -830,13 +834,19 @@ end;
 // inside {% if %}/{% for %}/{% with %}/{% set %}'s block form, and
 // inside another {% block %}'s own body (ADR-0012) -- and moves each
 // one's Body into Ext's (BlockNames, BlockBodies), consuming it (Body
-// set to nil) so Nodes can still be freed safely afterwards. If the
-// same name is found more than once at this level (e.g. one in each
-// branch of an if/else), only the first is kept: the child's control
-// flow around block tags is never evaluated, so which textual
-// occurrence "wins" is a parse-time, not a render-time, decision
-// (ADR-0008) -- matching how Jinja itself resolves block names
-// statically.
+// set to nil) so Nodes can still be freed safely afterwards.
+//
+// The AlreadyHave branch below is dead code as of ADR-0017: a name
+// repeating anywhere in one template, if/else branches included, is
+// now a parse-time error (CheckNoDuplicateBlockNames, called before
+// this), matching real Jinja's own "block 'name' defined twice" --
+// not the "first occurrence wins" this comment originally described
+// and ADR-0008 originally decided, which was never checked against
+// upstream and turned out to be wrong. Left in as a defensive
+// fallback; kept, not removed, since CheckNoDuplicateBlockNames and
+// this function's own traversal are two separate walks and any future
+// change to either should fail safe rather than silently reintroduce
+// the bug ADR-0017 fixed.
 procedure CollectBlocks(const Nodes: TGingerTplNodeArray; Ext: TGingerTplExtends);
 var
   I, J: Integer;
@@ -903,13 +913,22 @@ begin
     Node.ParentExpr := GingerParseExpr(RestAfterFirstWord(Cur.Value));
     Advance;
     Rest := ParseBody([], StopKW);
-    ExtractPreamble(Rest, Node);
     CheckNoDuplicateBlockNames(Rest);
     // Anything other than a {% block %} -- found anywhere, including
     // nested inside if/for -- produces no output once a template extends
     // something (ADR-0007/0008), so the whole tree is freed once every
     // block body has been moved out of it.
     CollectBlocks(Rest, Node);
+    // Must run *after* CollectBlocks: a block-form {% set %} (e.g.
+    // "{% set wrapper %}[...{% block inner %}...{% endblock %}...]
+    // {% endset %}") can have a {% block %} nested in its own Body.
+    // CollectBlocks already finds and moves that out (nilling just
+    // that slot, leaving the set node and its surrounding literal
+    // content otherwise intact) before ExtractPreamble ever sees the
+    // set node, so moving the now-block-free set node into the
+    // preamble here cannot drop that nested block from the override
+    // chain (ADR-0018 fix -- running this first was a real bug).
+    ExtractPreamble(Rest, Node);
     FreeTplNodes(Rest);
   except
     FreeTplNodes(Rest);

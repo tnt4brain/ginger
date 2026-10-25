@@ -120,14 +120,50 @@ type
     // one failed render's stranded frames or loop/macro variables into
     // the next one.
     procedure TestRaisingPathsLeaveCtxCleanForReuse;
+    procedure TestTopLevelBindingsDoNotSurviveBetweenSeparateRenders;
     // ADR-0018: a child's own top-level macro/import/from-import/set
     // survives {% extends %} discarding everything else.
-    procedure TestUpstreamMacroDefinedInChildCallableFromItsOwnBlock;
+    procedure TestChildsOwnMacroCallableFromBaseTemplateBody;
     procedure TestFromImportAfterExtendsUsableInsideBlock;
     procedure TestSetAfterExtendsVisibleToBaseTemplate;
+    procedure TestNearestLevelsPreambleBindingWinsOverAnAncestors;
+    // Ported from Jinja's tests/test_regression.py.
+    procedure TestUpstreamBlockFormSetSurvivesExtends;
+    procedure TestUpstreamSetAfterExtendsVisibleToAnIncludedTemplate;
+    // Ported from Jinja's tests/test_inheritance.py::TestBugFix.
+    procedure TestUpstreamFixedMacroScopingBug;
   end;
 
 implementation
+
+type
+  TTestStringArray = array of string;
+
+// Mirrors Python's str.split() with no argument: splits on runs of
+// whitespace, discarding empty results and leading/trailing
+// whitespace -- used to compare against an upstream test's own
+// ".split() == [...]" assertion without needing Ginger to match
+// Jinja's exact whitespace output byte-for-byte.
+function SplitOnWhitespace(const S: string): TTestStringArray;
+var
+  Words: TTestStringArray;
+  Count, I, Start: Integer;
+begin
+  Words := nil;
+  Count := 0;
+  I := 1;
+  while I <= Length(S) do
+  begin
+    while (I <= Length(S)) and (S[I] in [' ', #9, #10, #13]) do Inc(I);
+    if I > Length(S) then Break;
+    Start := I;
+    while (I <= Length(S)) and not (S[I] in [' ', #9, #10, #13]) do Inc(I);
+    SetLength(Words, Count + 1);
+    Words[Count] := Copy(S, Start, I - Start);
+    Inc(Count);
+  end;
+  Result := Words;
+end;
 
 function TTestGingerRender.RenderOf(const Source: string): string;
 var
@@ -135,7 +171,17 @@ var
 begin
   Nodes := GingerParseTemplate(Source);
   try
-    Result := GingerRenderTemplate(Nodes, Ctx);
+    // Render-scoped frame, matching TGingerEnvironment.RenderTemplate
+    // (ADR-0016 amendment) -- without it, a top-level {% macro %}/
+    // {% set %} from one RenderOf call would outlive it on Ctx,
+    // visible (and, once Nodes above is freed, dangling) to whatever
+    // this test calls RenderOf with next.
+    Ctx.PushFrame;
+    try
+      Result := GingerRenderTemplate(Nodes, Ctx);
+    finally
+      Ctx.PopFrame;
+    end;
   finally
     FreeTplNodes(Nodes);
   end;
@@ -761,10 +807,19 @@ begin
   Dict.SetTemplate('root.txt',
     '{% set wrapper %}[root-wrap-start{% block inner %}root-inner{% endblock %}root-wrap-end]{% endset %}{{ wrapper }}');
   Dict.SetTemplate('mid.txt',
-    '{% extends "root.txt" %}{% set wrapper %}[mid-wrap-start{% block inner %}mid-inner{% endblock %}mid-wrap-end]{% endset %}');
+    '{% extends "root.txt" %}{% set wrapper %}[mid-wrap-start{% block inner %}mid-inner|{{ super() }}{% endblock %}mid-wrap-end]{% endset %}');
+  // super() at *both* levels exercises the actual regressions this
+  // test's ExtractPreamble/ResolveExtendsChain ordering bugs risked:
+  // (1) taking the whole {% set %} node into the preamble before
+  // CollectBlocks ran would drop "inner" out of the override chain
+  // entirely; (2) rendering a preamble before RegisterOwnBlocks
+  // finished would leave this chain missing its root.txt fallback
+  // link, so mid's super() here would raise "no parent block" instead
+  // of reaching root-inner (ADR-0018's amendment).
   Dict.SetTemplate('child.txt',
-    '{% extends "mid.txt" %}{% block inner %}CHILD{% endblock %}');
-  AssertEquals('[root-wrap-startCHILDroot-wrap-end]', Env.RenderTemplate('child.txt', Ctx));
+    '{% extends "mid.txt" %}{% block inner %}CHILD|{{ super() }}{% endblock %}');
+  AssertEquals('[root-wrap-startCHILD|mid-inner|root-innerroot-wrap-end]',
+    Env.RenderTemplate('child.txt', Ctx));
 end;
 
 procedure TTestGingerRender.TestSuperChainReachesBaseTemplateThroughNestedBlock;
@@ -896,13 +951,11 @@ var
   end;
 
 begin
-  // A top-level {% macro %} binds its name via Ctx.SetVar, which -- on
-  // a brand-new Ctx with zero frames -- auto-pushes a frame-0 to hold
-  // it (by design: that's what lets the binding survive for a later
-  // render on the same, reused Ctx). That frame is permanent and has
-  // nothing to do with the raising paths this test is about, so it is
-  // established once, successfully, before recording the baseline.
-  RenderOf('{% macro warmup() %}{% endmacro %}');
+  // RenderOf (and TGingerEnvironment.RenderTemplate) now push/pop their
+  // own render-scoped frame around every call, so a top-level binding
+  // from one render never outlives it on a reused Ctx (ADR-0016
+  // amendment) -- FrameDepth/LoadDepth are expected back at exactly
+  // their pre-test values after every case below, no warmup needed.
   StartFrameDepth := Ctx.FrameDepth;
   StartLoadDepth := Ctx.LoadDepth;
 
@@ -949,15 +1002,97 @@ begin
   AssertEquals('', RenderOf('{{ i }}'));
 end;
 
-procedure TTestGingerRender.TestUpstreamMacroDefinedInChildCallableFromItsOwnBlock;
+procedure TTestGingerRender.TestTopLevelBindingsDoNotSurviveBetweenSeparateRenders;
 begin
-  // Ported from Jinja's tests/test_regression.py::test_fixed_macro_scoping_bug.
-  // A child template's own top-level {% macro %} must be callable from
-  // that same child's block override -- before ADR-0018, ParseExtends
-  // discarded every non-block node, so the macro never existed at all.
+  // A long-lived "globals" Ctx shared across requests must not let one
+  // render's top-level {% set %}/{% macro %} bleed into the next.
+  // RenderOf('{{ leaked }}') below would also be a use-after-free, not
+  // just a wrong answer, if the first render's frame had not been
+  // popped -- "m" would still point at a macro body belonging to Nodes
+  // that call's RenderOf already freed.
+  RenderOf('{% set leaked = 1 %}{% macro m() %}{% endmacro %}');
+  AssertEquals('', RenderOf('{{ leaked }}'));
+end;
+
+procedure TTestGingerRender.TestChildsOwnMacroCallableFromBaseTemplateBody;
+begin
+  // Not a verbatim upstream port (no current test_regression.py case
+  // matches this exact shape -- the two below are the real ports) --
+  // this is a Ginger-specific regression check for the general claim
+  // ADR-0018 makes: a child's own top-level macro must exist and be
+  // callable at all once the base template renders, including from a
+  // macro the base itself defines and calls in its own top-level
+  // content (not from inside a block override). Before ADR-0018,
+  // ParseExtends discarded every non-block node, so "p" never existed.
   Dict.SetTemplate('a.txt', '{% macro i() %}{{ p(''a'', b) }}{% endmacro %}' + '[{% for b in [1, 2] %}{{ i() }}{% endfor %}]');
   Dict.SetTemplate('b.txt', '{% extends "a.txt" %}{% macro p(a, b) %}{{ a }}{{ b }}{% endmacro %}');
   AssertEquals('[a1a2]', Env.RenderTemplate('b.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestUpstreamBlockFormSetSurvivesExtends;
+begin
+  // test_regression.py::test_block_set_with_extends. The block form of
+  // {% set %} (not just the inline form) must also survive extends --
+  // this is the exact case ExtractPreamble's first implementation got
+  // wrong (see ADR-0018's amendment): it must run after CollectBlocks
+  // has already moved any block nested inside a set body out to the
+  // override chain, not before.
+  Dict.SetTemplate('main.txt', '{% block body %}[{{ x }}]{% endblock %}');
+  Dict.SetTemplate('child.txt', '{% extends "main.txt" %}{% set x %}42{% endset %}');
+  AssertEquals('[42]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestUpstreamSetAfterExtendsVisibleToAnIncludedTemplate;
+begin
+  // test_regression.py::test_scopes_and_include.
+  Dict.SetTemplate('include.txt', '{{ var }}');
+  Dict.SetTemplate('base.txt', '{% include "include.txt" %}');
+  Dict.SetTemplate('child.txt', '{% extends "base.txt" %}{% set var = 42 %}');
+  AssertEquals('42', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestUpstreamFixedMacroScopingBug;
+var
+  Words: TTestStringArray;
+begin
+  // test_inheritance.py::TestBugFix.test_fixed_macro_scoping_bug.
+  // The one upstream case covering a three-level extends chain, the
+  // same macro name defined independently at two of those levels,
+  // doubly-nested blocks, and indented {% extends %} tags all at
+  // once -- exactly the shape ADR-0018's ordering bugs needed to go
+  // wrong in (preamble-before-RegisterOwnBlocks, and child-first
+  // instead of nearest-wins ordering). Output compared word-by-word
+  // (SplitOnWhitespace), matching the upstream assertion's own
+  // ".split() == [...]" rather than Ginger's exact whitespace, since
+  // Ginger has no trim_blocks/lstrip_blocks equivalent to the test's
+  // own template indentation.
+  Dict.SetTemplate('test.html',
+    #10 + '        {% extends ''details.html'' %}' + #10 + #10 +
+    '        {% macro my_macro() %}' + #10 +
+    '        my_macro' + #10 +
+    '        {% endmacro %}' + #10 + #10 +
+    '        {% block inner_box %}' + #10 +
+    '            {{ my_macro() }}' + #10 +
+    '        {% endblock %}' + #10 + '            ');
+  Dict.SetTemplate('details.html',
+    #10 + '        {% extends ''standard.html'' %}' + #10 + #10 +
+    '        {% macro my_macro() %}' + #10 +
+    '        my_macro' + #10 +
+    '        {% endmacro %}' + #10 + #10 +
+    '        {% block content %}' + #10 +
+    '            {% block outer_box %}' + #10 +
+    '                outer_box' + #10 +
+    '                {% block inner_box %}' + #10 +
+    '                    inner_box' + #10 +
+    '                {% endblock %}' + #10 +
+    '            {% endblock %}' + #10 +
+    '        {% endblock %}' + #10 + '        ');
+  Dict.SetTemplate('standard.html',
+    #10 + '        {% block content %}&nbsp;{% endblock %}' + #10 + '        ');
+  Words := SplitOnWhitespace(Env.RenderTemplate('test.html', Ctx));
+  AssertEquals(2, Length(Words));
+  AssertEquals('outer_box', Words[0]);
+  AssertEquals('my_macro', Words[1]);
 end;
 
 procedure TTestGingerRender.TestFromImportAfterExtendsUsableInsideBlock;
@@ -987,6 +1122,23 @@ begin
     '{% extends "layout.txt" %}{% set active_page = "index" %}' +
     '{% block body %}Body{% endblock %}');
   AssertEquals('[index|Body]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestNearestLevelsPreambleBindingWinsOverAnAncestors;
+begin
+  // Every level's preamble writes into the same Ctx frame, so running
+  // them in the wrong order would let the *farthest* ancestor's
+  // same-named binding win instead of the nearest template's --
+  // exactly backwards from how a block override already picks
+  // nearest-wins. mid.txt and child.txt each define their own "btn"
+  // macro; child's block must see its own.
+  Dict.SetTemplate('root.txt', '[{% block body %}{% endblock %}]');
+  Dict.SetTemplate('mid.txt',
+    '{% extends "root.txt" %}{% macro btn() %}MID{% endmacro %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "mid.txt" %}{% macro btn() %}CHILD{% endmacro %}' +
+    '{% block body %}{{ btn() }}{% endblock %}');
+  AssertEquals('[CHILD]', Env.RenderTemplate('child.txt', Ctx));
 end;
 
 initialization

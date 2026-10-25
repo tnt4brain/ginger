@@ -21,11 +21,17 @@ for the rest of the render:
   Jinja's own documented "Highlighting Active Menu Items" pattern,
   where the *base* template's own top-level content (not a block)
   reads `active_page`.
-- Jinja's own regression test `test_fixed_macro_scoping_bug`: a
-  child's own top-level macro, called from that same child's block
-  override.
+- Jinja's own regression tests `test_block_set_with_extends` and
+  `test_scopes_and_include`: the block *form* of `{% set %}`, and a
+  `{% set %}` after `{% extends %}` being visible to a template the
+  base pulls in via `{% include %}`.
+- `test_inheritance.py::TestBugFix.test_fixed_macro_scoping_bug`: a
+  three-level extends chain with the same macro name defined
+  independently at two levels, doubly-nested blocks, and indented
+  `{% extends %}` tags - the one upstream case covering all of this
+  ADR's moving parts (and both ordering bugs below) at once.
 
-Ginger's `ParseExtends`/`CollectBlocks` discarded all three of these
+Ginger's `ParseExtends`/`CollectBlocks` discarded all of these
 outright, so none of them worked - a real gap for the Flask-style
 templating this project aims to support, where base-layout-plus-
 shared-macros is close to the default way templates are organized.
@@ -33,21 +39,29 @@ shared-macros is close to the default way templates are organized.
 ## Decision
 A template's own top-level (not nested inside `if`/`for`/`with`)
 `{% macro %}`, `{% import %}`, `{% from import %}`, and `{% set %}`
-nodes now survive `{% extends %}` as a **preamble**, run against the
-live `Ctx` - child-first - before the resolved base template renders.
+(either form) nodes now survive `{% extends %}` as a **preamble**,
+run against the live `Ctx` before the resolved base template renders.
 Everything else a child puts outside a block (plain text, output,
 `{% include %}`, and anything nested inside `if`/`for`/`with`) is
 still discarded exactly as ADR-0007 decided; this amends that
 decision only for the four binding-producing top-level node kinds.
 
-"Child-first" means: when a three-level `a extends b extends c`
-chain resolves, `b`'s preamble runs, then (recursing up)
-`c`'s preamble runs if `c` also extends something, and so on, each
-level's own preamble running before the chain moves one level closer
-to the eventual, actually-rendered base template. A name a closer
-child binds is therefore visible to everything above it in the
-chain - including the base template's own top-level content, which is
-what the `active_page` trick needs.
+Preambles run **nearest-wins**, mirroring how a block override is
+already resolved: when a three-level `a extends b extends c` chain
+resolves, `c`'s own preamble runs first (the recursive call into the
+parent happens before anything renders), then `b`'s, with `a`'s - the
+actual child - running last, immediately before that resolved base
+template's body renders. A name `b` and `a` both bind therefore ends
+up as `a`'s value, not `b`'s. This corrects the ADR's first draft,
+which ran preambles child-first; that order is backwards, since every
+level writes into the same `Ctx` frame and child-first leaves the
+*farthest* ancestor's binding standing instead of the nearest
+template's (`TestNearestLevelsPreambleBindingWinsOverAnAncestors`
+exercises this directly: `mid.txt` and `child.txt` each define their
+own `btn()` macro; the child's block must see its own, not mid's).
+The `active_page` trick still works under nearest-wins, since every
+preamble - nearest included - still finishes before the eventual base
+template's body renders.
 
 ## Implementation
 - `TGingerTplExtends` gains a `Preamble: TGingerTplNodeArray` field
@@ -60,32 +74,79 @@ what the `active_page` trick needs.
   `varargs`/`kwargs`/`caller`, however unlikely in practice).
 - A new, non-recursive `ExtractPreamble` (`src/GingerTemplateParser.pas`)
   moves top-level `TGingerTplMacro`/`TGingerTplImport`/
-  `TGingerTplFromImport`/`TGingerTplSet` nodes out of the child's
-  parsed body and into `Ext.Preamble`, nilling the moved slots so the
-  remaining tree can still be freed safely. Runs in `ParseExtends`
-  *before* `CheckNoDuplicateBlockNames` and `CollectBlocks`, which
-  both still only ever see block tags and the control-flow wrappers
-  around them.
-- `ResolveExtendsChain` (`src/GingerRender.pas`) renders
-  `Ext.Preamble` against `Ctx` - discarding the returned text, the
-  same way `{% import %}` already discards a module's rendered text
-  and keeps only its bindings - right after merging that level's
-  block overrides and before recursing into the parent template.
+  `TGingerTplFromImport`/`TGingerTplSet` nodes (either set form) out
+  of the child's parsed body and into `Ext.Preamble`, nilling the
+  moved slots so the remaining tree can still be freed safely. Runs
+  in `ParseExtends` *after* `CollectBlocks`, not before - the first
+  draft ran it first, which was a real bug: a block-form `{% set %}`
+  can itself have a `{% block %}` nested in its own body (e.g.
+  `{% set wrapper %}[...{% block inner %}...{% endblock %}...]
+  {% endset %}`, ADR-0012/0013's shape), and moving the whole set
+  node into the preamble before `CollectBlocks` ever saw it would
+  both drop that nested block from the override chain *and* render
+  the block's content away during the preamble pass. Running
+  `ExtractPreamble` after `CollectBlocks` means any such nested block
+  has already been moved out (its slot nilled in place, the
+  surrounding set node and its remaining literal content otherwise
+  untouched) before the set node itself is moved - safe either way.
+- `ResolveExtendsChain` (`src/GingerRender.pas`) *collects* each
+  level's `Ext.Preamble` into a flat `Preambles` array - appended
+  after the recursive call, so nearest-last ordering holds - but does
+  **not** render anything itself. `GingerRenderTemplate` renders the
+  whole collected list once, discarding the returned text (same as
+  `{% import %}` keeps only a module's bindings), *after*
+  `RegisterOwnBlocks` has finished and *before* the resolved
+  template's own body renders. Rendering a preamble any earlier (the
+  first draft did this inside `ResolveExtendsChain` itself) was a real
+  bug: a block-form `{% set %}` with a `{% block %}` nested in its own
+  body still has that block *node* sitting in the set's body after
+  `CollectBlocks` runs - `CollectBlocks` moves the block's own content
+  out and nils the block node's `Body`, but leaves the block node
+  itself in place - so rendering that set node as a preamble walks
+  straight into `RenderBody`'s ordinary block/`super()` handling,
+  against an `Overrides` that is still missing every ancestor further
+  up the chain and the base template's own fallback link (which
+  `RegisterOwnBlocks` hasn't registered yet at that point). A
+  `super()` call reaching the end of that still-incomplete chain would
+  raise "no parent block" for an otherwise-valid template.
+- `TGingerEnvironment.RenderTemplate` (`src/GingerLoader.pas`) now
+  pushes/pops its own render-scoped frame around the whole render -
+  this amendment surfaced a latent bug that predates this ADR (see
+  ADR-0016's amendment): without a frame scoped to one render, every
+  top-level binding, preamble bindings included, landed in `Ctx`'s
+  permanent frame 0 and outlived the call.
 - A leading **whitespace-only** text node before `{% extends %}` is
   now also accepted (real Jinja allows this - the tag commonly sits
   on its own source line); only genuinely non-whitespace content
   before it is still a parse error, unchanged from ADR-0007.
 
 ## Test strategy
-- `TestUpstreamMacroDefinedInChildCallableFromItsOwnBlock`: adapted
-  from Jinja's `test_fixed_macro_scoping_bug` - a child's own
-  top-level macro, called from a macro the base template defines and
-  invokes in its own top-level content.
+- `TestUpstreamFixedMacroScopingBug`: the real
+  `test_fixed_macro_scoping_bug` port described above, compared
+  word-by-word via a `SplitOnWhitespace` test helper (mirroring the
+  upstream assertion's own `.split() == [...]`) since Ginger has no
+  `trim_blocks`/`lstrip_blocks` equivalent to match the source
+  template's indentation whitespace exactly.
+- `TestChildsOwnMacroCallableFromBaseTemplateBody`: a Ginger-specific
+  check (not a verbatim upstream port) that a child's own top-level
+  macro exists and is callable at all once the base renders, including
+  from a macro the base itself defines and invokes in its own
+  top-level content.
+- `TestUpstreamBlockFormSetSurvivesExtends` /
+  `TestUpstreamSetAfterExtendsVisibleToAnIncludedTemplate`: ported
+  from `test_regression.py`'s `test_block_set_with_extends` and
+  `test_scopes_and_include`.
 - `TestFromImportAfterExtendsUsableInsideBlock`: extend, then
   `{% from %} import`, then call the imported macro from inside a
   block override.
 - `TestSetAfterExtendsVisibleToBaseTemplate`: the `active_page` trick,
   read by the base template's own top-level content (not a block).
+- `TestNearestLevelsPreambleBindingWinsOverAnAncestors`: the
+  nearest-wins ordering fix above.
+- `TestBlockNestedInsideSetBlockFormOverriddenThroughExtends` (an
+  existing ADR-0013 test) gained a `super()` call in its child
+  override, which is exactly what the `ExtractPreamble`/`CollectBlocks`
+  ordering bug above would have broken.
 - `TestWhitespaceOnlyTextBeforeExtendsIsAllowed`: a leading newline
   and indentation before `{% extends %}` no longer errors.
 

@@ -23,6 +23,16 @@ type
 // Lookup resolves {% include %}/{% extends %} by name (see ADR-0007); pass
 // nil when the template is known not to use either (every existing caller
 // before ADR-0007 does this). Using either tag with no Lookup raises.
+//
+// Deliberately pushes/pops no frame of its own -- {% include %}/
+// {% import %} already push one before calling this recursively, and
+// {% import %}'s ModuleCtx.DumpFrame(0)/TakeOwnedObjects(0) depend on a
+// module's top-level bindings landing in *that* frame, not one more
+// level in. TGingerEnvironment.RenderTemplate (GingerLoader.pas) is the
+// render-scoped entry point real callers should use; calling this
+// function directly on a Ctx shared across multiple renders, bypassing
+// that wrapper, reproduces the same unbounded-growth/use-after-free
+// risk ADR-0016's amendment fixed there.
 function GingerRenderTemplate(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
   Lookup: TGingerTemplateLookup = nil): string;
 
@@ -455,9 +465,26 @@ end;
 // chained, merging block overrides as it goes (a name already present --
 // from a closer descendant -- wins over one found further up), and returns
 // the Nodes of whichever template is *not* itself a single extends node --
-// the one that actually gets rendered.
+// the one that actually gets rendered. Each level's own Preamble is
+// *collected* into Preambles (nearest-last; see below) but deliberately
+// not rendered here -- GingerRenderTemplate renders the whole collected
+// list once, after RegisterOwnBlocks has finished, and before the
+// resolved template's own body (ADR-0018 amendment). Rendering a
+// preamble this early would run it against an incomplete Overrides: a
+// block-form {% set %} that itself has a {% block %} nested in its own
+// body still has that block *node* sitting in the set's Body after
+// CollectBlocks runs (CollectBlocks moves the block's own content out
+// and nils the block node's Body, but leaves the block node itself in
+// place) -- so rendering that set node as a preamble walks straight into
+// RenderBody's normal TGingerTplBlock/super() handling, against
+// whatever Overrides looks like *at that point in the recursion*, which
+// is missing every ancestor further up the chain and the base
+// template's own fallback link (RegisterOwnBlocks hasn't run yet). A
+// super() call reaching the end of that still-incomplete chain would
+// raise "no parent block" for an otherwise-valid template.
 function ResolveExtendsChain(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
-  Lookup: TGingerTemplateLookup; var Overrides: TGingerBlockOverrideArray): TGingerTplNodeArray;
+  Lookup: TGingerTemplateLookup; var Overrides: TGingerBlockOverrideArray;
+  var Preambles: TGingerTplNodeArray): TGingerTplNodeArray;
 var
   Ext: TGingerTplExtends;
   ParentName: TGingerValue;
@@ -488,21 +515,26 @@ begin
   if ParentName.Kind <> gvString then
     raise EGingerEvalError.Create('Ginger: {% extends %} name must be a string');
 
-  // This level's own top-level macro/import/from-import/set bindings
-  // run now, against the live Ctx, before resolving anything further
-  // up the chain -- child-first, so a block further up this function's
-  // recursion (i.e. further toward the root) sees them already bound,
-  // matching "extend layout, then {% from "forms.html" import field %},
-  // then use it inside a block" and the "{% set active_page = ... %}"
-  // trick (ADR-0018). The rendered text is discarded; only the
-  // bindings matter, same as {% import %} itself.
-  RenderBody(Ext.Preamble, Ctx, Lookup, Overrides);
-
   Ctx.PushLoad(ParentName.StrVal);
   try
-    Result := ResolveExtendsChain(Lookup(ParentName.StrVal), Ctx, Lookup, Overrides);
+    Result := ResolveExtendsChain(Lookup(ParentName.StrVal), Ctx, Lookup, Overrides, Preambles);
   finally
     Ctx.PopLoad;
+  end;
+
+  // Appended *after* the recursive call: every ancestor further up the
+  // chain (reached above) is already in Preambles by now, so this
+  // level's own nodes land last -- nearest-wins once the whole list
+  // finally renders in GingerRenderTemplate, mirroring how a block
+  // override already picks the nearest definition. Child-first
+  // (appending before recursing) was tried first and is wrong: every
+  // preamble writes into the same Ctx frame when it eventually renders,
+  // so child-first order would leave the *farthest* ancestor's
+  // same-named binding standing, not the nearest template's.
+  for I := 0 to High(Ext.Preamble) do
+  begin
+    SetLength(Preambles, Length(Preambles) + 1);
+    Preambles[High(Preambles)] := Ext.Preamble[I];
   end;
 end;
 
@@ -739,11 +771,21 @@ var
   Overrides: TGingerBlockOverrideArray;
   ResolvedNodes: TGingerTplNodeArray;
   Registered: TGingerStringArray;
+  Preambles: TGingerTplNodeArray;
 begin
   Overrides := nil;
-  ResolvedNodes := ResolveExtendsChain(Nodes, Ctx, Lookup, Overrides);
+  Preambles := nil;
+  ResolvedNodes := ResolveExtendsChain(Nodes, Ctx, Lookup, Overrides, Preambles);
   Registered := nil;
   RegisterOwnBlocks(ResolvedNodes, Overrides, Registered);
+  // Rendered only now, after Overrides is fully finalized (every
+  // ancestor's block override merged in, and the base template's own
+  // fallback links registered by RegisterOwnBlocks just above) -- see
+  // ResolveExtendsChain's comment for why rendering any earlier, while
+  // the chain was still being resolved, was a real bug (ADR-0018
+  // amendment). Text discarded; only the bindings matter, same as
+  // {% import %} itself.
+  RenderBody(Preambles, Ctx, Lookup, Overrides);
   Result := RenderBody(ResolvedNodes, Ctx, Lookup, Overrides);
   if (Result <> '') and (Result[Length(Result)] = #10) then
   begin

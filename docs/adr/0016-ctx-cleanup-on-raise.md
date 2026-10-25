@@ -81,9 +81,46 @@ filter call on top of the macro call itself). The new test recurses to
 99 levels (`MaxLoadDepth - 1`) through exactly that heavier shape and
 asserts the full expected output, succeeding cleanly.
 
+## Amendment: a fourth spot, found while implementing ADR-0018
+`TGingerEnvironment.RenderTemplate` (`src/GingerLoader.pas`) never
+pushed a frame of its own, and neither did `GingerRenderTemplate`.
+Every top-level `{% set %}`/`{% macro %}` binds via `Ctx.SetVar`,
+which auto-pushes frame 0 the first time it runs on a `Ctx` with zero
+frames - but that frame is never popped afterwards, so it is
+permanent, not render-scoped: a second, later render on the same
+reused `Ctx` would see the first render's top-level bindings still
+live, and - worse - any macro callable from that first render still
+reachable even after the `TGingerTplNodeArray` defining its body had
+already been freed, a straightforward use-after-free the moment that
+stale callable is ever invoked. This is exactly the same class of bug
+this ADR already fixed for the raising paths, just on the *success*
+path instead, and it is why the original `TestRaisingPathsLeaveCtxCleanForReuse`
+needed a `warmup` render to get a stable baseline `FrameDepth` at
+all - a tell that should have been caught sooner.
+
+Fixed by having `TGingerEnvironment.RenderTemplate` push/pop its own
+render-scoped frame around the whole call (the test helper `RenderOf`
+in `tests/TestGingerRender.pas` does the same, for the same reason).
+`GingerRenderTemplate` itself stays frame-neutral, since `{% include %}`
+and `{% import %}` already push their own frame before calling it
+recursively, and `{% import %}`'s `ModuleCtx.DumpFrame(0)`/
+`TakeOwnedObjects(0)` specifically depend on a module's top-level
+bindings landing in *that* frame, not one more level in - pushing a
+frame inside `GingerRenderTemplate` itself would break that.
+
+With the fix, `TestRaisingPathsLeaveCtxCleanForReuse`'s `warmup` call
+is gone - `FrameDepth` is simply `0` throughout, as it should be for
+a fresh `Ctx` with nothing render-scoped left standing between calls.
+A new test, `TestTopLevelBindingsDoNotSurviveBetweenSeparateRenders`,
+locks in the fix directly: it renders `{% set leaked = 1 %}
+{% macro m() %}{% endmacro %}` on a `Ctx`, then renders `{{ leaked }}`
+on that same `Ctx` and asserts empty output.
+
 ## Consequences
 A `TGingerContext` can now be reused across multiple renders,
-including ones that raise, without accumulating stale frames or a
-shrinking `LoadChain` budget - a prerequisite for sharing one globals
-context across requests in a host application, which real Jinja
-supports and this project aims to support too.
+including ones that raise, without accumulating stale frames, a
+shrinking `LoadChain` budget, or (per the amendment above) bindings
+and macro callables that outlive the render that created them - a
+prerequisite for sharing one globals context across requests in a
+host application, which real Jinja supports and this project aims to
+support too.

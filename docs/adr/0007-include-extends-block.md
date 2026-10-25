@@ -111,3 +111,13 @@ smaller templates spliced into a page - are now possible. The explicit
 gaps (no `super()`, no `scoped`) mean the common "page extends layout,
 overrides two blocks" shape works, but calling the parent block's own
 content from inside an override does not yet.
+
+## Amendment (ADR-0018, 2026-10-25)
+"Anything other than a `{% block %}` tag is discarded" turned out to
+be too broad: a child's own top-level `{% macro %}`/`{% import %}`/
+`{% from import %}`/`{% set %}` now survives as a `Preamble`, since
+real templates routinely rely on exactly those four surviving
+`{% extends %}` (shared form-macro imports, the `active_page` trick).
+Plain text, output, `{% include %}`, and anything nested inside
+`if`/`for`/`with` are still discarded, unchanged from this ADR's
+original decision.

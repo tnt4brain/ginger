@@ -161,7 +161,26 @@ end;
 
 function TGingerEnvironment.RenderTemplate(const Name: string; Ctx: TGingerContext): string;
 begin
-  Result := GingerRenderTemplate(GetTemplate(Name), Ctx, @GetTemplate);
+  // A render-scoped frame, popped (and anything it owns, e.g. a
+  // top-level macro, freed) when this call returns -- without it,
+  // every top-level {% set %}/{% macro %}/preamble binding from this
+  // render lands in Ctx's permanent frame 0 and outlives the call,
+  // which is a real problem for a Ctx reused across many renders (a
+  // long-lived "globals" Ctx shared across requests, ADR-0016's
+  // stated case): unbounded growth, and a use-after-free the moment a
+  // later render invokes a macro callable whose body was already
+  // freed with the template Nodes that defined it (ADR-0016 amendment).
+  // GingerRenderTemplate itself stays frame-neutral -- {% include %}/
+  // {% import %} already push their own frame before calling it
+  // recursively, and import's ModuleCtx.DumpFrame(0)/
+  // TakeOwnedObjects(0) specifically depend on a module's top-level
+  // bindings landing in *that* frame, not one more level in.
+  Ctx.PushFrame;
+  try
+    Result := GingerRenderTemplate(GetTemplate(Name), Ctx, @GetTemplate);
+  finally
+    Ctx.PopFrame;
+  end;
 end;
 
 end.

@@ -16,9 +16,40 @@ type
 function GingerParseExpr(const Source: string): TGingerNode;
 
 // Same as GingerParseExpr, but over an already-tokenized slice. Used by
-// GingerTemplateParser to parse the "x in y" iterable part of a "{% for %}"
-// header, where the tokens either side of the keyword "in" are split first.
+// GingerTemplateParser wherever a tag header is tokenized once and a
+// sub-range of it (an already-isolated single expression, requiring the
+// whole slice to be consumed -- e.g. "{% set %}"'s Expr, a "{% with %}"
+// binding's value, a "{% call %}"'s callee) needs full, unrestricted
+// parsing. Does NOT handle "{% for %}"'s iterable -- see
+// GingerParseIterableTokens below, needed there specifically because the
+// iterable must not be required to consume the whole slice (an inline
+// "if"/"recursive" clause can follow it) and must disable ternary syntax
+// at its own top level (ADR-0032).
 function GingerParseExprTokens(const Tokens: TGingerExprTokenArray): TGingerNode;
+
+// ADR-0032: parses a single expression (no bare top-level tuple) starting
+// at Tokens[0], WITHOUT requiring the whole array to be consumed, and
+// reports in EndPos the index of the first unconsumed token. WithCondExpr
+// mirrors Jinja's parse_expression(with_condexpr=...): False means a bare
+// "a if b [else c]" is not read as a ternary here, so the "if" is left for
+// the caller (a for-loop's inline filter clause) to see untouched -- a
+// nested ternary inside parens is unaffected, since that recurses into a
+// fresh ParseExpression call with the default True. Used by
+// GingerTemplateParser to split a "{% for %}" header's iterable/test/
+// recursive parts by genuinely parsing them left to right (like Jinja's own
+// recursive-descent parser does), instead of pre-scanning for the keywords
+// "if"/"recursive", which cannot tell "recursive" used as the structural
+// flag from "recursive" used as a plain test expression (e.g. a boolean
+// variable literally named "recursive").
+function GingerParseExprTokensPartial(const Tokens: TGingerExprTokenArray;
+  WithCondExpr: Boolean; out EndPos: Integer): TGingerNode;
+
+// Same idea as GingerParseExprTokensPartial, but for a for-loop's iterable,
+// which (like Jinja's parse_tuple) may itself be a bare, unparenthesized
+// top-level tuple ("{% for x in 1, 2, 3 %}") and is always parsed with
+// WithCondExpr=False.
+function GingerParseIterableTokens(const Tokens: TGingerExprTokenArray;
+  out EndPos: Integer): TGingerNode;
 
 implementation
 
@@ -37,8 +68,9 @@ type
     function ExpectName: string;
     procedure Fail(const Msg: string);
 
-    function ParseTupleOrExpr(ExplicitParens, TopLevel: Boolean): TGingerNode;
-    function ParseExpression: TGingerNode;
+    function ParseTupleOrExpr(ExplicitParens, TopLevel: Boolean;
+      WithCondExpr: Boolean = True): TGingerNode;
+    function ParseExpression(WithCondExpr: Boolean = True): TGingerNode;
     function ParseOr: TGingerNode;
     function ParseAnd: TGingerNode;
     function ParseNot: TGingerNode;
@@ -59,6 +91,7 @@ type
   public
     constructor Create(const ATokens: TGingerExprTokenArray);
     function ParseTop: TGingerNode;
+    function CurrentPos: Integer;
   end;
 
 function MakeConst(Kind: TGingerConstKind): TGingerConst;
@@ -79,6 +112,11 @@ end;
 function TParser.Cur: TGingerExprToken;
 begin
   Result := Tokens[Pos];
+end;
+
+function TParser.CurrentPos: Integer;
+begin
+  Result := Pos;
 end;
 
 function TParser.PeekTok(Offset: Integer): TGingerExprToken;
@@ -131,7 +169,8 @@ begin
     Fail('unexpected trailing token "' + Cur.Text + '"');
 end;
 
-function TParser.ParseTupleOrExpr(ExplicitParens, TopLevel: Boolean): TGingerNode;
+function TParser.ParseTupleOrExpr(ExplicitParens, TopLevel: Boolean;
+  WithCondExpr: Boolean): TGingerNode;
 var
   Args: TGingerNodeArray;
   IsTuple: Boolean;
@@ -153,7 +192,7 @@ begin
     if Length(Args) > 0 then ExpectOp(',');
     if AtTupleEnd then Break;
     SetLength(Args, Length(Args) + 1);
-    Args[High(Args)] := ParseExpression;
+    Args[High(Args)] := ParseExpression(WithCondExpr);
     if CurIsOp(',') then
       IsTuple := True
     else
@@ -172,12 +211,13 @@ begin
 end;
 
 // condexpr: ThenExpr if Test else ElseExpr
-function TParser.ParseExpression: TGingerNode;
+function TParser.ParseExpression(WithCondExpr: Boolean): TGingerNode;
 var
   ThenExpr, TestExpr, ElseExpr: TGingerNode;
   Node: TGingerCondExpr;
 begin
   Result := ParseOr;
+  if not WithCondExpr then Exit;
   while CurIsName('if') do
   begin
     Advance;
@@ -811,6 +851,34 @@ end;
 function GingerParseExpr(const Source: string): TGingerNode;
 begin
   Result := GingerParseExprTokens(GingerLexExpr(Source));
+end;
+
+function GingerParseExprTokensPartial(const Tokens: TGingerExprTokenArray;
+  WithCondExpr: Boolean; out EndPos: Integer): TGingerNode;
+var
+  P: TParser;
+begin
+  P := TParser.Create(Tokens);
+  try
+    Result := P.ParseExpression(WithCondExpr);
+    EndPos := P.CurrentPos;
+  finally
+    P.Free;
+  end;
+end;
+
+function GingerParseIterableTokens(const Tokens: TGingerExprTokenArray;
+  out EndPos: Integer): TGingerNode;
+var
+  P: TParser;
+begin
+  P := TParser.Create(Tokens);
+  try
+    Result := P.ParseTupleOrExpr(False, True, False);
+    EndPos := P.CurrentPos;
+  finally
+    P.Free;
+  end;
 end;
 
 end.

@@ -73,6 +73,26 @@ end;
 function RenderBody(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
   Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray): string; forward;
 
+// Shared by a "{% for %}"'s per-item body iteration and its ADR-0032
+// inline-"if" filter pass -- both bind the same loop target(s) to the same
+// kind of value the same way (single name, or tuple-unpacking into several).
+procedure BindForLoopTargets(Ctx: TGingerContext; const VarNames: array of string;
+  const Item: TGingerValue);
+var
+  K: Integer;
+begin
+  if Length(VarNames) = 1 then
+    Ctx.SetVar(VarNames[0], Item)
+  else
+  begin
+    if (Item.Kind <> gvList) or (Length(Item.ListVal) <> Length(VarNames)) then
+      raise EGingerEvalError.Create('Ginger: cannot unpack this loop item into ' +
+        IntToStr(Length(VarNames)) + ' names');
+    for K := 0 to High(VarNames) do
+      Ctx.SetVar(VarNames[K], Item.ListVal[K]);
+  end;
+end;
+
 // ADR-0021/0020: wraps a text producer's (macro/caller()/super()/
 // block-form {% set %}) rendered body as a value -- Safe when Ctx has
 // autoescape on, since this is template-authored markup, not a raw
@@ -698,7 +718,7 @@ var
   Macro: TGingerMacroCallable;
   LoopState: TGingerLoopCallable;
   LoopDict: TGingerValue;
-  K: Integer;
+  Filtered: TGingerValueArray;
   BindName: string;
   Found: Boolean;
   CallBlk: TGingerTplCallBlock;
@@ -766,6 +786,34 @@ begin
         Items := nil;
       end;
 
+      // ADR-0032: filter eagerly, before anything loop.*-related is built,
+      // so index/first/last/length/revindex/cycle all reflect the filtered
+      // sequence, not the original one (matches upstream: the generated
+      // Python wraps a filtering generator around the iterable *before*
+      // LoopContext ever sees it). Evaluated in its own scratch frame with
+      // only the loop target(s) bound -- "loop" is deliberately not set
+      // here, same as upstream's separate test_frame (see TGingerTplFor.Test's
+      // doc comment for the one place this still differs from upstream).
+      if (Length(Items) > 0) and Assigned(TGingerTplFor(Node).Test) then
+      begin
+        Filtered := [];
+        Ctx.PushFrame;
+        try
+          for J := 0 to High(Items) do
+          begin
+            BindForLoopTargets(Ctx, TGingerTplFor(Node).VarNames, Items[J]);
+            if GingerIsTruthy(GingerEvalExpr(TGingerTplFor(Node).Test, Ctx)) then
+            begin
+              SetLength(Filtered, Length(Filtered) + 1);
+              Filtered[High(Filtered)] := Items[J];
+            end;
+          end;
+        finally
+          Ctx.PopFrame;
+        end;
+        Items := Filtered;
+      end;
+
       if Length(Items) = 0 then
         Result := Result + RenderBody(TGingerTplFor(Node).ElseBody, Ctx, Lookup, Overrides)
       else
@@ -784,17 +832,7 @@ begin
             Ctx.PushFrame;
             try
               LoopState.Index0 := J;
-              if Length(TGingerTplFor(Node).VarNames) = 1 then
-                Ctx.SetVar(TGingerTplFor(Node).VarNames[0], Items[J])
-              else
-              begin
-                if (Items[J].Kind <> gvList) or
-                   (Length(Items[J].ListVal) <> Length(TGingerTplFor(Node).VarNames)) then
-                  raise EGingerEvalError.Create('Ginger: cannot unpack this loop item into ' +
-                    IntToStr(Length(TGingerTplFor(Node).VarNames)) + ' names');
-                for K := 0 to High(TGingerTplFor(Node).VarNames) do
-                  Ctx.SetVar(TGingerTplFor(Node).VarNames[K], Items[J].ListVal[K]);
-              end;
+              BindForLoopTargets(Ctx, TGingerTplFor(Node).VarNames, Items[J]);
 
               LoopDict := GingerEmptyDict;
               LoopDict := GingerDictSet(LoopDict, 'index', GingerInt(J + 1));

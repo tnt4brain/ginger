@@ -24,6 +24,23 @@ type
     procedure TestSimpleFor;
     // TestForLoop.test_else
     procedure TestForElse;
+    // ADR-0032: "{% for x in y if test %}" parses the inline filter clause
+    // as a separate Test field, not as part of the iterable expression.
+    procedure TestForInlineIfParsesAsFilterClause;
+    // ADR-0032: with_condexpr=False for the iterable means a bare,
+    // unparenthesized "if" always introduces the filter clause above --
+    // never a ternary, even though the general expression grammar allows
+    // "a if b [else c]". Regression test: before this ADR, Ginger's parser
+    // had no such restriction and silently (mis)parsed this whole template
+    // as one ternary iterable with no loop filter at all.
+    procedure TestForBareIfInIterableIsAlwaysAFilterNotATernary;
+    // ADR-0032: a parenthesized ternary is unambiguous and still works as
+    // the iterable, since it recurses into a fresh, unrestricted parse.
+    procedure TestForIterableAllowsAParenthesizedTernary;
+    // ADR-0032: "recursive" is rejected with a clear error, not silently
+    // misparsed or ignored -- it's deferred to a later ADR (recursive loops
+    // need their own design: see ADR-0033 in the project memory).
+    procedure TestForRecursiveIsRejectedWithAClearError;
     // TestSet.test_normal
     procedure TestInlineSet;
     // TestSet.test_block
@@ -123,6 +140,79 @@ begin
   finally
     FreeTplNodes(Nodes);
   end;
+end;
+
+procedure TTestGingerTemplateParser.TestForInlineIfParsesAsFilterClause;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  Nodes := GingerParseTemplate('{% for item in seq if item > 1 %}{{ item }}{% endfor %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(for item (name seq) (if (compare (name item) (gt (int 1)))) ' +
+      '((output (name item))) ())', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestForBareIfInIterableIsAlwaysAFilterNotATernary;
+var
+  Raised: Boolean;
+  Nodes: TGingerTplNodeArray;
+begin
+  Raised := False;
+  try
+    // Before ADR-0032, Ginger parsed the iterable with full ternary
+    // support, so this silently became one condexpr iterable ("seq if
+    // item else other") with no loop filter at all -- the same bug class
+    // real Jinja's with_condexpr=False exists to prevent. Now "if"
+    // unconditionally introduces the filter clause, whose own test
+    // expression is "item" alone; the trailing "else other" has nothing
+    // to attach to and is a parse error, matching real Jinja's own
+    // TemplateSyntaxError for this exact template (ground-truthed via
+    // E:\Python). Nodes is only ever freed, never inspected: if a future
+    // regression makes this stop raising, the point is a clean assertion
+    // failure below, not a heaptrc leak dump obscuring it.
+    Nodes := GingerParseTemplate('{% for item in seq if item else other %}{{ item }}{% endfor %}');
+    FreeTplNodes(Nodes);
+  except
+    on E: EGingerTemplateParseError do Raised := True;
+  end;
+  if not Raised then
+    Fail('expected a parse error for a bare "if ... else ..." in a for-loop header');
+end;
+
+procedure TTestGingerTemplateParser.TestForIterableAllowsAParenthesizedTernary;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // The ternary is parenthesized, so it's a nested, unrestricted parse --
+  // WithCondExpr=False only applies to the iterable's own top level.
+  Nodes := GingerParseTemplate('{% for x in (1 if y else 2), 3 %}{{ x }}{% endfor %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(for x (tuple (if (name y) (int 1) (int 2)) (int 3)) ' +
+      '((output (name x))) ())', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestForRecursiveIsRejectedWithAClearError;
+var
+  Raised: Boolean;
+  Nodes: TGingerTplNodeArray;
+begin
+  Raised := False;
+  try
+    Nodes := GingerParseTemplate('{% for x in seq recursive %}{{ x }}{% endfor %}');
+    FreeTplNodes(Nodes);
+  except
+    on E: EGingerTemplateParseError do Raised := True;
+  end;
+  if not Raised then
+    Fail('expected a parse error for "{% for ... recursive %}"');
 end;
 
 procedure TTestGingerTemplateParser.TestInlineSet;

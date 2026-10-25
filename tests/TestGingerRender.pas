@@ -25,6 +25,12 @@ type
     procedure TestForElse;               // TestForLoop.test_else
     procedure TestForElseScopingItem;     // TestForLoop.test_else_scoping_item
     procedure TestForEmptyBlocks;         // TestForLoop.test_empty_blocks
+    procedure TestUpstreamForLoopFilter;         // TestForLoop.test_loop_filter
+    procedure TestUpstreamForLoopErrorsElseRendersLoopEmpty; // TestForLoop.test_loop_errors (2nd half)
+    procedure TestForLoopFilterReferencingLoopGivesUndefinedNotUpstreamsRaise;
+    procedure TestForLoopFilterInNestedLoopSeesOuterLoopVar;
+    procedure TestForLoopFilterWithTupleUnpacking;
+    procedure TestForLoopFilterMisparseRegressionNoLongerTreatsBareIfAsTernary;
     procedure TestIfSimple;               // TestIfCondition.test_simple
     procedure TestIfElif;                 // TestIfCondition.test_elif
     procedure TestIfElse;                 // TestIfCondition.test_else
@@ -379,6 +385,118 @@ end;
 procedure TTestGingerRender.TestForEmptyBlocks;
 begin
   AssertEquals('<>', RenderOf('<{% for item in seq %}{% else %}{% endfor %}>'));
+end;
+
+// ADR-0032. Upstream has no "range()" global (confirmed via grep); passed
+// as the equivalent list through the context instead, same adaptation
+// TestUpstreamForContextVars already uses elsewhere in this file.
+procedure TTestGingerRender.TestUpstreamForLoopFilter;
+var
+  Items: TGingerValueArray;
+  I: Integer;
+begin
+  SetLength(Items, 10);
+  for I := 0 to 9 do Items[I] := GingerInt(I);
+  Ctx.SetVar('seq', GingerList(Items));
+  AssertEquals('[0][2][4][6][8]',
+    RenderOf('{% for item in seq if item is even %}[{{ item }}]{% endfor %}'));
+  // loop.index reflects the *filtered* sequence's position, not the
+  // original one's -- ground-truthed against real Jinja (E:\Python).
+  AssertEquals('[1:0][2:2][3:4][4:6][5:8]',
+    RenderOf('{% for item in seq if item is even %}[{{ loop.index }}:{{ item }}]{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamForLoopErrorsElseRendersLoopEmpty;
+begin
+  // test_loop_errors's 2nd half, literally empty iterable: "{% for item in
+  // [] %}...{% else %}{{ loop }}{% endfor %}" renders empty -- "{{ loop }}"
+  // inside else, same as outside any for-loop at all, is Undefined, which
+  // displays as "".
+  AssertEquals('', RenderOf('{% for item in [] %}...{% else %}{{ loop }}{% endfor %}'));
+  // The real discriminator (advisor-flagged: the test above never exercises
+  // the *filter* pass at all, since its iterable is already empty before
+  // any filtering happens): a non-empty iterable that the filter reduces
+  // to zero items must *also* take the else branch, same as upstream
+  // (ground-truthed via E:\Python). This also pins the filter pass's
+  // scratch frame (ADR-0016 bug class) not leaking its binding of "item"
+  // out into the surrounding scope -- "item" here resolves to the
+  // pre-existing Ctx var set below, not to any item from the (fully
+  // filtered-out) list.
+  Ctx.SetVar('item', GingerInt(42));
+  AssertEquals('42',
+    RenderOf('{% for item in [1,2] if item > 5 %}x{% else %}{{ item }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestForLoopFilterReferencingLoopGivesUndefinedNotUpstreamsRaise;
+begin
+  // Deliberate, documented deviation (TGingerTplFor.Test's own doc
+  // comment): real Jinja raises UndefinedError for
+  // "{% for item in [1,2,3] if loop.index == 0 %}" (ground-truthed via
+  // E:\Python), since "loop" genuinely doesn't exist in the filter-test's
+  // scope. Ginger has no raising "Undefined" variant anywhere in the
+  // project at all (every other Undefined access elsewhere is already
+  // lenient), so "loop" there is plain Undefined -- "loop.index" is then
+  // also Undefined, "== 0" is False, every item is filtered out, and the
+  // template renders empty rather than raising.
+  AssertEquals('', RenderOf('{% for item in [1,2,3] if loop.index == 0 %}x{% endfor %}'));
+  // The assertion above also holds if "loop" were (wrongly) bound in the
+  // filter-test scope and "loop.index == 0" just happened to be False for
+  // every item -- it doesn't by itself prove "loop" is absent there.
+  // Advisor-flagged discriminator: "loop is not defined" is true only when
+  // "loop" is genuinely unbound; ground-truthed that real Jinja agrees
+  // with Ginger here (no raise either, since "is defined"/"is not defined"
+  // never raises even where other access would) -- this is parity, not a
+  // deviation, unlike the case above.
+  AssertEquals('123',
+    RenderOf('{% for item in [1,2,3] if loop is not defined %}{{ item }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestForLoopFilterInNestedLoopSeesOuterLoopVar;
+begin
+  // The filter-test's scratch frame is nested *inside* the current Ctx,
+  // not a detached one, so an *outer* for-loop's "loop" is still visible
+  // from an inner loop's filter test -- only the inner loop's own "loop"
+  // is absent there. Ground-truthed via E:\Python (upstream's test_frame
+  // is likewise just frame.inner(), nested the same way).
+  AssertEquals('2122',
+    RenderOf('{% for a in [1,2] %}{% for b in [1,2] if loop.index == 2 %}' +
+      '{{a}}{{b}}{% endfor %}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestForLoopFilterWithTupleUnpacking;
+var
+  Pairs: TGingerValueArray;
+
+  function Pair(A, B: Integer): TGingerValue;
+  var
+    P: TGingerValueArray;
+  begin
+    SetLength(P, 2);
+    P[0] := GingerInt(A);
+    P[1] := GingerInt(B);
+    Result := GingerList(P);
+  end;
+
+begin
+  SetLength(Pairs, 3);
+  Pairs[0] := Pair(1, 2);
+  Pairs[1] := Pair(3, 4);
+  Pairs[2] := Pair(5, 6);
+  Ctx.SetVar('items', GingerList(Pairs));
+  AssertEquals('(3,4)(5,6)',
+    RenderOf('{% for a, b in items if a > 1 %}({{a}},{{b}}){% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestForLoopFilterMisparseRegressionNoLongerTreatsBareIfAsTernary;
+begin
+  // Before ADR-0032, the whole "[1,2,3] if item is odd" was parsed as one
+  // condexpr *iterable*, evaluated once before the loop target "item" is
+  // even bound (so "item is odd" saw item=Undefined, was False, and with
+  // no "else" the whole iterable came out Undefined) -- this rendered ""
+  // regardless of the body. The correct, upstream-matching output is
+  // "[1][3]" (odd items only), ground-truthed via E:\Python.
+  AssertEquals('[1][3]',
+    RenderOf('{% for item in [1,2,3] if item is odd %}[{{ item }}]{% endfor %}'));
 end;
 
 procedure TTestGingerRender.TestIfSimple;

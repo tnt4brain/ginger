@@ -52,14 +52,24 @@ type
     function ToSExpr: string; override;
   end;
 
-  // {% for Var in Iterable %} Body {% else %} ElseBody {% endfor %}
-  // ElseBody runs when Iterable is empty, same as Jinja's for/else.
+  // {% for Var in Iterable [if Test] %} Body {% else %} ElseBody {% endfor %}
+  // ElseBody runs when Iterable is empty, same as Jinja's for/else -- and,
+  // with Test present (ADR-0032), also when Test filters out every item.
   TGingerTplFor = class(TGingerTplNode)
   public
     // One entry for "for item in ...", several for tuple unpacking
     // ("for k, v in ..."), ADR-0019.
     VarNames: array of string;
     Iterable: TGingerNode;
+    // ADR-0032: "{% for x in y if Test %}" -- nil when absent. Filters the
+    // iterable eagerly, before loop.* is built, so index/first/last/etc.
+    // reflect the filtered sequence, not the original one. Evaluated with
+    // only the loop target(s) bound -- "loop" itself is not available here,
+    // matching upstream's separate test_frame -- except Ginger's Undefined
+    // is lenient everywhere (no raising "Undefined" variant exists in this
+    // project at all), so referencing "loop" in Test evaluates to Undefined
+    // rather than upstream's UndefinedError; documented deviation, not a bug.
+    Test: TGingerNode;
     Body: TGingerTplNodeArray;
     ElseBody: TGingerTplNodeArray;
     destructor Destroy; override;
@@ -291,6 +301,7 @@ end;
 destructor TGingerTplFor.Destroy;
 begin
   Iterable.Free;
+  Test.Free;
   FreeTplNodes(Body);
   FreeTplNodes(ElseBody);
   inherited Destroy;
@@ -299,7 +310,7 @@ end;
 function TGingerTplFor.ToSExpr: string;
 var
   I: Integer;
-  Names: string;
+  Names, TestStr: string;
 begin
   Names := '';
   for I := 0 to High(VarNames) do
@@ -307,7 +318,11 @@ begin
     if I > 0 then Names := Names + ',';
     Names := Names + VarNames[I];
   end;
-  Result := '(for ' + Names + ' ' + DumpNode(Iterable) + ' (' +
+  if Assigned(Test) then
+    TestStr := ' (if ' + DumpNode(Test) + ')'
+  else
+    TestStr := '';
+  Result := '(for ' + Names + ' ' + DumpNode(Iterable) + TestStr + ' (' +
     DumpTplNodes(Body) + ') (' + DumpTplNodes(ElseBody) + '))';
 end;
 

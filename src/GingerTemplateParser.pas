@@ -11,8 +11,9 @@ type
   EGingerTemplateParseError = class(Exception);
 
 // Parses a full template source into a flat top-level node list (the
-// implicit root "body"). {% if/elif/else/endif %}, {% for ... in ... /
-// else / endfor %}, {% set name = expr %} / {% set name %}...{% endset %},
+// implicit root "body"). {% if/elif/else/endif %}, {% for ... in ...
+// [if test] / else / endfor %} (ADR-0032; "recursive" not yet supported),
+// {% set name = expr %} / {% set name %}...{% endset %},
 // and {% with name=expr, ... %}...{% endwith %} are recognized; any other
 // {% ... %} keyword is a parse error (not yet implemented).
 function GingerParseTemplate(const Source: string): TGingerTplNodeArray;
@@ -343,6 +344,10 @@ var
   HeaderTokens: TGingerExprTokenArray;
   InIdx: Integer;
   IterableTokens: TGingerExprTokenArray;
+  AfterIterable: TGingerExprTokenArray;
+  TestTokens: TGingerExprTokenArray;
+  AfterTest: TGingerExprTokenArray;
+  EndPos: Integer;
   VarTokens: TGingerExprTokenArray;
   VarSegments: TGingerExprTokenArrayArray;
   VarNames: array of string;
@@ -380,7 +385,30 @@ begin
   Node := TGingerTplFor.Create;
   try
     Node.VarNames := VarNames;
-    Node.Iterable := GingerParseExprTokens(IterableTokens);
+    // ADR-0032: parsed left to right, exactly like Jinja's own
+    // recursive-descent parser, rather than pre-scanning for the keywords
+    // "if"/"recursive" -- a blind scan can't tell the structural
+    // "recursive" flag from a test expression that's just the bare name
+    // "recursive" (e.g. a boolean variable). GingerParseIterableTokens
+    // parses with WithCondExpr=False, so a bare "if" here always
+    // introduces the inline filter clause below, never a ternary -- same
+    // as Jinja's parse_tuple(with_condexpr=False, ...) for the iterable.
+    Node.Iterable := GingerParseIterableTokens(IterableTokens, EndPos);
+    AfterIterable := Copy(IterableTokens, EndPos, Length(IterableTokens) - EndPos);
+
+    if (AfterIterable[0].Kind = etkName) and (AfterIterable[0].Text = 'if') then
+    begin
+      TestTokens := Copy(AfterIterable, 1, Length(AfterIterable) - 1);
+      Node.Test := GingerParseExprTokensPartial(TestTokens, True, EndPos);
+      AfterTest := Copy(TestTokens, EndPos, Length(TestTokens) - EndPos);
+    end
+    else
+      AfterTest := AfterIterable;
+
+    if (AfterTest[0].Kind = etkName) and (AfterTest[0].Text = 'recursive') then
+      Fail('"{% for ... recursive %}" is not yet supported')
+    else if AfterTest[0].Kind <> etkEOF then
+      Fail('unexpected "' + AfterTest[0].Text + '" in a "for" loop header');
 
     Body := ParseBody(['else', 'endfor'], StopKW);
     if StopKW = 'else' then

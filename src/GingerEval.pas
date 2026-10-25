@@ -377,7 +377,12 @@ begin
     // templates don't rely on side effects in expressions, so eager
     // evaluation of R is harmless.
     R := GingerEvalExpr(TGingerBinary(Node).Right, Ctx);
-    Exit(EvalBinary(TGingerBinary(Node).Op, L, R, Ctx.Autoescape));
+    // ADR-0024: the "~" branch inside EvalBinary is a lexical decision
+    // (upstream's visit_Concat reads frame.eval_ctx, not context.eval_ctx) --
+    // EffectiveAutoescape, not the live/dynamic Autoescape, so a macro/
+    // caller()/block body concatenating with "~" escapes according to
+    // where it was written, not wherever it happens to be called from.
+    Exit(EvalBinary(TGingerBinary(Node).Op, L, R, Ctx.EffectiveAutoescape));
   end;
 
   if Node is TGingerCompare then

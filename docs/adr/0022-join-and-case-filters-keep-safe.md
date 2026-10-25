@@ -98,12 +98,14 @@ custom separator and autoescape off; the autoescape-on case with one
 
 ## Consequences
 The single-character-string path of `first`/`last` (when the input is
-a string rather than a list) still builds a new one-character
-`GingerStr(...)` and drops `Safe` - left open rather than folded into
-this ADR, since upstream's own behavior there is unclear without
-checking whether iterating a `Markup` (a `str` subclass) yields plain
-`str` characters or single-character `Markup` values; worth a
-dedicated small follow-up rather than a guess.
+a string rather than a list) was left open rather than folded into
+this ADR, since upstream's own behavior there needed checking, not
+guessing. Closed the same day as ADR-0024, in a small follow-up (see
+ADR-0021's Status): confirmed against a real Jinja render that
+upstream's `first` and `last` behave *differently* on a string -
+`first` drops Safe (`str.__iter__`, never overridden by `Markup`),
+`last` keeps it (`reversed()` falls back to `__getitem__`, which
+`Markup` does override) - so only `FilterLast` needed a change.
 
 The eval-ctx filter table adds a second lookup per `{{ x|filter }}`
 call (`GingerLookupEvalCtxFilter` before falling back to

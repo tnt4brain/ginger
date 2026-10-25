@@ -7,7 +7,10 @@ macro bodies, `caller()` bodies, block/`super()` links, and
 `{% include %}` - each renders under whatever `Ctx.Autoescape` is live
 right now instead of the mode in effect where it was *written*, the
 way upstream's compile-time model works. See Consequences for the
-four pinned cases; fixing this is ADR-0024.
+four pinned cases; **fixed by ADR-0024** (2026-10-25), which closes
+all seven deviations named below exactly, not just the four dangerous
+ones - every one of the seven pinned tests below has since been
+updated to its upstream-matching output.
 
 ## Context
 ADR-0021/0022 built autoescape's core mechanism but left it opt-in only

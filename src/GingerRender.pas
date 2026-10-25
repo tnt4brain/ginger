@@ -194,12 +194,28 @@ begin
 end;
 
 function TGingerSuperChain.RenderCurrent: string;
+var
+  SavedLexical: TGingerLexicalAutoescape;
 begin
   Ctx.PushFrame;
+  SavedLexical := Ctx.LexicalAutoescape;
   try
     Ctx.SetVar('super', GingerCallable(@RenderSuperHook));
+    // ADR-0024: every block body -- its primary render and every
+    // super() link alike -- resets to the render-entry baseline,
+    // never whatever {% autoescape %} region its {% block %} tag (in
+    // the base template) or its override (in a {% extends %} child)
+    // happens to sit inside dynamically. Upstream compiles every
+    // block as its own top-level function against the template's own
+    // root eval_ctx (compiler.py:911-933), unaffected by any tag
+    // wrapping the {% block %} tag itself.
+    if Ctx.BlockBaseline then
+      Ctx.LexicalAutoescape := laTrue
+    else
+      Ctx.LexicalAutoescape := laFalse;
     Result := RenderBody(Chain[Index], Ctx, Lookup, Overrides);
   finally
+    Ctx.LexicalAutoescape := SavedLexical;
     Ctx.PopFrame;
   end;
 end;
@@ -234,6 +250,18 @@ type
     // "loop", so whenever the macro's body references it at all, it is
     // always rebound to Undefined in the macro's own frame (ADR-0019).
     UsesLoop: Boolean;
+    // ADR-0024: Ctx.LexicalAutoescape as it stood at the {% macro %}
+    // tag itself, captured once at definition time -- swapped in only
+    // for the duration of rendering Body (and evaluating ParamDefaults),
+    // so the macro's own {{ }}/"~" sites escape according to where the
+    // macro was *written*, matching upstream's macro_body sharing
+    // frame.eval_ctx with its enclosing frame (compiler.py:614). The
+    // *dynamic* Ctx.Autoescape is deliberately left untouched by Call --
+    // GingerTextResult's Safe-wrap below, and any filter Body calls,
+    // must still see the call site's live value (compiler.py's
+    // Macro.__call__ docstring: "whether a macro is safe ... depends ...
+    // when it was used").
+    LexicalMode: TGingerLexicalAutoescape;
     function Call(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
   end;
@@ -247,6 +275,7 @@ var
   ExtraPositional, ExtraKwValues: TGingerValueArray;
   ExtraKwNames: array of string;
   ExtraDict, CallerVal: TGingerValue;
+  SavedLexical: TGingerLexicalAutoescape;
 begin
   if (Length(Positional) > Length(ParamNames)) and not UsesVarargs then
     raise EGingerEvalError.Create('Ginger: too many positional arguments for this macro');
@@ -256,6 +285,12 @@ begin
   // overflow as an include cycle, and nothing bounded it before
   // (ADR-0014 bugfix).
   Ctx.PushLoad('macro ' + Name);
+  try
+    // ADR-0024: only the lexical field is swapped -- Ctx.Autoescape
+    // stays the call site's live value throughout (see LexicalMode's
+    // comment above).
+    SavedLexical := Ctx.LexicalAutoescape;
+    Ctx.LexicalAutoescape := LexicalMode;
   try
     Ctx.PushFrame;
     try
@@ -341,6 +376,9 @@ begin
     Ctx.PopFrame;
   end;
   finally
+    Ctx.LexicalAutoescape := SavedLexical;
+  end;
+  finally
     Ctx.PopLoad;
   end;
 end;
@@ -420,6 +458,13 @@ type
     Lookup: TGingerTemplateLookup;
     Overrides: TGingerBlockOverrideArray;
     CallSiteDepth: Integer;
+    // ADR-0024: Ctx.LexicalAutoescape as it stood at the {% call %} tag
+    // itself (not wherever caller() is later invoked from inside the
+    // macro) -- upstream's visit_CallBlock routes the caller body
+    // through the same macro_body/frame.inner() mechanism as a real
+    // macro (compiler.py:1345-1348), so it gets the identical lexical
+    // treatment.
+    LexicalMode: TGingerLexicalAutoescape;
     function Call(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
   end;
@@ -431,6 +476,7 @@ var
   Bound: array of Boolean;
   I, J: Integer;
   Found: Boolean;
+  SavedLexical: TGingerLexicalAutoescape;
 begin
   if Length(Positional) > Length(ParamNames) then
     raise EGingerEvalError.Create('Ginger: too many positional arguments for this caller()');
@@ -439,6 +485,11 @@ begin
   // import (ADR-0011/0014): a macro calling caller() which itself calls
   // the same macro again, say, is just as real a recursion risk.
   Ctx.PushLoad('caller()');
+  try
+  // ADR-0024: same lexical-only swap as TGingerMacroCallable.Call --
+  // Ctx.Autoescape stays live/dynamic throughout.
+  SavedLexical := Ctx.LexicalAutoescape;
+  Ctx.LexicalAutoescape := LexicalMode;
   try
   Hidden := Ctx.HideFramesAbove(CallSiteDepth);
   try
@@ -483,6 +534,9 @@ begin
     Ctx.UnhideFrames(Hidden);
   end;
   finally
+    Ctx.LexicalAutoescape := SavedLexical;
+  end;
+  finally
     Ctx.PopLoad;
   end;
 end;
@@ -521,7 +575,13 @@ begin
     ModuleCtx := TGingerContext.Create;
     try
       ModuleCtx.CopyLoadChainFrom(OwnerCtx);
-      ModuleCtx.Autoescape := OwnerCtx.Autoescape;
+      // ADR-0024: OwnerCtx.OutermostBaseline, not its live Autoescape --
+      // a fresh ModuleCtx's own GingerRenderTemplate call (about to
+      // happen below) is itself an "outermost" entry for ModuleCtx
+      // (RenderEntryDepth starts at 0), so whatever this is set to
+      // becomes the imported module's own baseline, same independence
+      // {% include %} gets from OutermostBaseline directly.
+      ModuleCtx.Autoescape := OwnerCtx.OutermostBaseline;
       ModuleCtx.PushFrame;
       GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
       Result := ModuleCtx.DumpFrame(0);
@@ -639,6 +699,9 @@ var
   Positional, KwValues: TGingerValueArray;
   KwNames: TGingerStringArray;
   SavedAutoescape: Boolean;
+  SavedLexical: TGingerLexicalAutoescape;
+  AutoescapeExpr: TGingerNode;
+  AutoescapeBool: Boolean;
 begin
   Result := '';
   for I := 0 to High(Nodes) do
@@ -651,8 +714,11 @@ begin
       OutVal := GingerEvalExpr(TGingerTplOutput(Node).Expr, Ctx);
       // ADR-0021: the one place autoescape actually escapes -- not
       // {% call %}/{% include %}/block concatenation, which append text
-      // that's already fully rendered.
-      if Ctx.Autoescape and not ((OutVal.Kind = gvString) and OutVal.Safe) then
+      // that's already fully rendered. ADR-0024: EffectiveAutoescape,
+      // not the live/dynamic Autoescape -- a macro/caller()/block body's
+      // own {{ }} statements escape according to where that body was
+      // written, not wherever it happens to be called from.
+      if Ctx.EffectiveAutoescape and not ((OutVal.Kind = gvString) and OutVal.Safe) then
         Result := Result + GingerEscapeHtml(GingerToDisplayString(OutVal)).StrVal
       else
         Result := Result + GingerToDisplayString(OutVal);
@@ -781,11 +847,45 @@ begin
       // scoped construct touching a Ctx that may be reused).
       Ctx.PushFrame;
       SavedAutoescape := Ctx.Autoescape;
+      SavedLexical := Ctx.LexicalAutoescape;
       try
-        Ctx.Autoescape := GingerIsTruthy(GingerEvalExpr(TGingerTplAutoescape(Node).Expr, Ctx));
+        AutoescapeExpr := TGingerTplAutoescape(Node).Expr;
+        AutoescapeBool := GingerIsTruthy(GingerEvalExpr(AutoescapeExpr, Ctx));
+        // Always written, literal or not -- matches upstream's
+        // unconditional "context.eval_ctx.autoescape = " (compiler.py's
+        // visit_EvalContextModifier). This is the field filters, the
+        // macro/caller()/super() Safe-wrap, and {% include %}/
+        // {% import %}'s own baseline all read.
+        Ctx.Autoescape := AutoescapeBool;
+        // ADR-0024: only a literal boolean bakes a concrete lexical
+        // value for everything nested in Body (matching upstream's
+        // compile-time constant propagation) -- a non-literal Expr
+        // instead marks the frame "volatile" (compiler.py:1978), so
+        // nested {{ }}/"~" sites fall through to the live Autoescape
+        // at the moment *they* execute, same as before this ADR.
+        // A literal nested *inside* an already-volatile region must not
+        // re-bake a concrete value: upstream's visit_EvalContextModifier
+        // only ever sets frame.eval_ctx.volatile = True, never clears it
+        // back on a later literal (compiler.py:1969-1981) -- once a
+        // non-literal ancestor made this subtree volatile, it stays
+        // volatile all the way down to wherever the *outermost* volatile
+        // tag's own scope ends, regardless of how many literal
+        // {% autoescape %} tags nest inside it. SavedLexical is this
+        // tag's own pre-entry (inherited) value.
+        if (AutoescapeExpr is TGingerConst) and (TGingerConst(AutoescapeExpr).Kind = ckBool)
+           and (SavedLexical <> laDefer) then
+        begin
+          if AutoescapeBool then
+            Ctx.LexicalAutoescape := laTrue
+          else
+            Ctx.LexicalAutoescape := laFalse;
+        end
+        else
+          Ctx.LexicalAutoescape := laDefer;
         Result := Result + RenderBody(TGingerTplAutoescape(Node).Body, Ctx, Lookup, Overrides);
       finally
         Ctx.Autoescape := SavedAutoescape;
+        Ctx.LexicalAutoescape := SavedLexical;
         Ctx.PopFrame;
       end;
     end
@@ -863,6 +963,7 @@ begin
       Macro.UsesKwargs := TplNodesReferenceName(Macro.Body, 'kwargs');
       Macro.UsesCaller := TplNodesReferenceName(Macro.Body, 'caller');
       Macro.UsesLoop := TplNodesReferenceName(Macro.Body, 'loop');
+      Macro.LexicalMode := Ctx.LexicalAutoescape; // ADR-0024
       Ctx.SetVar(TGingerTplMacro(Node).Name, GingerCallable(@Macro.Call));
     end
     else if Node is TGingerTplImport then
@@ -909,6 +1010,7 @@ begin
       CallerObj.Lookup := Lookup;
       CallerObj.Overrides := Overrides;
       CallerObj.CallSiteDepth := Ctx.FrameDepth;
+      CallerObj.LexicalMode := Ctx.LexicalAutoescape; // ADR-0024
 
       SetLength(KwNames, Length(KwNames) + 1);
       SetLength(KwValues, Length(KwValues) + 1);
@@ -928,27 +1030,70 @@ var
   ResolvedNodes: TGingerTplNodeArray;
   Registered: TGingerStringArray;
   Preambles: TGingerTplNodeArray;
+  SavedLexical: TGingerLexicalAutoescape;
+  SavedBlockBaseline: Boolean;
+  SavedAutoescapeEntry: Boolean;
 begin
-  Overrides := nil;
-  Preambles := nil;
-  ResolvedNodes := ResolveExtendsChain(Nodes, Ctx, Lookup, Overrides, Preambles);
-  Registered := nil;
-  RegisterOwnBlocks(ResolvedNodes, Overrides, Registered);
-  // Rendered only now, after Overrides is fully finalized (every
-  // ancestor's block override merged in, and the base template's own
-  // fallback links registered by RegisterOwnBlocks just above) -- see
-  // ResolveExtendsChain's comment for why rendering any earlier, while
-  // the chain was still being resolved, was a real bug (ADR-0018
-  // amendment). Text discarded; only the bindings matter, same as
-  // {% import %} itself.
-  RenderBody(Preambles, Ctx, Lookup, Overrides);
-  Result := RenderBody(ResolvedNodes, Ctx, Lookup, Overrides);
-  if (Result <> '') and (Result[Length(Result)] = #10) then
-  begin
-    if (Length(Result) >= 2) and (Result[Length(Result) - 1] = #13) then
-      Delete(Result, Length(Result) - 1, 2)
-    else
-      Delete(Result, Length(Result), 1);
+  // ADR-0024: OutermostBaseline is captured once, the first time this
+  // Ctx enters GingerRenderTemplate at all (direct render, or the very
+  // first {% include %}/{% import %}), and left completely alone by
+  // every nested re-entry from here on -- {% extends %} never reaches
+  // this branch a second time, since it resolves within one call. This
+  // is what gives an included/imported template's own baseline the
+  // same independence upstream gets from compiling it against its own
+  // environment.autoescape(name): neither sees whatever {% autoescape %}
+  // region its own {% include %}/{% import %} tag happens to be
+  // dynamically nested inside at the moment it fires.
+  if Ctx.RenderEntryDepth = 0 then
+    Ctx.OutermostBaseline := Ctx.Autoescape;
+  Inc(Ctx.RenderEntryDepth);
+  SavedLexical := Ctx.LexicalAutoescape;
+  SavedBlockBaseline := Ctx.BlockBaseline;
+  // ADR-0024: Autoescape (runtime) is reset here too, not just the
+  // lexical field -- an included/imported template gets a genuinely
+  // fresh runtime eval_ctx in upstream (runtime.py:176), so its own
+  // macro/caller()/super() Safe-wraps and eval-ctx filters must see
+  // the baseline too, not the includer's live value (otherwise a
+  // text producer inside the include renders against one value while
+  // the includer's surrounding {% autoescape %} tag re-escapes the
+  // (already correctly escaped) result against a different one --
+  // double escaping, not just a missed escape). At the outermost
+  // entry this is a no-op (Autoescape already equals the baseline it
+  // was captured from).
+  SavedAutoescapeEntry := Ctx.Autoescape;
+  Ctx.Autoescape := Ctx.OutermostBaseline;
+  if Ctx.OutermostBaseline then
+    Ctx.LexicalAutoescape := laTrue
+  else
+    Ctx.LexicalAutoescape := laFalse;
+  Ctx.BlockBaseline := Ctx.OutermostBaseline;
+  try
+    Overrides := nil;
+    Preambles := nil;
+    ResolvedNodes := ResolveExtendsChain(Nodes, Ctx, Lookup, Overrides, Preambles);
+    Registered := nil;
+    RegisterOwnBlocks(ResolvedNodes, Overrides, Registered);
+    // Rendered only now, after Overrides is fully finalized (every
+    // ancestor's block override merged in, and the base template's own
+    // fallback links registered by RegisterOwnBlocks just above) -- see
+    // ResolveExtendsChain's comment for why rendering any earlier, while
+    // the chain was still being resolved, was a real bug (ADR-0018
+    // amendment). Text discarded; only the bindings matter, same as
+    // {% import %} itself.
+    RenderBody(Preambles, Ctx, Lookup, Overrides);
+    Result := RenderBody(ResolvedNodes, Ctx, Lookup, Overrides);
+    if (Result <> '') and (Result[Length(Result)] = #10) then
+    begin
+      if (Length(Result) >= 2) and (Result[Length(Result) - 1] = #13) then
+        Delete(Result, Length(Result) - 1, 2)
+      else
+        Delete(Result, Length(Result), 1);
+    end;
+  finally
+    Ctx.Autoescape := SavedAutoescapeEntry;
+    Ctx.LexicalAutoescape := SavedLexical;
+    Ctx.BlockBaseline := SavedBlockBaseline;
+    Dec(Ctx.RenderEntryDepth);
   end;
 end;
 

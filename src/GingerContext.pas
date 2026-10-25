@@ -10,6 +10,19 @@ uses
 type
   TGingerObjectArray = array of TObject;
 
+  // ADR-0024: the escaping decision baked in wherever {{ }}/the "~"
+  // concat operator syntactically sit, kept separate from Autoescape
+  // (below) -- mirrors upstream's frame.eval_ctx (lexical, compile-time)
+  // vs context.eval_ctx (runtime) split, needed because a macro/
+  // caller()/block body's *own* output statements must escape according
+  // to where that body was written, while the Safe-wrap decision for
+  // its *return value*, and any filter it calls, must still use
+  // whatever is live at the call site (ADR-0024 Consequences). laDefer
+  // (the zero value, so an unset Ctx defaults to it) means no literal-
+  // valued {% autoescape %} is lexically active here -- fall through to
+  // Autoescape, matching every template before this ADR exactly.
+  TGingerLexicalAutoescape = (laDefer, laTrue, laFalse);
+
   // What HideFramesAbove set aside, for UnhideFrames to put back (ADR-0010).
   TGingerHiddenFrames = record
     Frames: array of TGingerValueArray;
@@ -45,6 +58,38 @@ type
     // other direct GingerRenderTemplate callers bypass
     // TGingerEnvironment entirely.
     Autoescape: Boolean;
+    // ADR-0024: see TGingerLexicalAutoescape above. Read only by
+    // EffectiveAutoescape below.
+    LexicalAutoescape: TGingerLexicalAutoescape;
+    // ADR-0024: the baseline a block body (its primary render or any
+    // super() link) resets LexicalAutoescape to, regardless of where
+    // its {% block %} tag or an ancestor's {% autoescape %} happens to
+    // sit -- upstream compiles every block as its own top-level
+    // function against the template's own root eval_ctx, never an
+    // enclosing tag's. Kept in sync with OutermostBaseline by
+    // GingerRenderTemplate on every entry (GingerRender.pas).
+    BlockBaseline: Boolean;
+    // ADR-0024: Autoescape as it stood at the outermost
+    // GingerRenderTemplate entry for this Ctx -- captured once (see
+    // RenderEntryDepth) and reused, unchanged, by every nested
+    // {% include %}/{% import %} re-entry, so an included/imported
+    // template's own baseline is never contaminated by whatever
+    // {% autoescape %} region the include/import tag happens to be
+    // dynamically inside at the moment it fires (the same independence
+    // upstream gets from compiling each template against its own
+    // environment.autoescape(name), unrelated to its caller).
+    OutermostBaseline: Boolean;
+    // ADR-0024: how many GingerRenderTemplate calls are currently
+    // nested on this Ctx (include/import each add one; {% extends %}
+    // does not, since it renders within the same call) -- 0 only
+    // before the very first one, which is when OutermostBaseline gets
+    // captured from Autoescape.
+    RenderEntryDepth: Integer;
+    // ADR-0024: LexicalAutoescape resolved to a concrete Boolean --
+    // laTrue/laFalse used as-is, laDefer falls through to the live,
+    // dynamic Autoescape. The one thing RenderBody's TGingerTplOutput
+    // case and EvalBinary's "~" branch should ever read.
+    function EffectiveAutoescape: Boolean;
     destructor Destroy; override;
     procedure PushFrame;
     procedure PopFrame;
@@ -105,6 +150,16 @@ const
   MaxLoadDepth = 100;
 
 implementation
+
+function TGingerContext.EffectiveAutoescape: Boolean;
+begin
+  case LexicalAutoescape of
+    laTrue: Result := True;
+    laFalse: Result := False;
+  else
+    Result := Autoescape;
+  end;
+end;
 
 destructor TGingerContext.Destroy;
 begin

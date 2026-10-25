@@ -193,6 +193,14 @@ begin
   end;
 end;
 
+// Upstream's sync_do_first is "next(iter(seq))" (filters.py) -- for a
+// string, Python's str.__iter__ (inherited unchanged by Markup, which
+// overrides __getitem__ but not __iter__/__reversed__ -- markupsafe.py)
+// always yields plain str characters, never Markup, regardless of
+// whether the input was Safe. Confirmed against a real Jinja render
+// (Environment(autoescape=True), '{{ ("<b>"|safe)|first }}' -> '&lt;',
+// escaped -- Safe genuinely dropped). Do NOT "fix" this to match
+// FilterLast below -- the asymmetry is upstream's, not a Ginger bug.
 function FilterFirst(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
@@ -204,13 +212,27 @@ begin
     Result := GingerUndefined;
 end;
 
+// Upstream's do_last is "next(iter(reversed(seq)))" -- str has no
+// __reversed__, so reversed() falls back to the generic sequence
+// protocol (__len__ + __getitem__), and Markup *does* override
+// __getitem__ to return self.__class__(...) (markupsafe.py:252-253),
+// so reversed() on a Markup string yields Markup-wrapped characters.
+// Confirmed against a real Jinja render: '{{ ("<b>"|safe)|last }}'
+// under autoescape renders '>' unescaped (Safe kept), while plain
+// '{{ "<b>"|last }}' renders '&gt;' (not Safe) -- first and last
+// genuinely behave differently on a string in upstream itself.
 function FilterLast(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
   if (Value.Kind = gvList) and (Length(Value.ListVal) > 0) then
     Result := Value.ListVal[High(Value.ListVal)]
   else if (Value.Kind = gvString) and (Value.StrVal <> '') then
-    Result := GingerStr(Value.StrVal[Length(Value.StrVal)])
+  begin
+    if Value.Safe then
+      Result := GingerSafeStr(Value.StrVal[Length(Value.StrVal)])
+    else
+      Result := GingerStr(Value.StrVal[Length(Value.StrVal)]);
+  end
   else
     Result := GingerUndefined;
 end;

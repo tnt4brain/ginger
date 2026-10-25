@@ -5,6 +5,18 @@ Accepted (2026-10-25). Amended by ADR-0022 (2026-10-25): `upper`/`lower`
 now keep `Safe`, and `join` is escaping-aware under autoescape.
 Amended by ADR-0023 (2026-10-25): the `{% autoescape %}` tag and an
 `Environment`-level default, both deferred here, are now implemented.
+Amended again (2026-10-25): the single-character-string path of
+`first`/`last` this ADR named as "still open" is **not a single gap -
+upstream itself treats the two filters differently**. Confirmed
+against a real Jinja render (`E:\Python`, `pip install jinja2
+markupsafe`, not just reading source): `first` genuinely drops Safe on
+a string (`next(iter(seq))` uses `str.__iter__`, which `Markup` never
+overrides), `last` genuinely keeps it (`next(iter(reversed(seq)))`
+falls back to `__getitem__`, which `Markup` *does* override). `last`
+now preserves `Value.Safe` in `FilterLast` (`GingerFilters.pas`);
+`first` is unchanged - correctly matches upstream already. See
+`TestAutoescapeFirstDropsSafeOnStringButLastKeepsIt`
+(`TestGingerRender.pas`).
 
 ## Context
 Real Jinja escapes HTML special characters (`&`, `<`, `>`, `'`, `"`) in
@@ -87,8 +99,10 @@ so `{{ m()|upper }}` on a macro that emits `<b>x</b>` would render the
 literal text `&lt;B&gt;X&lt;/B&gt;` instead of `<B>X</B>` - visible
 breakage a template author would notice immediately, not a
 redundant-but-harmless re-escape. **ADR-0022 closed `upper`/`lower` and
-`join`**; the single-character-string path of `first`/`last` is still
-open (see ADR-0022's Consequences for why it wasn't just folded in).
+`join`**; the single-character-string path of `first`/`last` was
+closed in a follow-up (see this ADR's Status) - and turned out to be
+two different behaviors, not one gap: upstream's `first` drops Safe on
+a string, `last` keeps it (see Status for why).
 
 ## Implementation
 - `GingerValue.pas`: `Safe: Boolean` field; `GingerSafeStr(V)`
@@ -149,6 +163,6 @@ discriminator for the gap this ADR originally described.)
 Autoescape was opt-in (`Ctx.Autoescape := True`) at the time this ADR
 shipped, with neither an `Environment`-level setting nor a
 `{% autoescape %}` block tag - both landed in ADR-0023.
-`upper`/`lower`/`join` dropping Safe was closed by ADR-0022; the
-single-character-string path of `first`/`last` is the one remaining
-spot a filter still drops Safe.
+`upper`/`lower`/`join` dropping Safe was closed by ADR-0022;
+`first`/`last` on a string were closed (differently - see Status)
+in a follow-up the same day.

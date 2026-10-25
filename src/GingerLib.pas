@@ -8,9 +8,9 @@ unit GingerLib;
 interface
 
 uses
-  GingerLexer, GingerExprLexer, GingerAst, GingerParser, GingerTemplateAst,
-  GingerTemplateParser, GingerValue, GingerContext, GingerFilters, GingerEval,
-  GingerRender, GingerLoader;
+  GingerLexer, GingerExprLexer, GingerAst, GingerParser, GingerTemplateAst, 
+  GingerTemplateParser, GingerValue, GingerContext, GingerFilters, GingerEval, 
+  GingerRender, GingerLoader, GingerUtf8;
 
 implementation
 

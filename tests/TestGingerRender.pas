@@ -208,6 +208,24 @@ type
     procedure TestUpstreamFilterSafeUnderAutoescape;
     procedure TestUpstreamFilterJoin;
     procedure TestAutoescapeFirstDropsSafeOnStringButLastKeepsIt;
+    // ADR-0025: string indexing/length/iteration/first/last are
+    // codepoint-based, not byte-based.
+    procedure TestUtf8LengthFirstLastOnCyrillicString;
+    procedure TestUtf8IndexingOnCyrillicString;
+    procedure TestUtf8ForLoopIteratesCodepoints;
+    procedure TestUtf8LengthFirstLastOnAstralCodepoints;
+    procedure TestUtf8LengthFirstLastOnDecomposedAccent;
+    // ADR-0026: case mapping is codepoint-based via FPC's own
+    // unicodedata unit (simple 1:1 mapping, not Unicode's
+    // length-changing SpecialCasing rules).
+    procedure TestUtf8UpperLowerOnCyrillicString;
+    procedure TestUtf8UpperDoesNotApplySpecialCasingForSharpS;
+    procedure TestUtf8LowerDoesNotApplySpecialCasingForDottedI;
+    procedure TestUtf8UpperLowerUseDefaultNotTurkishLocaleCasing;
+    procedure TestUtf8InvalidByteIsPassedThroughAsOneUnit;
+    procedure TestUtf8OverlongEncodingDoesNotBypassEscaping;
+    procedure TestUtf8NonAsciiTemplateSourceLiteralIsCodepointAware;
+    procedure TestIndexingPreservesSafeLikeLast;
   end;
 
 implementation
@@ -1987,6 +2005,207 @@ begin
   Ctx.SetVar('x', GingerInt(1));
   AssertEquals('&lt;x&gt;1<y>',
     RenderOf('{% autoescape true %}{% set x = "<x>" %}{{ x }}{% endautoescape %}{{ x }}{{ "<y>" }}'));
+end;
+
+const
+  // UTF-8 bytes, not source-literal characters -- a hand-rolled decoder
+  // like GingerUtf8's deserves an input independent of how the compiler
+  // happens to treat non-ASCII string literals (see ADR-0025: this
+  // toolchain keeps UTF-8 source literals as-is, but byte escapes don't
+  // rely on that, and PRIVET_LEN's assertion below would catch it if a
+  // future toolchain conversion mangled a literal instead).
+  PRIVET = #$D0#$BF + #$D1#$80 + #$D0#$B8 + #$D0#$B2 + #$D0#$B5 + #$D1#$82; // "привет", 6 codepoints
+  PRIVET_UPPER = #$D0#$9F + #$D0#$A0 + #$D0#$98 + #$D0#$92 + #$D0#$95 + #$D0#$A2; // "ПРИВЕТ"
+  CHAR_P = #$D0#$BF; // "п"
+  CHAR_T = #$D1#$82; // "т"
+  THUMBSUP = #$F0#$9F#$91#$8D;       // U+1F44D, 4 bytes, 1 codepoint
+  SKIN_TONE = #$F0#$9F#$8F#$BD;      // U+1F3FD, 4 bytes, 1 codepoint
+  COMBINING_ACUTE = #$CC#$81;        // U+0301, 2 bytes, 1 codepoint
+  SHARP_S = #$C3#$9F;                // "ß", U+00DF
+  DOTTED_CAPITAL_I = #$C4#$B0;       // "İ", U+0130
+  DOTLESS_SMALL_I = #$C4#$B1;        // "ı", U+0131 (Turkish)
+
+procedure TTestGingerRender.TestUtf8LengthFirstLastOnCyrillicString;
+begin
+  // Ground truth: real Jinja's 'привет'|length == 6, |first == 'п',
+  // |last == 'т' (Python iterates by codepoint, not byte).
+  AssertEquals(12, Length(PRIVET)); // sanity: source literal really is 12 UTF-8 bytes for 6 codepoints
+  Ctx.SetVar('x', GingerStr(PRIVET));
+  AssertEquals('6', RenderOf('{{ x|length }}'));
+  AssertEquals(CHAR_P, RenderOf('{{ x|first }}'));
+  AssertEquals(CHAR_T, RenderOf('{{ x|last }}'));
+end;
+
+procedure TTestGingerRender.TestUtf8IndexingOnCyrillicString;
+begin
+  // Ground truth: 'привет'[0] == 'п', 'привет'[-1] == 'т'.
+  Ctx.SetVar('x', GingerStr(PRIVET));
+  AssertEquals(CHAR_P, RenderOf('{{ x[0] }}'));
+  AssertEquals(CHAR_T, RenderOf('{{ x[-1] }}'));
+end;
+
+procedure TTestGingerRender.TestUtf8ForLoopIteratesCodepoints;
+begin
+  // Ground truth: {% for c in 'привет' %}[{{ c }}]{% endfor %} yields
+  // six single-codepoint iterations, not twelve single-byte ones.
+  Ctx.SetVar('x', GingerStr(PRIVET));
+  AssertEquals('[' + CHAR_P + ']' + '[' + #$D1#$80 + ']' + '[' + #$D0#$B8 + ']' +
+    '[' + #$D0#$B2 + ']' + '[' + #$D0#$B5 + ']' + '[' + CHAR_T + ']',
+    RenderOf('{% for c in x %}[{{ c }}]{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUtf8LengthFirstLastOnAstralCodepoints;
+begin
+  // Ground truth: '👍🏽'|length == 2 (thumbs-up + skin-tone modifier,
+  // each its own codepoint despite being 4 UTF-8 bytes), |first ==
+  // the thumbs-up, |last == the modifier alone.
+  Ctx.SetVar('x', GingerStr(THUMBSUP + SKIN_TONE));
+  AssertEquals('2', RenderOf('{{ x|length }}'));
+  AssertEquals(THUMBSUP, RenderOf('{{ x|first }}'));
+  AssertEquals(SKIN_TONE, RenderOf('{{ x|last }}'));
+end;
+
+procedure TTestGingerRender.TestUtf8LengthFirstLastOnDecomposedAccent;
+begin
+  // Ground truth: 'é'|length == 2 -- Python counts codepoints,
+  // not graphemes, so a base letter plus a combining accent is two
+  // codepoints, not the single visual character it renders as. Pins
+  // this so a later "improvement" to grapheme-aware semantics doesn't
+  // silently happen.
+  Ctx.SetVar('x', GingerStr('e' + COMBINING_ACUTE));
+  AssertEquals('2', RenderOf('{{ x|length }}'));
+  AssertEquals('e', RenderOf('{{ x|first }}'));
+  AssertEquals(COMBINING_ACUTE, RenderOf('{{ x|last }}'));
+end;
+
+procedure TTestGingerRender.TestUtf8UpperLowerOnCyrillicString;
+begin
+  // Ground truth: 'привет'|upper == 'ПРИВЕТ', 'ПРИВЕТ'|lower == 'привет'.
+  // FPC's byte-wise UpperCase/LowerCase leave non-ASCII bytes alone, so
+  // this specifically exercises GingerUtf8's codepoint-based mapping.
+  Ctx.SetVar('x', GingerStr(PRIVET));
+  AssertEquals(PRIVET_UPPER, RenderOf('{{ x|upper }}'));
+  Ctx.SetVar('x', GingerStr(PRIVET_UPPER));
+  AssertEquals(PRIVET, RenderOf('{{ x|lower }}'));
+end;
+
+procedure TTestGingerRender.TestUtf8UpperDoesNotApplySpecialCasingForSharpS;
+begin
+  // Known deviation from upstream (ADR-0026): real Jinja's 'ß'|upper ==
+  // 'SS' (Unicode's length-changing SpecialCasing rule). FPC's
+  // unicodedata.UnicodeToUpper only does simple 1:1 codepoint mapping,
+  // so Ginger's 'ß'|upper leaves it unchanged. Pinning the actual
+  // (deviating) behavior, not the upstream one, so a future pass
+  // doesn't "fix" this filter back to something that silently breaks
+  // other codepoints covered by TestUtf8UpperLowerOnCyrillicString.
+  Ctx.SetVar('x', GingerStr(SHARP_S));
+  AssertEquals(SHARP_S, RenderOf('{{ x|upper }}'));
+end;
+
+procedure TTestGingerRender.TestUtf8LowerDoesNotApplySpecialCasingForDottedI;
+begin
+  // Known deviation from upstream (ADR-0026): real Jinja's 'İ'|lower ==
+  // 'i' + a combining dot above (U+0307), two codepoints. FPC's
+  // unicodedata.UnicodeToLower maps it to a plain 'i', one codepoint.
+  Ctx.SetVar('x', GingerStr(DOTTED_CAPITAL_I));
+  AssertEquals('i', RenderOf('{{ x|lower }}'));
+end;
+
+procedure TTestGingerRender.TestUtf8UpperLowerUseDefaultNotTurkishLocaleCasing;
+begin
+  // The classic "Turkish I problem": a locale-aware upper/lower would
+  // map plain ASCII 'i' to Turkish dotted 'İ' and 'I' to Turkish
+  // dotless 'ı'. Ground-truthed against real Jinja: it does NOT do
+  // this -- 'i'|upper == plain 'I' and 'I'|lower == plain 'i', the
+  // same locale-independent default-Unicode-casing result FPC's
+  // unicodedata unit gives without being told otherwise. This matches
+  // upstream exactly (unlike the ß/İ-lower cases above, which don't),
+  // so if this test ever starts failing, it means a locale dependency
+  // crept in somewhere -- not that it needs "fixing" to be Turkish.
+  Ctx.SetVar('x', GingerStr('i'));
+  AssertEquals('I', RenderOf('{{ x|upper }}'));
+  Ctx.SetVar('x', GingerStr('I'));
+  AssertEquals('i', RenderOf('{{ x|lower }}'));
+  // Turkish dotless small ı also uppercases to plain 'I', not to
+  // itself and not to dotted 'İ' -- same default-casing rule.
+  Ctx.SetVar('x', GingerStr(DOTLESS_SMALL_I));
+  AssertEquals('I', RenderOf('{{ x|upper }}'));
+end;
+
+procedure TTestGingerRender.TestUtf8InvalidByteIsPassedThroughAsOneUnit;
+const
+  // 'a' + a lone UTF-8 continuation byte ($B5 on its own is never a
+  // valid lead byte) + 'b'. Python's str can never contain this --
+  // it's already-decoded Unicode by the time Jinja sees it -- so
+  // these expected values come from ADR-0025's own stated policy
+  // (treat an invalid byte as its own one-byte unit, pass it through
+  // unchanged, never reinterpret it as some other codepoint -- see
+  // GingerUtf8.Utf8MapCase's comment for why that matters for
+  // |upper/|lower specifically), not from a harness run.
+  MIXED = 'a' + #$B5 + 'b';
+begin
+  Ctx.SetVar('x', GingerStr(MIXED));
+  AssertEquals('3', RenderOf('{{ x|length }}'));
+  AssertEquals('a', RenderOf('{{ x|first }}'));
+  AssertEquals('b', RenderOf('{{ x|last }}'));
+  AssertEquals('[a][' + #$B5 + '][b]', RenderOf('{% for c in x %}[{{ c }}]{% endfor %}'));
+  // Only the valid ASCII runs ('a', 'b') case-map; the invalid byte in
+  // between is copied through verbatim, not reinterpreted as some
+  // other codepoint and case-mapped into something unrelated.
+  AssertEquals('A' + #$B5 + 'B', RenderOf('{{ x|upper }}'));
+
+  // $F4 $90 $80 $80 looks like a well-formed 4-byte lead-plus-3-continuation
+  // sequence, but $F4's first continuation byte must be $80-$8F (anything
+  // higher decodes above Unicode's U+10FFFF ceiling) -- $90 is out of
+  // that range, so this is 4 separate invalid one-byte units, not one
+  // 4-byte codepoint.
+  Ctx.SetVar('x', GingerStr(#$F4#$90#$80#$80));
+  AssertEquals('4', RenderOf('{{ x|length }}'));
+  AssertEquals(#$F4#$90#$80#$80, RenderOf('{{ x|upper }}'));
+end;
+
+procedure TTestGingerRender.TestUtf8OverlongEncodingDoesNotBypassEscaping;
+begin
+  // Security-relevant, not just a correctness nicety: $E0 $80 $BC looks
+  // like a well-formed 3-byte sequence, but it's an *overlong* encoding
+  // of plain ASCII '<' (U+003C), which must only ever be encoded as the
+  // single byte $3C. GingerEscapeHtml (ADR-0021) works at the byte
+  // level, so if DecodeOne accepted this as a valid 3-byte codepoint,
+  // |e (seeing no literal '<' byte) would mark it Safe, and a later
+  // |upper would then decode it to a raw, unescaped '<' -- turning
+  // attacker-controlled "harmless-looking" bytes into markup after
+  // escaping already ran. Caught in review before this ADR was
+  // committed, not found as a later bug. DecodeOne must reject this
+  // lead/continuation combination outright (rather than just checking
+  // the lead byte's range), so it's 3 separate invalid one-byte units,
+  // never decoded as U+003C.
+  Ctx.Autoescape := True;
+  Ctx.SetVar('x', GingerStr(#$E0#$80#$BC));
+  AssertEquals(#$E0#$80#$BC, RenderOf('{{ (x|e)|upper }}'));
+end;
+
+procedure TTestGingerRender.TestUtf8NonAsciiTemplateSourceLiteralIsCodepointAware;
+begin
+  // Every other UTF-8 test above goes through Ctx.SetVar -- this one
+  // puts the Cyrillic bytes directly in the template *source* instead,
+  // covering the lexer's own string-literal path (GingerExprLexer),
+  // which nothing above exercises.
+  AssertEquals('6', RenderOf('{{ "' + PRIVET + '"|length }}'));
+  AssertEquals(PRIVET_UPPER, RenderOf('{{ "' + PRIVET + '"|upper }}'));
+end;
+
+procedure TTestGingerRender.TestIndexingPreservesSafeLikeLast;
+begin
+  // Found while harnessing ADR-0025's work, not part of it: s[i] goes
+  // through the same Markup.__getitem__ override (markupsafe.py:252-253)
+  // that makes |last keep Safe (ADR-0021's follow-up). Confirmed
+  // against a real Jinja render: ("<b>"|safe)[0] renders '<' under
+  // autoescape, "<b>"[0] renders '&lt;'.
+  Ctx.Autoescape := True;
+  AssertEquals('<', RenderOf('{{ ("<b>"|safe)[0] }}'));
+  AssertEquals('&lt;', RenderOf('{{ "<b>"[0] }}'));
+  AssertEquals('>', RenderOf('{{ ("<b>"|safe)[-1] }}'));
+  AssertEquals('&gt;', RenderOf('{{ "<b>"[-1] }}'));
 end;
 
 initialization

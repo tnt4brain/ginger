@@ -5,7 +5,7 @@ unit GingerEval;
 interface
 
 uses
-  SysUtils, Math, GingerValue, GingerContext, GingerAst, GingerFilters;
+  SysUtils, Math, GingerValue, GingerContext, GingerAst, GingerFilters, GingerUtf8;
 
 type
   TGingerStringArray = array of string;
@@ -435,9 +435,20 @@ begin
       gvString:
         begin
           IdxI := Trunc(GingerNumAsFloat(R));
-          if IdxI < 0 then IdxI := IdxI + Length(V.StrVal);
-          if (IdxI >= 0) and (IdxI < Length(V.StrVal)) then
-            Exit(GingerStr(V.StrVal[IdxI + 1]));
+          if IdxI < 0 then IdxI := IdxI + Utf8Length(V.StrVal);
+          if (IdxI >= 0) and (IdxI < Utf8Length(V.StrVal)) then
+          begin
+            // Markup.__getitem__ (markupsafe.py:252-253) wraps its
+            // result in self.__class__(...), so indexing a Safe string
+            // keeps it Safe -- confirmed against a real Jinja render:
+            // ("<b>"|safe)[0] renders '<' unescaped under autoescape,
+            // while "<b>"[0] renders '&lt;'. Same mechanism ADR-0021's
+            // first/last follow-up already found for |last.
+            if V.Safe then
+              Exit(GingerSafeStr(Utf8CharAt(V.StrVal, IdxI + 1)))
+            else
+              Exit(GingerStr(Utf8CharAt(V.StrVal, IdxI + 1)));
+          end;
           Exit(GingerUndefined);
         end;
       gvDict:

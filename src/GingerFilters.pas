@@ -5,7 +5,7 @@ unit GingerFilters;
 interface
 
 uses
-  SysUtils, GingerValue;
+  SysUtils, GingerValue, GingerUtf8;
 
 type
   TGingerFilterFunc = function(const Value: TGingerValue;
@@ -120,22 +120,27 @@ end;
 // ADR-0022: keeps Safe unconditionally, autoescape or not -- matches
 // real Jinja, where `soft_str(s).upper()` on a Markup value returns
 // another Markup via Markup.upper(), regardless of context.
+// ADR-0026: case mapping is codepoint-based (GingerUtf8.Utf8UpperCase),
+// not FPC's byte-wise UpperCase, so it handles non-ASCII letters (e.g.
+// Cyrillic) correctly. Known deviation from upstream, see ADR-0026:
+// Unicode's length-changing SpecialCasing rules ("ß" -> "SS") aren't
+// applied -- only simple 1:1 codepoint case mapping.
 function FilterUpper(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
   if (Value.Kind = gvString) and Value.Safe then
-    Result := GingerSafeStr(UpperCase(Value.StrVal))
+    Result := GingerSafeStr(Utf8UpperCase(Value.StrVal))
   else
-    Result := GingerStr(UpperCase(GingerToDisplayString(Value)));
+    Result := GingerStr(Utf8UpperCase(GingerToDisplayString(Value)));
 end;
 
 function FilterLower(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
   if (Value.Kind = gvString) and Value.Safe then
-    Result := GingerSafeStr(LowerCase(Value.StrVal))
+    Result := GingerSafeStr(Utf8LowerCase(Value.StrVal))
   else
-    Result := GingerStr(LowerCase(GingerToDisplayString(Value)));
+    Result := GingerStr(Utf8LowerCase(GingerToDisplayString(Value)));
 end;
 
 function FilterDefault(const Value: TGingerValue; const Args: TGingerValueArray;
@@ -185,7 +190,7 @@ function FilterLength(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
   case Value.Kind of
-    gvString: Result := GingerInt(Length(Value.StrVal));
+    gvString: Result := GingerInt(Utf8Length(Value.StrVal));
     gvList: Result := GingerInt(Length(Value.ListVal));
     gvDict: Result := GingerInt(Length(Value.DictKeys));
   else
@@ -207,7 +212,7 @@ begin
   if (Value.Kind = gvList) and (Length(Value.ListVal) > 0) then
     Result := Value.ListVal[0]
   else if (Value.Kind = gvString) and (Value.StrVal <> '') then
-    Result := GingerStr(Value.StrVal[1])
+    Result := GingerStr(Utf8CharAt(Value.StrVal, 1))
   else
     Result := GingerUndefined;
 end;
@@ -229,9 +234,9 @@ begin
   else if (Value.Kind = gvString) and (Value.StrVal <> '') then
   begin
     if Value.Safe then
-      Result := GingerSafeStr(Value.StrVal[Length(Value.StrVal)])
+      Result := GingerSafeStr(Utf8CharAt(Value.StrVal, Utf8Length(Value.StrVal)))
     else
-      Result := GingerStr(Value.StrVal[Length(Value.StrVal)]);
+      Result := GingerStr(Utf8CharAt(Value.StrVal, Utf8Length(Value.StrVal)));
   end
   else
     Result := GingerUndefined;

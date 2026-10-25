@@ -5,7 +5,7 @@ unit GingerRender;
 interface
 
 uses
-  SysUtils, GingerValue, GingerContext, GingerAst, GingerTemplateAst, GingerEval;
+  SysUtils, GingerValue, GingerContext, GingerAst, GingerTemplateAst, GingerEval, GingerUtf8;
 
 // Loads and parses a template by name (TGingerEnvironment.GetTemplate already
 // has exactly this signature). Declared here, not in GingerLoader.pas, so
@@ -683,6 +683,7 @@ var
   I, J: Integer;
   Node: TGingerTplNode;
   Items: TGingerValueArray;
+  Chars: TGingerCharArray;
   IterVal, NameVal, ModuleDict, ImportedVal, OutVal: TGingerValue;
   OverrideBodies, FullChain: TGingerTplNodeArrayArray;
   SuperChain: TGingerSuperChain;
@@ -742,9 +743,10 @@ begin
         gvList: Items := IterVal.ListVal;
         gvString:
           begin
-            SetLength(Items, Length(IterVal.StrVal));
+            Chars := Utf8SplitChars(IterVal.StrVal);
+            SetLength(Items, Length(Chars));
             for J := 0 to High(Items) do
-              Items[J] := GingerStr(IterVal.StrVal[J + 1]);
+              Items[J] := GingerStr(Chars[J]);
           end;
         gvDict:
           begin

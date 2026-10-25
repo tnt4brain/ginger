@@ -60,6 +60,10 @@
         <Filename Value="GingerLoader.pas"/>
         <UnitName Value="GingerLoader"/>
       </Item>
+      <Item>
+        <Filename Value="GingerUtf8.pas"/>
+        <UnitName Value="GingerUtf8"/>
+      </Item>
     </Files>
     <RequiredPkgs>
       <Item>

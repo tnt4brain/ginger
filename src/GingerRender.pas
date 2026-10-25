@@ -402,6 +402,19 @@ type
     // different template).
     UsesSelf: Boolean;
     SelfVal: TGingerValue;
+    // ADR-0036: only set for a macro that came out of an {% import %}/
+    // {% from import %} (default Kind is gvUndefined, never gvDict, for
+    // an ordinary same-template macro -- Call's own check below skips
+    // the whole thing then, leaving dynamic scoping exactly as it was).
+    // Holds the *unfiltered* harvested namespace dict (every top-level
+    // name the defining module had, including "self" and any
+    // underscore-prefixed one ADR-0035 hides from the importer) so a
+    // sibling can still be called by its bare name from inside another
+    // macro of the same module, the way lexical module scoping requires
+    // -- ImportModuleNamespace's own exported dict is deliberately the
+    // filtered one, since filtering is about what the *importer* can
+    // reach, not what the module's own macros can reach from inside.
+    ModuleNamespace: TGingerValue;
     // ADR-0024: Ctx.LexicalAutoescape as it stood at the {% macro %}
     // tag itself, captured once at definition time -- swapped in only
     // for the duration of rendering Body (and evaluating ParamDefaults),
@@ -446,6 +459,18 @@ begin
   try
     Ctx.PushFrame;
     try
+      // ADR-0036: bind the defining module's own top-level names into
+      // this call's frame FIRST, so a plain parameter/caller/loop/self
+      // binding below -- all of which run later against the very same
+      // frame -- can still shadow a same-named sibling, exactly as a
+      // real parameter shadows a module global. Only ever set for a
+      // macro pulled out of {% import %}/{% from import %}; an
+      // ordinary same-template macro's ModuleNamespace is left at its
+      // default (never gvDict), so this is a no-op for it and dynamic
+      // scoping through the shared Ctx keeps working unchanged.
+      if ModuleNamespace.Kind = gvDict then
+        for J := 0 to High(ModuleNamespace.DictKeys) do
+          Ctx.SetVar(ModuleNamespace.DictKeys[J], ModuleNamespace.DictVals[J]);
       for I := 0 to High(Positional) do
       begin
         if I <= High(ParamNames) then
@@ -879,15 +904,18 @@ end;
 // 0009's point 3) -- for an in-template macro that is already the live
 // render Ctx, but here it would otherwise be the ModuleCtx about to be
 // destroyed, so it is rebound to OwnerCtx too: an imported macro, once
-// called, sees the *importer's* scope, not a dangling reference to the
-// module's own throwaway one.
+// called, falls through to the *importer's* scope for anything it
+// doesn't already have -- which, since ADR-0036, is its own defining
+// module's full top-level namespace (ModuleNamespace, seeded into its
+// own call frame first; see TGingerMacroCallable.Call), not a dangling
+// reference to the module's own throwaway ModuleCtx.
 function ImportModuleNamespace(const ModuleName: string; Lookup: TGingerTemplateLookup;
   OwnerCtx: TGingerContext): TGingerValue;
 var
   ModuleCtx: TGingerContext;
   Taken: TGingerObjectArray;
   I, J: Integer;
-  Filtered: TGingerValue;
+  Filtered, RawNamespace: TGingerValue;
 begin
   if not Assigned(Lookup) then
     raise EGingerEvalError.Create(
@@ -928,6 +956,14 @@ begin
       // GingerTemplateParser.pas's ParseFromImport; nothing to do here
       // for that form.)
       Result := ModuleCtx.DumpFrame(0);
+      // ADR-0036: RawNamespace keeps the *unfiltered* dict -- every
+      // sibling, including "self" and any underscore-prefixed name --
+      // for TGingerMacroCallable.Call's own use below. Filtering (into
+      // Result/Filtered) only ever controls what the *importer* can
+      // reach through "mod.x"/"{% from %} import x" -- it was never
+      // about what a macro from this same module can reach from inside
+      // its own body.
+      RawNamespace := Result;
       if Result.Kind = gvDict then
       begin
         Filtered := GingerEmptyDict;
@@ -942,7 +978,24 @@ begin
       begin
         OwnerCtx.OwnObject(Taken[I]);
         if Taken[I] is TGingerMacroCallable then
-          TGingerMacroCallable(Taken[I]).Ctx := OwnerCtx
+        begin
+          TGingerMacroCallable(Taken[I]).Ctx := OwnerCtx;
+          // ADR-0036: set ONLY the first time -- a nested import (this
+          // module itself {% import %}s another one) re-takes that
+          // inner module's already-tagged macros via TakeOwnedObjects
+          // too (ownership transfer cascades: inner module's macros
+          // land in ModuleCtx's frame 0 just like this module's own,
+          // so the *outer* ImportModuleNamespace call sees them again
+          // in its own Taken array). Overwriting unconditionally here
+          // would stamp the inner module's macros with the *outer*
+          // module's namespace instead of their own, breaking their
+          // own sibling lookups the moment anything re-exports them.
+          // The innermost import always finishes (and sets this field)
+          // before the outer one's own TakeOwnedObjects runs, so "still
+          // unset" correctly means "not yet claimed by its own module".
+          if TGingerMacroCallable(Taken[I]).ModuleNamespace.Kind <> gvDict then
+            TGingerMacroCallable(Taken[I]).ModuleNamespace := RawNamespace;
+        end
         else if Taken[I] is TGingerSelfBlockCallable then
           TGingerSelfBlockCallable(Taken[I]).Ctx := OwnerCtx;
       end;

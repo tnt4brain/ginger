@@ -144,6 +144,10 @@ type
     procedure TestPublicMacroStillCallsPrivateSiblingViaImport;
     procedure TestPublicMacroStillCallsPrivateSiblingViaFromImport;
     procedure TestFromImportSecondSegmentUnderscoreNameRaises;
+    procedure TestImportedMacroSeesModuleLevelSetVariable;
+    procedure TestImportedMacroParamShadowsModuleLevelSibling;
+    procedure TestNestedImportKeepsInnerModulesOwnSiblingLookupViaImport;
+    procedure TestNestedImportKeepsInnerModulesOwnSiblingLookupViaFromImport;
     // ADR-0010: {% call %}/caller(), and catch-all varargs/kwargs.
     procedure TestCallBlockBasic;
     procedure TestCallBlockWithParamPassedToBody;
@@ -1387,24 +1391,15 @@ procedure TTestGingerRender.TestPublicMacroStillCallsPrivateSiblingViaImport;
 begin
   // ground-truthed upstream: '[H]' -- a public macro calling a private
   // sibling by its unqualified name is the whole *point* of the
-  // underscore convention. Confirmed NOT a regression from ADR-0035's
-  // filter: swapping "_h" for a plain public "h" still raises the
-  // same way (Ginger's imported macros resolve free names dynamically
-  // against the *importer's* Ctx, which never receives the module's
-  // other bindings as loose frame vars -- only "mod" itself is bound).
-  // Pre-existing gap, filed, not fixed by this ADR -- see ADR-0035's
-  // Consequences.
+  // underscore convention. ADR-0036 closes the gap ADR-0035 found:
+  // an imported macro's own frame is now seeded with its defining
+  // module's full (unfiltered) namespace before its body runs, so a
+  // sibling resolves by bare name the same way a module-level global
+  // would in real Jinja.
   Dict.SetTemplate('mod.txt',
     '{% macro _h() %}H{% endmacro %}{% macro pub() %}[{{ _h() }}]{% endmacro %}');
   Dict.SetTemplate('main.txt', '{% import "mod.txt" as mod %}{{ mod.pub() }}');
-  try
-    Env.RenderTemplate('main.txt', Ctx);
-    Fail('expected the pre-existing sibling-lookup gap to still raise (see ADR-0035)');
-  except
-    on E: EAssertionFailedError do raise;
-    on E: Exception do
-      ; // expected -- tracked gap, not introduced by this ADR
-  end;
+  AssertEquals('[H]', Env.RenderTemplate('main.txt', Ctx));
 end;
 
 procedure TTestGingerRender.TestPublicMacroStillCallsPrivateSiblingViaFromImport;
@@ -1412,14 +1407,7 @@ begin
   Dict.SetTemplate('mod.txt',
     '{% macro _h() %}H{% endmacro %}{% macro pub() %}[{{ _h() }}]{% endmacro %}');
   Dict.SetTemplate('main.txt', '{% from "mod.txt" import pub %}{{ pub() }}');
-  try
-    Env.RenderTemplate('main.txt', Ctx);
-    Fail('expected the pre-existing sibling-lookup gap to still raise (see ADR-0035)');
-  except
-    on E: EAssertionFailedError do raise;
-    on E: Exception do
-      ; // expected -- tracked gap, not introduced by this ADR
-  end;
+  AssertEquals('[H]', Env.RenderTemplate('main.txt', Ctx));
 end;
 
 procedure TTestGingerRender.TestFromImportSecondSegmentUnderscoreNameRaises;
@@ -1436,6 +1424,56 @@ begin
     on E: Exception do
       ; // expected -- parse happens before this template is even rendered
   end;
+end;
+
+procedure TTestGingerRender.TestImportedMacroSeesModuleLevelSetVariable;
+begin
+  // ADR-0036: the seeded namespace covers {% set %} top-level bindings
+  // too, not just sibling macros -- matches real Jinja's module-global
+  // lookup, which doesn't distinguish how a name was bound.
+  Dict.SetTemplate('mod.txt',
+    '{% set cfg = "X" %}{% macro pub() %}[{{ cfg }}]{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% import "mod.txt" as mod %}{{ mod.pub() }}');
+  AssertEquals('[X]', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestImportedMacroParamShadowsModuleLevelSibling;
+begin
+  // the macro's own parameter must still win over a same-named module
+  // sibling -- the namespace seed happens before param binding, so an
+  // ordinary SetVar overwrite in the same frame takes precedence.
+  Dict.SetTemplate('mod.txt',
+    '{% macro h() %}SIBLING{% endmacro %}{% macro pub(h) %}[{{ h }}]{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% import "mod.txt" as mod %}{{ mod.pub("PARAM") }}');
+  AssertEquals('[PARAM]', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestNestedImportKeepsInnerModulesOwnSiblingLookupViaImport;
+begin
+  // advisor caught this before commit: module A itself imports module
+  // B, so B's macros get OwnObject'd into ModuleCtx_A's frame 0 just
+  // like A's own, and A's own ImportModuleNamespace call re-discovers
+  // them in its own TakeOwnedObjects(0) -- the field must be set only
+  // the FIRST time (B's own import, which finishes first), or B's
+  // "bx" would get stamped with A's namespace instead of B's own,
+  // losing B's private "_by" sibling the moment anything re-exports
+  // it. Ground-truthed against real Jinja: '<[BY]>'.
+  Dict.SetTemplate('b.txt',
+    '{% macro _by() %}BY{% endmacro %}{% macro bx() %}[{{ _by() }}]{% endmacro %}');
+  Dict.SetTemplate('a.txt',
+    '{% import "b.txt" as b %}{% macro ax() %}<{{ b.bx() }}>{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% import "a.txt" as a %}{{ a.ax() }}');
+  AssertEquals('<[BY]>', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestNestedImportKeepsInnerModulesOwnSiblingLookupViaFromImport;
+begin
+  Dict.SetTemplate('b.txt',
+    '{% macro _by() %}BY{% endmacro %}{% macro bx() %}[{{ _by() }}]{% endmacro %}');
+  Dict.SetTemplate('a.txt',
+    '{% from "b.txt" import bx %}{% macro ax() %}<{{ bx() }}>{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% import "a.txt" as a %}{{ a.ax() }}');
+  AssertEquals('<[BY]>', Env.RenderTemplate('main.txt', Ctx));
 end;
 
 procedure TTestGingerRender.TestCallBlockBasic;

@@ -84,31 +84,21 @@ the exact shape:
 - Shares `ImportModuleNamespace`'s one filtering mechanism between two
   independent reasons to hide a name (`'self'` from ADR-0034, `_`-prefix
   from this ADR) -- no new function, no new dispatch branch.
-- **Found, not fixed, while ground-truthing this ADR: a public macro
-  cannot call a sibling macro by its bare name.** `{% macro h() %}H
-  {% endmacro %}{% macro pub() %}[{{ h() }}]{% endmacro %}`, imported
+- **Found, not fixed here -- closed by ADR-0036, same session: a public
+  macro could not call a sibling macro by its bare name.** `{% macro h()
+  %}H{% endmacro %}{% macro pub() %}[{{ h() }}]{% endmacro %}`, imported
   either as `{% import "mod.txt" as mod %}{{ mod.pub() }}` or
-  `{% from "mod.txt" import pub %}{{ pub() }}`, raises
+  `{% from "mod.txt" import pub %}{{ pub() }}`, raised
   `'Ginger: function calls are not supported yet'` in both forms --
-  confirmed with `h` as a plain public name, so this is independent of
-  the underscore filter above, not a regression it introduces.
-  `TGingerMacroCallable.Call` runs the macro's body dynamically against
-  its own (rebound-at-import-time) `Ctx`, and only the dict bound to
-  the import's own local name (`mod`, or the one name a `{% from %}`
-  pulls in) ever receives the module's other bindings -- a sibling's
-  bare name is never spread into that `Ctx`'s frames the way the
-  defining module's own render once saw it. This makes the underscore
-  convention largely pointless today: a private helper can be *called*
-  only by something that reaches it as `mod._h()` would, which is
-  exactly the access this ADR exists to block, or from inside the
-  *same* template that defines it (where ordinary dynamic scoping still
-  applies). Fixing it is out of scope for this ADR -- it needs a real
-  decision about how (or whether) an imported macro's body should close
-  over its own defining module's namespace, not a one-line filter
-  tweak. Pinned by
-  `TestPublicMacroStillCallsPrivateSiblingViaImport[FromImport]` in
-  `TestGingerRender.pas` (currently asserting the raise, as a known gap,
-  not the `'[H]'` upstream gives).
+  confirmed with `h` as a plain public name, so this was independent of
+  the underscore filter above, not a regression it introduced. This
+  made the underscore convention largely pointless on its own: a
+  private helper could be *called* only by something that reaches it as
+  `mod._h()` would, which is exactly the access this ADR exists to
+  block, or from inside the *same* template that defines it. See
+  ADR-0036 for the fix (a per-macro `ModuleNamespace` seeded into its
+  own call frame) and the tests that now pin the correct `'[H]'`
+  output instead.
 - Not otherwise implemented (genuinely out of scope, no other upstream
   gap found while ground-truthing this ADR): nothing. Wildcard import
   does not exist upstream (point 1 above), so there is no further case

@@ -84,6 +84,11 @@ type
     procedure TestMacroWithoutVarargsStillRaisesOnExtraPositional;
     procedure TestMacroWithoutKwargsStillRaisesOnUnknownKeyword;
     procedure TestCallBlockThroughImport;
+    // ADR-0011: include/extends/import depth guard.
+    procedure TestIncludeCycleRaisesCleanly;
+    procedure TestExtendsCycleRaisesCleanly;
+    procedure TestImportCycleRaisesCleanly;
+    procedure TestRepeatedIncludeInLoopIsNotMistakenForACycle;
   end;
 
 implementation
@@ -577,6 +582,55 @@ begin
     '{% call wrapper() %}X{% endcall %}');
   Dict.SetTemplate('main.txt', '[{% import "forms.txt" as forms %}]');
   AssertEquals('[]', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestIncludeCycleRaisesCleanly;
+begin
+  Dict.SetTemplate('a.txt', '{% include "b.txt" %}');
+  Dict.SetTemplate('b.txt', '{% include "a.txt" %}');
+  try
+    Env.RenderTemplate('a.txt', Ctx);
+    Fail('expected a clean error for an include cycle, not a stack overflow');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestExtendsCycleRaisesCleanly;
+begin
+  Dict.SetTemplate('a.txt', '{% extends "b.txt" %}');
+  Dict.SetTemplate('b.txt', '{% extends "a.txt" %}');
+  try
+    Env.RenderTemplate('a.txt', Ctx);
+    Fail('expected a clean error for an extends cycle, not a stack overflow');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestImportCycleRaisesCleanly;
+begin
+  Dict.SetTemplate('a.txt', '{% import "b.txt" as b %}');
+  Dict.SetTemplate('b.txt', '{% import "a.txt" as a %}');
+  try
+    Env.RenderTemplate('a.txt', Ctx);
+    Fail('expected a clean error for an import cycle, not a stack overflow');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestRepeatedIncludeInLoopIsNotMistakenForACycle;
+begin
+  // A stack tied to call nesting, not a "seen before" set: the same
+  // template included three times in a row (never nested inside
+  // itself) must not come anywhere near the depth guard.
+  Dict.SetTemplate('greeting.txt', 'Hi ');
+  Dict.SetTemplate('main.txt', '{% for i in [1, 2, 3] %}{% include "greeting.txt" %}{% endfor %}');
+  AssertEquals('Hi Hi Hi ', Env.RenderTemplate('main.txt', Ctx));
 end;
 
 initialization

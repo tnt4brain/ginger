@@ -31,6 +31,13 @@ type
     // and freeing it when that same frame pops ties the two lifetimes
     // together exactly, with no separate bookkeeping anywhere else.
     OwnedObjects: array of array of TObject;
+    // Names of templates currently being loaded via {% include %}/
+    // {% extends %}/{% import %}/{% from import %}, outermost first --
+    // not a "visited" set, a stack, so the same template included twice
+    // in a row (a loop body, say) is never mistaken for a cycle; only
+    // genuinely unbounded nesting (a real cycle, or just a very deep
+    // chain) trips MaxLoadDepth (ADR-0011).
+    LoadChain: array of string;
   public
     destructor Destroy; override;
     procedure PushFrame;
@@ -63,7 +70,29 @@ type
     // UnhideFrames puts them back; always pair the two in a try/finally.
     function HideFramesAbove(Depth: Integer): TGingerHiddenFrames;
     procedure UnhideFrames(const Hidden: TGingerHiddenFrames);
+    // Pushes Name onto LoadChain, raising if that makes the chain deeper
+    // than MaxLoadDepth -- the error message prints the whole chain, so
+    // a genuine cycle is obvious rather than looking like a crash
+    // (ADR-0011). Always pair with PopLoad in a try/finally.
+    procedure PushLoad(const Name: string);
+    procedure PopLoad;
+    // {% import %}/{% from import %} render into a brand-new, otherwise
+    // unrelated TGingerContext (ADR-0009) -- without this, that fresh
+    // context's own LoadChain would restart at zero and never see depth
+    // building up across an import, letting an import cycle recurse
+    // forever where an equivalent include/extends cycle would not
+    // (ADR-0011).
+    procedure CopyLoadChainFrom(Src: TGingerContext);
   end;
+
+const
+  // A pragmatic cap, not a reproduction of any particular real-world
+  // limit (Jinja/Python has none built in beyond the interpreter's own
+  // recursion limit) -- just deep enough that no legitimate recursive
+  // template (a tree view including itself per node, say) plausibly
+  // hits it, while an actual cycle still fails fast with a clean error
+  // instead of an unrecoverable FPC stack overflow (ADR-0011).
+  MaxLoadDepth = 100;
 
 implementation
 
@@ -167,6 +196,36 @@ begin
     FrameNames[OldLen + I] := Hidden.FrameNames[I];
     OwnedObjects[OldLen + I] := Hidden.OwnedObjects[I];
   end;
+end;
+
+procedure TGingerContext.PushLoad(const Name: string);
+var
+  Chain: string;
+  I: Integer;
+begin
+  SetLength(LoadChain, Length(LoadChain) + 1);
+  LoadChain[High(LoadChain)] := Name;
+  if Length(LoadChain) > MaxLoadDepth then
+  begin
+    Chain := '';
+    for I := 0 to High(LoadChain) do
+    begin
+      if I > 0 then Chain := Chain + ' -> ';
+      Chain := Chain + LoadChain[I];
+    end;
+    raise EGingerEvalError.Create(
+      'Ginger: include/extends/import chain too deep (possible cycle): ' + Chain);
+  end;
+end;
+
+procedure TGingerContext.PopLoad;
+begin
+  SetLength(LoadChain, Length(LoadChain) - 1);
+end;
+
+procedure TGingerContext.CopyLoadChainFrom(Src: TGingerContext);
+begin
+  LoadChain := Copy(Src.LoadChain, 0, Length(Src.LoadChain));
 end;
 
 function TGingerContext.DumpFrame(FrameIndex: Integer): TGingerValue;

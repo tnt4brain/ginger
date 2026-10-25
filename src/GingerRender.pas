@@ -306,20 +306,26 @@ begin
   if not Assigned(Lookup) then
     raise EGingerEvalError.Create(
       'Ginger: {% import %}/{% from import %} needs an environment -- render via TGingerEnvironment.RenderTemplate');
-  ModuleCtx := TGingerContext.Create;
+  OwnerCtx.PushLoad(ModuleName);
   try
-    ModuleCtx.PushFrame;
-    GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
-    Result := ModuleCtx.DumpFrame(0);
-    Taken := ModuleCtx.TakeOwnedObjects(0);
-    for I := 0 to High(Taken) do
-    begin
-      OwnerCtx.OwnObject(Taken[I]);
-      if Taken[I] is TGingerMacroCallable then
-        TGingerMacroCallable(Taken[I]).Ctx := OwnerCtx;
+    ModuleCtx := TGingerContext.Create;
+    try
+      ModuleCtx.CopyLoadChainFrom(OwnerCtx);
+      ModuleCtx.PushFrame;
+      GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
+      Result := ModuleCtx.DumpFrame(0);
+      Taken := ModuleCtx.TakeOwnedObjects(0);
+      for I := 0 to High(Taken) do
+      begin
+        OwnerCtx.OwnObject(Taken[I]);
+        if Taken[I] is TGingerMacroCallable then
+          TGingerMacroCallable(Taken[I]).Ctx := OwnerCtx;
+      end;
+    finally
+      ModuleCtx.Free;
     end;
   finally
-    ModuleCtx.Free;
+    OwnerCtx.PopLoad;
   end;
 end;
 
@@ -360,7 +366,12 @@ begin
   if ParentName.Kind <> gvString then
     raise EGingerEvalError.Create('Ginger: {% extends %} name must be a string');
 
-  Result := ResolveExtendsChain(Lookup(ParentName.StrVal), Ctx, Lookup, Overrides);
+  Ctx.PushLoad(ParentName.StrVal);
+  try
+    Result := ResolveExtendsChain(Lookup(ParentName.StrVal), Ctx, Lookup, Overrides);
+  finally
+    Ctx.PopLoad;
+  end;
 end;
 
 function RenderBody(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
@@ -490,9 +501,11 @@ begin
       // not leak back once the include returns -- same scoping "for" and
       // "with" already give themselves.
       Ctx.PushFrame;
+      Ctx.PushLoad(NameVal.StrVal);
       try
         Result := Result + GingerRenderTemplate(Lookup(NameVal.StrVal), Ctx, Lookup);
       finally
+        Ctx.PopLoad;
         Ctx.PopFrame;
       end;
     end

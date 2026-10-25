@@ -21,10 +21,17 @@ type
   // built-in filter ("join") used it before upper/lower needed Locale
   // too, so there was no broad "already-registered user filter" base
   // to protect here the way there was for the plain signature above.
+  // ADR-0031 widened this signature a second time (after ADR-0027's
+  // Locale) to carry TitlecaseWords -- same reasoning as ADR-0027: only
+  // FilterTitle actually reads it (FilterCapitalize does NOT -- true
+  // titlecase is already |capitalize's unconditional, parity-fix
+  // behavior per ADR-0029, not gated by this flag at all), but Ginger
+  // is unpublished/pre-1.0, so a breaking signature change outright
+  // beats a third filter type.
   TGingerEvalCtxFilterFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray; const KwNames: array of string;
     const KwValues: TGingerValueArray; Autoescape: Boolean;
-    const Locale: string): TGingerValue;
+    const Locale: string; TitlecaseWords: Boolean): TGingerValue;
   TGingerTestFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray): Boolean;
 
@@ -135,7 +142,7 @@ end;
 // FilterJoin ignoring Locale below.
 function FilterUpper(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
-  Autoescape: Boolean; const Locale: string): TGingerValue;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
 begin
   if (Value.Kind = gvString) and Value.Safe then
     Result := GingerSafeStr(Utf8UpperCase(Value.StrVal, Locale))
@@ -145,7 +152,7 @@ end;
 
 function FilterLower(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
-  Autoescape: Boolean; const Locale: string): TGingerValue;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
 begin
   if (Value.Kind = gvString) and Value.Safe then
     Result := GingerSafeStr(Utf8LowerCase(Value.StrVal, Locale))
@@ -161,7 +168,7 @@ end;
 // FilterUpper/FilterLower above.
 function FilterCapitalize(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
-  Autoescape: Boolean; const Locale: string): TGingerValue;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
 begin
   if (Value.Kind = gvString) and Value.Safe then
     Result := GingerSafeStr(Utf8Capitalize(Value.StrVal, Locale))
@@ -174,11 +181,13 @@ end;
 // plain str pieces even for Markup input, so Safe never survives the
 // round trip regardless of the input, ground-truthed against a real
 // Jinja render under autoescape.
+// ADR-0031: TitlecaseWords is the one deliberate, opt-in divergence
+// from that upstream parity -- see Utf8Title's own doc comment.
 function FilterTitle(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
-  Autoescape: Boolean; const Locale: string): TGingerValue;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
 begin
-  Result := GingerStr(Utf8Title(GingerToDisplayString(Value), Locale));
+  Result := GingerStr(Utf8Title(GingerToDisplayString(Value), Locale, TitlecaseWords));
 end;
 
 function FilterDefault(const Value: TGingerValue; const Args: TGingerValueArray;
@@ -302,7 +311,7 @@ end;
 //     every item once the join is known to involve Markup at all.
 function FilterJoin(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
-  Autoescape: Boolean; const Locale: string): TGingerValue;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
 var
   Sep, S: string;
   SepSafe, AnySafe: Boolean;

@@ -59,7 +59,12 @@ function Utf8LowerCase(const S: string; const Locale: string = ''): string;
 // agree). Rest of S is lowercased. Locale is a further Ginger-only
 // extension beyond upstream (which has no locale parameter for this
 // filter at all), threaded through for the same reason ADR-0027 added
-// it to Utf8UpperCase/Utf8LowerCase.
+// it to Utf8UpperCase/Utf8LowerCase. ADR-0031:
+// NormalizeLocale(Locale) = 'nl' additionally applies Dutch "ij"
+// digraph casing at S's own start ("ij"/"Ij"/"iJ"/"IJ" -> "IJ" +
+// lowercased rest) -- a DELIBERATE DIVERGENCE from Jinja2 (which has
+// no such rule at all), not a parity fix, independent of |title's
+// TitlecaseWords flag below.
 function Utf8Capitalize(const S: string; const Locale: string = ''): string;
 
 // ADR-0029: |title's per-word case mapping. Matches upstream's
@@ -76,7 +81,19 @@ function Utf8Capitalize(const S: string; const Locale: string = ''): string;
 // item[0].upper() does (confirmed against real Jinja: |title on a
 // precomposed digraph gives the full-caps form, not the titlecase
 // form -- a real upstream quirk, reproduced here rather than "fixed").
-function Utf8Title(const S: string; const Locale: string = ''): string;
+//
+// ADR-0031: TitlecaseWords (default False, so every template matches
+// upstream byte-for-byte until opted in) is a DELIBERATE DIVERGENCE
+// from Jinja2, not a parity fix -- when True, each word is capitalized
+// the way Utf8Capitalize capitalizes a whole string (true Unicode
+// titlecase for the Latin digraphs and "ss" expansion, Final_Sigma
+// context reset at each word's own start). Independent of
+// TitlecaseWords: when NormalizeLocale(Locale) = 'nl', the Dutch "ij"
+// digraph at a word's start titlecases to "IJ" (both letters capital)
+// regardless of this flag -- a *language*-level divergence gated by
+// Locale the same way Turkish/Lithuanian casing already is, not by
+// this word-level flag (see docs/adr/0031-opt-in-unicode-titlecase.md).
+function Utf8Title(const S: string; const Locale: string = ''; TitlecaseWords: Boolean = False): string;
 
 implementation
 
@@ -729,6 +746,24 @@ begin
   end;
 end;
 
+{ ADR-0031: Dutch "ij" digraph title-casing -- a *language*-level
+  divergence (Locale = 'nl'), independent of the TitlecaseWords flag.
+  Checked at the ASCII byte level deliberately, not via codepoint
+  decoding: real Dutch text spells this with plain ASCII i/I followed
+  by j/J, never with the precomposed ĳ/Ĳ (U+0133/U+0132), which already
+  round-trips correctly through unicodedata's ordinary 1:1 mapping and
+  must NOT be handled here too (that would double-apply the rule to a
+  single codepoint that doesn't need it). Matches only a genuinely
+  adjacent "ij"/"Ij"/"iJ"/"IJ" pair -- "i-j" (split by a delimiter into
+  two separate Utf8Title tokens before this is ever called) never
+  reaches here as one unit, so it can't be mistaken for the digraph. }
+function StartsWithDutchIJ(const S: string): Boolean;
+begin
+  Result := (Length(S) >= 2) and
+    ((S[1] = 'i') or (S[1] = 'I')) and
+    ((S[2] = 'j') or (S[2] = 'J'));
+end;
+
 function Utf8Capitalize(const S: string; const Locale: string): string;
 var
   CharLen: Integer;
@@ -738,6 +773,15 @@ begin
   if S = '' then
   begin
     Result := '';
+    Exit;
+  end;
+  if (NormalizeLocale(Locale) = 'nl') and StartsWithDutchIJ(S) then
+  begin
+    // ADR-0031: both letters of the digraph capitalize; the second
+    // ('j'/'J', $006A) is what Utf8LowerCaseWithPrecedingContext below
+    // sees as PrecedingCp, same role FirstCp plays in the ordinary path.
+    Result := 'IJ' + Utf8LowerCaseWithPrecedingContext(
+      Copy(S, 3, Length(S) - 2), Locale, $006A);
     Exit;
   end;
   FirstCp := DecodeCodepoint(S, 1, CharLen);
@@ -784,14 +828,15 @@ begin
     (B = Ord('(')) or (B = Ord('{')) or (B = Ord('[')) or (B = Ord('<'));
 end;
 
-function Utf8Title(const S: string; const Locale: string): string;
+function Utf8Title(const S: string; const Locale: string; TitlecaseWords: Boolean): string;
 var
   Len, I, Start, CharLen: Integer;
-  InDelim: Boolean;
-  Token, FirstPart, RestPart: string;
+  InDelim, IsDutchIJ: Boolean;
+  NormLocale, Token, FirstPart, RestPart: string;
 begin
   Result := '';
   Len := Length(S);
+  NormLocale := NormalizeLocale(Locale);
   I := 1;
   while I <= Len do
   begin
@@ -800,15 +845,33 @@ begin
     while (I <= Len) and (IsTitleDelimByte(Byte(S[I])) = InDelim) do
       Inc(I);
     Token := Copy(S, Start, I - Start);
-    // Every token's first codepoint uppercases, the rest lowercases --
-    // including delimiter tokens, a no-op there since '-'/' '/'('/etc.
-    // have no case. Plain uppercase, not Utf8Capitalize's titlecase
-    // override: upstream's do_title genuinely uses item[0].upper(), not
-    // str.title(), per word (see this function's own doc comment).
-    DecodeOne(Token, 1, CharLen);
-    RestPart := Copy(Token, CharLen + 1, Length(Token) - CharLen);
-    FirstPart := Utf8UpperCase(Copy(Token, 1, CharLen), Locale);
-    Result := Result + FirstPart + Utf8LowerCase(RestPart, Locale);
+    // ADR-0031: Dutch "ij" titlecases to "IJ" (both letters capital)
+    // regardless of TitlecaseWords -- a language-level divergence, not
+    // the word-level one that flag controls (see this function's own
+    // doc comment and Utf8Capitalize, which has the same check).
+    IsDutchIJ := (NormLocale = 'nl') and StartsWithDutchIJ(Token);
+    if IsDutchIJ then
+      Result := Result + 'IJ' + Utf8LowerCaseWithPrecedingContext(
+        Copy(Token, 3, Length(Token) - 2), Locale, $006A)
+    else if TitlecaseWords then
+      // ADR-0031: the opt-in divergence itself -- capitalize this word
+      // the way |capitalize capitalizes a whole string, instead of
+      // upstream's plain item[0].upper(). Harmless on a delimiter
+      // token ('-'/' '/etc. have no case either way).
+      Result := Result + Utf8Capitalize(Token, Locale)
+    else
+    begin
+      // Every token's first codepoint uppercases, the rest lowercases
+      // -- including delimiter tokens, a no-op there since '-'/' '/
+      // '('/etc. have no case. Plain uppercase, not Utf8Capitalize's
+      // titlecase override: upstream's do_title genuinely uses
+      // item[0].upper(), not str.title(), per word (see this
+      // function's own doc comment).
+      DecodeOne(Token, 1, CharLen);
+      RestPart := Copy(Token, CharLen + 1, Length(Token) - CharLen);
+      FirstPart := Utf8UpperCase(Copy(Token, 1, CharLen), Locale);
+      Result := Result + FirstPart + Utf8LowerCase(RestPart, Locale);
+    end;
   end;
 end;
 

@@ -66,8 +66,20 @@ type
     // optional -REGION/_REGION subtag stripped: 'tr'/'az' (the
     // classic "Turkish I" exceptions: plain ASCII 'I' lowers to 'ı',
     // 'i' uppers to 'İ') and 'lt' (Lithuanian's dot-preservation
-    // rules around i/j/į). Any other value behaves like ''.
+    // rules around i/j/į). ADR-0031 adds 'nl' -- unlike tr/az/lt, this
+    // one is a DELIBERATE DIVERGENCE from Jinja2, not a parity fix,
+    // and only affects |title/|capitalize (Dutch orthography has no
+    // |upper/|lower exception). Any other value behaves like ''.
     Locale: string;
+    // ADR-0031: a deliberate, opt-in divergence from upstream Jinja2's
+    // |title (real Jinja's do_title plain-uppercases each word's first
+    // character; this flag instead makes |title capitalize each word
+    // the way |capitalize does -- true Unicode titlecase for the
+    // handful of codepoints where that differs). Defaults False, so
+    // every template matches upstream byte-for-byte until a template
+    // author turns this on deliberately. See GingerUtf8.Utf8Title and
+    // docs/adr/0031-opt-in-unicode-titlecase.md.
+    TitlecaseWords: Boolean;
     // ADR-0024: see TGingerLexicalAutoescape above. Read only by
     // EffectiveAutoescape below.
     LexicalAutoescape: TGingerLexicalAutoescape;

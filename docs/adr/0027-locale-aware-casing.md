@@ -6,6 +6,13 @@ out at first, then merged back in here once it turned out the two
 always get read/cited together) -- ADR-0028 no longer exists as a
 file; that number is retired, not reused.
 
+ADR-0031 (2026-10-25) adds a fourth recognized value, `'nl'` (Dutch
+"ij" digraph title-casing) -- unlike every value this ADR defines,
+`'nl'` is a **deliberate divergence from Jinja2**, not a parity fix,
+and only affects `|title`/`|capitalize`. See ADR-0031 for the full
+reasoning; this ADR's own Context/Decision below are unchanged and
+describe only the tr/az/lt parity exceptions.
+
 ## Context
 ADR-0026 confirmed that Ginger's `|upper`/`|lower` match real Jinja's
 locale-independent default: plain ASCII `'i'|upper == 'I'` and

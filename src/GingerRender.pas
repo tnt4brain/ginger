@@ -587,6 +587,9 @@ begin
       // so it just copies straight from the live OwnerCtx -- same
       // shape as CopyLoadChainFrom above, not OutermostBaseline's.
       ModuleCtx.Locale := OwnerCtx.Locale;
+      // ADR-0031: same shape as Locale above -- no baseline concept,
+      // just copies the live value.
+      ModuleCtx.TitlecaseWords := OwnerCtx.TitlecaseWords;
       ModuleCtx.PushFrame;
       GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
       Result := ModuleCtx.DumpFrame(0);

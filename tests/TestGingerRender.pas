@@ -268,6 +268,20 @@ type
     procedure TestUpperExpandsSharpSToSS;
     procedure TestCapitalizeExpandsSharpSToSs;
     procedure TestLowerLeavesSharpSUnchanged;
+    // ADR-0031: opt-in, deliberate divergences from Jinja2.
+    procedure TestTitleWithTitlecaseWordsFlagUsesTrueTitlecaseForDigraph;
+    procedure TestTitleWithTitlecaseWordsFlagExpandsSharpSLikeCapitalize;
+    procedure TestTitleWithFlagOffStillExpandsSharpSLikeUpstream;
+    procedure TestTitleWithTitlecaseWordsFlagAppliesFinalSigmaPerWord;
+    procedure TestDutchLocaleTitleCapitalizesIJDigraphAtWordStart;
+    procedure TestDutchLocaleTitleIsCaseInsensitiveOnTheIJDigraph;
+    procedure TestDutchLocaleTitleAppliesIJRuleToEveryWord;
+    procedure TestDutchLocaleTitleDoesNotCombineIJAcrossAHyphen;
+    procedure TestDutchLocaleTitleDoesNotApplyIJRuleMidWord;
+    procedure TestDutchLocaleDoesNotDoubleHandlePrecomposedIJDigraph;
+    procedure TestDutchLocaleCapitalizeAppliesIJRuleToo;
+    procedure TestTitlecaseWordsFlagWithoutDutchLocaleDoesNotApplyIJRule;
+    procedure TestLocalePropagatesTitlecaseWordsThroughImport;
   end;
 
 implementation
@@ -2678,6 +2692,146 @@ begin
   // the ToUpper branch can't bleed into the ToUpper=False path too.
   Ctx.SetVar('x', GingerStr('stra' + #$C3#$9F + 'e')); // straße
   AssertEquals('stra' + #$C3#$9F + 'e', RenderOf('{{ x|lower }}'));
+end;
+
+procedure TTestGingerRender.TestTitleWithTitlecaseWordsFlagUsesTrueTitlecaseForDigraph;
+begin
+  // ADR-0031: the deliberate opt-in divergence -- with the flag on,
+  // |title capitalizes each word the way |capitalize does, so the
+  // lowercase "lj" digraph (U+01C9) now titlecases to "Lj" (U+01C8),
+  // NOT upstream's all-caps "LJ" (U+01C7, still what the flag-off
+  // TestTitleUsesPlainUppercaseForDigraphNotTitlecase test pins).
+  Ctx.TitlecaseWords := True;
+  Ctx.SetVar('x', GingerStr(#$C7#$89 + 'ubav')); // lj + "ubav"
+  AssertEquals(#$C7#$88 + 'ubav', RenderOf('{{ x|title }}')); // Lj + "ubav"
+end;
+
+procedure TTestGingerRender.TestTitleWithTitlecaseWordsFlagExpandsSharpSLikeCapitalize;
+begin
+  // Ground-truthed via the opt-in oracle
+  // (''.join(w.capitalize() for w in re.split(...) if w)): "ßa"
+  // becomes "Ssa", not upstream |title's "SSa".
+  Ctx.TitlecaseWords := True;
+  Ctx.SetVar('x', GingerStr(#$C3#$9F + 'a')); // ßa
+  AssertEquals('Ssa', RenderOf('{{ x|title }}'));
+end;
+
+procedure TTestGingerRender.TestTitleWithFlagOffStillExpandsSharpSLikeUpstream;
+begin
+  // Flag-off guard for the previous test: "ßa"|title with the flag at
+  // its default False must keep matching upstream's "SSa" (plain
+  // |upper's expansion applied to the first letter only), not jump to
+  // the opt-in "Ssa" -- ground-truthed against real Jinja, see
+  // ADR-0031's Context.
+  Ctx.SetVar('x', GingerStr(#$C3#$9F + 'a')); // ßa
+  AssertEquals('SSa', RenderOf('{{ x|title }}'));
+end;
+
+procedure TTestGingerRender.TestTitleWithTitlecaseWordsFlagAppliesFinalSigmaPerWord;
+begin
+  // "ΩΣ"|title under the flag delegates the whole (single-word) token
+  // to |capitalize's own Final_Sigma-aware remainder lowering, giving
+  // "Ως" -- not upstream |title's "Ωσ" (ground-truthed via the same
+  // oracle). ας/ως are ordinary Greek words, so this isn't just a
+  // digraph curiosity.
+  Ctx.TitlecaseWords := True;
+  Ctx.SetVar('x', GingerStr(#$CE#$A9 + #$CE#$A3)); // ΩΣ
+  AssertEquals(#$CE#$A9 + #$CF#$82, RenderOf('{{ x|title }}')); // Ως
+end;
+
+procedure TTestGingerRender.TestDutchLocaleTitleCapitalizesIJDigraphAtWordStart;
+begin
+  // ADR-0031's own specified rule (no upstream/Python oracle exists
+  // for Dutch): ASCII "ij" at a word's start capitalizes both letters.
+  Ctx.Locale := 'nl';
+  Ctx.SetVar('x', GingerStr('ijssel'));
+  AssertEquals('IJssel', RenderOf('{{ x|title }}'));
+end;
+
+procedure TTestGingerRender.TestDutchLocaleTitleIsCaseInsensitiveOnTheIJDigraph;
+begin
+  Ctx.Locale := 'nl';
+  Ctx.SetVar('x', GingerStr('IJSSEL'));
+  AssertEquals('IJssel', RenderOf('{{ x|title }}'));
+  Ctx.SetVar('x', GingerStr('Ijssel'));
+  AssertEquals('IJssel', RenderOf('{{ x|title }}'));
+end;
+
+procedure TTestGingerRender.TestDutchLocaleTitleAppliesIJRuleToEveryWord;
+begin
+  // Each hyphen-delimited word gets the rule applied independently.
+  Ctx.Locale := 'nl';
+  Ctx.SetVar('x', GingerStr('ijs-ijzer'));
+  AssertEquals('IJs-IJzer', RenderOf('{{ x|title }}'));
+end;
+
+procedure TTestGingerRender.TestDutchLocaleTitleDoesNotCombineIJAcrossAHyphen;
+begin
+  // "i" and "j" split into two separate one-letter tokens by the
+  // hyphen delimiter BEFORE the digraph check ever runs, so they must
+  // never be mistaken for the "ij" digraph.
+  Ctx.Locale := 'nl';
+  Ctx.SetVar('x', GingerStr('i-j'));
+  AssertEquals('I-J', RenderOf('{{ x|title }}'));
+end;
+
+procedure TTestGingerRender.TestDutchLocaleTitleDoesNotApplyIJRuleMidWord;
+begin
+  // The rule only fires at a word's own start, not wherever "ij"
+  // happens to appear inside one. Ground-truthed via the opt-in
+  // oracle regardless (no upstream Dutch concept exists either way):
+  // "bijna"|title stays "Bijna", not "BIJna".
+  Ctx.Locale := 'nl';
+  Ctx.SetVar('x', GingerStr('bijna'));
+  AssertEquals('Bijna', RenderOf('{{ x|title }}'));
+end;
+
+procedure TTestGingerRender.TestDutchLocaleDoesNotDoubleHandlePrecomposedIJDigraph;
+begin
+  // The precomposed ĳ (U+0133) already round-trips through
+  // unicodedata's ordinary 1:1 case mapping (ground-truthed:
+  // 'ĳssel'.upper() == 'ĲSSEL' in real Python) -- StartsWithDutchIJ's
+  // byte-level check must never match its UTF-8 bytes, or this would
+  // get title-cased twice over (once as the precomposed codepoint,
+  // once again as if it were the two-letter digraph).
+  Ctx.Locale := 'nl';
+  Ctx.SetVar('x', GingerStr(#$C4#$B3 + 'ssel')); // ĳ + "ssel"
+  AssertEquals(#$C4#$B2 + 'ssel', RenderOf('{{ x|title }}')); // Ĳ + "ssel"
+end;
+
+procedure TTestGingerRender.TestDutchLocaleCapitalizeAppliesIJRuleToo;
+begin
+  // The Dutch rule is read by Utf8Capitalize directly, independent of
+  // |title and of Ctx.TitlecaseWords.
+  Ctx.Locale := 'nl';
+  Ctx.SetVar('x', GingerStr('ijssel'));
+  AssertEquals('IJssel', RenderOf('{{ x|capitalize }}'));
+end;
+
+procedure TTestGingerRender.TestTitlecaseWordsFlagWithoutDutchLocaleDoesNotApplyIJRule;
+begin
+  // The two opt-ins are genuinely independent in the OTHER direction
+  // too: TitlecaseWords alone, with Locale left at its default '',
+  // must NOT trigger the Dutch digraph rule -- "ijssel"|title gives
+  // plain "Ijssel" (ground-truthed via the opt-in oracle: plain ASCII
+  // 'i' has no titlecase override, so this happens to match upstream's
+  // own answer too, but for a different reason -- the digraph rule
+  // never even runs here).
+  Ctx.TitlecaseWords := True;
+  Ctx.SetVar('x', GingerStr('ijssel'));
+  AssertEquals('Ijssel', RenderOf('{{ x|title }}'));
+end;
+
+procedure TTestGingerRender.TestLocalePropagatesTitlecaseWordsThroughImport;
+begin
+  // Same bug class ADR-0027 found for Locale (and fixed): a
+  // {% import %} renders the module on its own throwaway Ctx, which
+  // must inherit TitlecaseWords from the importer rather than
+  // defaulting to False.
+  Ctx.TitlecaseWords := True;
+  Dict.SetTemplate('m.txt', '{% set t = ("' + #$C7#$89 + 'ubav")|title %}');
+  Dict.SetTemplate('main.txt', '{% import "m.txt" as m %}{{ m.t }}');
+  AssertEquals(#$C7#$88 + 'ubav', Env.RenderTemplate('main.txt', Ctx));
 end;
 
 initialization

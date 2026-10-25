@@ -360,6 +360,37 @@ type
     procedure TestDutchLocaleCapitalizeAppliesIJRuleToo;
     procedure TestTitlecaseWordsFlagWithoutDutchLocaleDoesNotApplyIJRule;
     procedure TestLocalePropagatesTitlecaseWordsThroughImport;
+    // ADR-0038: globals (range/dict/cycler/joiner), ground-truthed
+    // against a real jinja2 3.1.6 via E:\Python.
+    procedure TestRangeTwoArgIteratesHalfOpenInterval;
+    procedure TestRangeSingleArgStartsAtZero;
+    procedure TestRangeNegativeStepCountsDown;
+    procedure TestRangeZeroStepRaises;
+    procedure TestRangeContextVarShadowsGlobal;
+    procedure TestDictGlobalFromKeywordArgs;
+    procedure TestDictGlobalCopiesAMappingArgument;
+    procedure TestCyclerNextCyclesThroughItemsInOrder;
+    procedure TestCyclerCurrentIsLiveNotASnapshotTakenAtCreation;
+    procedure TestCyclerResetReturnsNoneAndRestartsPosition;
+    procedure TestCyclerWithNoItemsRaises;
+    procedure TestCyclerCurrentCalledExplicitlyRaises;
+    procedure TestJoinerFirstCallIsEmptyThenReturnsSeparator;
+    procedure TestJoinerDefaultSeparatorIsCommaSpace;
+    procedure TestJoinerSafeSeparatorStaysSafeUnderAutoescape;
+    procedure TestRangeIsDefined;
+    procedure TestRangeAsAFirstClassValuePassedAround;
+    procedure TestRangeDisplaysAsAPlainListNotUpstreamsRangeRepr;
+    procedure TestRangeRejectsAFloatArgument;
+    // ADR-0038: a module-level cycler exported through {% import %}/
+    // {% from import %} must keep working after the module's own
+    // throwaway render context is torn down -- caught by advisor before
+    // this shipped as a real use-after-free risk (TGingerGlobalBinder
+    // originally stored the Ctx live at cycler()-call time, which for a
+    // module-level cycler is the import's own ModuleCtx, freed right
+    // after rendering).
+    procedure TestImportedModuleLevelCyclerSurvivesModuleCtxBeingFreed;
+    procedure TestFromImportedModuleLevelCyclerSurvivesModuleCtxBeingFreed;
+    procedure TestImportedCyclerFactoryCalledByImporterStillWorks;
   end;
 
 implementation
@@ -3574,6 +3605,204 @@ begin
   Dict.SetTemplate('m.txt', '{% set t = ("' + #$C7#$89 + 'ubav")|title %}');
   Dict.SetTemplate('main.txt', '{% import "m.txt" as m %}{{ m.t }}');
   AssertEquals(#$C7#$88 + 'ubav', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestRangeTwoArgIteratesHalfOpenInterval;
+begin
+  AssertEquals('123', RenderOf('{% for i in range(1, 4) %}{{ i }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestRangeSingleArgStartsAtZero;
+begin
+  AssertEquals('0', RenderOf('{% for i in range(3) %}{% if loop.first %}{{ i }}{% endif %}{% endfor %}'));
+  AssertEquals('3', RenderOf('{{ range(3)|length }}'));
+end;
+
+procedure TTestGingerRender.TestRangeNegativeStepCountsDown;
+begin
+  // Ground-truthed: range(5, 0, -2) -> [5, 3, 1].
+  AssertEquals('531', RenderOf('{% for i in range(5, 0, -2) %}{{ i }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestRangeZeroStepRaises;
+begin
+  // Upstream: ValueError "range() arg 3 must not be zero".
+  try
+    RenderOf('{{ range(1, 5, 0) }}');
+    Fail('expected range() with a zero step to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestRangeContextVarShadowsGlobal;
+begin
+  // Ground-truthed: render(range="shadowed") makes "{{ range }}" print
+  // "shadowed", not the builtin -- context always wins over a global of
+  // the same name (GingerEval.pas only falls through to GingerLookupGlobal
+  // when Ctx.GetVar found nothing bound).
+  Ctx.SetVar('range', GingerStr('shadowed'));
+  AssertEquals('shadowed', RenderOf('{{ range }}'));
+end;
+
+procedure TTestGingerRender.TestDictGlobalFromKeywordArgs;
+begin
+  AssertEquals('12', RenderOf('{% set d = dict(a=1, b=2) %}{{ d.a }}{{ d.b }}'));
+end;
+
+procedure TTestGingerRender.TestDictGlobalCopiesAMappingArgument;
+begin
+  AssertEquals('1', RenderOf('{% set src = {"x": 1} %}{% set d = dict(src) %}{{ d.x }}'));
+end;
+
+procedure TTestGingerRender.TestCyclerNextCyclesThroughItemsInOrder;
+begin
+  AssertEquals('aba', RenderOf(
+    '{% set c = cycler("a", "b") %}{{ c.next() }}{{ c.next() }}{{ c.next() }}'));
+end;
+
+procedure TTestGingerRender.TestCyclerCurrentIsLiveNotASnapshotTakenAtCreation;
+begin
+  // Ground-truthed: upstream's Cycler.current is a real @property
+  // (items[pos], read live), not a value fixed when cycler() was first
+  // called -- "{{ c.next() }}{{ c.current }}" prints "ab", not "aa".
+  // This is a real discriminator: a stored-at-creation snapshot would
+  // print "aa" here, not "ab".
+  AssertEquals('ab', RenderOf(
+    '{% set c = cycler("a", "b") %}{{ c.next() }}{{ c.current }}'));
+end;
+
+procedure TTestGingerRender.TestCyclerResetReturnsNoneAndRestartsPosition;
+begin
+  // Ground-truthed: reset() returns None (not '', not the cycler
+  // itself) -- "{{ c.reset() }}" literally prints "None" -- and restarts
+  // .current/.next() back at the first item.
+  AssertEquals('aNonea', RenderOf(
+    '{% set c = cycler("a", "b") %}{{ c.next() }}{{ c.reset() }}{{ c.current }}'));
+end;
+
+procedure TTestGingerRender.TestCyclerWithNoItemsRaises;
+begin
+  // Asserts the actual raise site (cycler()'s own explicit guard), not
+  // merely "some exception happened" -- without the guard, Pos mod 0
+  // inside NextFn would also raise (EDivByZero), which would make this
+  // test pass for the wrong reason if the guard were ever removed.
+  try
+    RenderOf('{% set c = cycler() %}{{ c.next() }}');
+    Fail('expected cycler() with no items to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      AssertTrue('expected the error message to mention "cycler", got: ' + E.Message,
+        Pos('cycler', E.Message) > 0);
+  end;
+end;
+
+procedure TTestGingerRender.TestCyclerCurrentCalledExplicitlyRaises;
+begin
+  // "current" is a plain attribute upstream (a real @property), not a
+  // method -- c.current() auto-invokes via GetAttr first (AutoInvoke),
+  // leaving the Call site nothing gvCallable to actually call.
+  try
+    RenderOf('{% set c = cycler("a", "b") %}{{ c.current() }}');
+    Fail('expected calling c.current() to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do ; // expected: "function calls are not supported yet"
+  end;
+end;
+
+procedure TTestGingerRender.TestJoinerFirstCallIsEmptyThenReturnsSeparator;
+begin
+  AssertEquals('a, b, c', RenderOf(
+    '{% set j = joiner(", ") %}{{ j() }}a{{ j() }}b{{ j() }}c'));
+end;
+
+procedure TTestGingerRender.TestJoinerDefaultSeparatorIsCommaSpace;
+begin
+  AssertEquals('a, b', RenderOf('{% set j = joiner() %}{{ j() }}a{{ j() }}b'));
+end;
+
+procedure TTestGingerRender.TestJoinerSafeSeparatorStaysSafeUnderAutoescape;
+begin
+  // Ground-truthed: Joiner.__call__ returns self.sep UNCHANGED -- a
+  // Markup separator stays Markup/unescaped all the way through, even
+  // though the joined text around it ("a"/"b") is still plain and would
+  // be escaped if it contained markup itself.
+  Ctx.Autoescape := True;
+  AssertEquals('a<br>b', RenderOf(
+    '{% set j = joiner("<br>"|safe) %}{{ j() }}a{{ j() }}b'));
+end;
+
+procedure TTestGingerRender.TestRangeIsDefined;
+begin
+  AssertEquals('True', RenderOf('{{ range is defined }}'));
+end;
+
+procedure TTestGingerRender.TestRangeAsAFirstClassValuePassedAround;
+begin
+  // Ground-truthed: "{% set r = range %}{{ r(3)|length }}" -> "3" --
+  // the global resolves to a real value, not a parser-level special
+  // case tied to the literal spelling "range(...)".
+  AssertEquals('3', RenderOf('{% set r = range %}{{ r(3)|length }}'));
+end;
+
+procedure TTestGingerRender.TestRangeDisplaysAsAPlainListNotUpstreamsRangeRepr;
+begin
+  // Pins the documented display deviation (ADR-0038): upstream's
+  // range(3) is a real Python range object whose repr is
+  // "range(0, 3)"; Ginger materializes eagerly into a gvList, which
+  // prints as "[0, 1, 2]" instead.
+  AssertEquals('[0, 1, 2]', RenderOf('{{ range(3) }}'));
+end;
+
+procedure TTestGingerRender.TestRangeRejectsAFloatArgument;
+begin
+  // Ground-truthed: upstream's range(2.5) raises "'float' object cannot
+  // be interpreted as an integer" -- range() does no numeric coercion.
+  try
+    RenderOf('{{ range(2.5) }}');
+    Fail('expected range() with a float argument to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestImportedModuleLevelCyclerSurvivesModuleCtxBeingFreed;
+begin
+  // The module itself holds the cycler ({% set c = cycler(...) %} at
+  // module top level) and the IMPORTER calls .next()/.current via
+  // "m.c" -- ImportModuleNamespace tears down its own throwaway
+  // ModuleCtx right after rendering the module, so this only works if
+  // the TGingerGlobalBinder/cycler's lifetime doesn't depend on that
+  // Ctx surviving.
+  Dict.SetTemplate('mod.txt', '{% set c = cycler(1, 2, 3) %}');
+  Dict.SetTemplate('main.txt',
+    '{% import "mod.txt" as m %}{{ m.c.next() }}{{ m.c.next() }}{{ m.c.current }}');
+  AssertEquals('123', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestFromImportedModuleLevelCyclerSurvivesModuleCtxBeingFreed;
+begin
+  Dict.SetTemplate('mod.txt', '{% set c = cycler(1, 2, 3) %}');
+  Dict.SetTemplate('main.txt',
+    '{% from "mod.txt" import c %}{{ c.next() }}{{ c.next() }}{{ c.current }}');
+  AssertEquals('123', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestImportedCyclerFactoryCalledByImporterStillWorks;
+begin
+  // Here the module exports the "cycler" GLOBAL ITSELF (re-bound to a
+  // module-level name, "mk"), and the IMPORTER is the one that calls
+  // it -- a different shape from the above (there, the module calls
+  // cycler() and only the already-built result crosses the import
+  // boundary; here, the not-yet-called factory itself does).
+  Dict.SetTemplate('mod.txt', '{% set mk = cycler %}');
+  Dict.SetTemplate('main.txt',
+    '{% import "mod.txt" as m %}{% set c = m.mk(1, 2) %}{{ c.next() }}{{ c.next() }}{{ c.next() }}');
+  AssertEquals('121', Env.RenderTemplate('main.txt', Ctx));
 end;
 
 initialization

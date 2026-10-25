@@ -38,6 +38,19 @@ type
     // since every TGingerValue-returning function here starts from
     // Default(TGingerValue).
     Safe: Boolean;
+    // ADR-0038: true only for a gvCallable meant to be read as a plain
+    // attribute, not called explicitly -- e.g. cycler(...)'s "current",
+    // which upstream's Cycler.current is a real @property (live, reflects
+    // the object's mutable position), not a stored snapshot. A bare
+    // GetAttr (GingerEval.pas) invokes it with no arguments and returns
+    // that instead of the raw callable. `c.current()` (an explicit call)
+    // raises "function calls are not supported yet" -- the GetAttr it
+    // evaluates already auto-invokes, so the Call site sees a plain
+    // value, not something gvCallable, and has nothing left to call.
+    // Matches upstream's own shape (calling a non-callable also raises
+    // there), just with a different message.
+    // Always False unless a constructor sets it, same as Safe above.
+    AutoInvoke: Boolean;
   end;
 
   TGingerValueArray = array of TGingerValue;
@@ -62,6 +75,8 @@ function GingerStr(const V: string): TGingerValue;
 function GingerList(const Items: TGingerValueArray): TGingerValue;
 function GingerEmptyDict: TGingerValue;
 function GingerCallable(V: TGingerCallableFunc): TGingerValue;
+// ADR-0038: see the AutoInvoke field's own doc comment above.
+function GingerAutoInvokeCallable(V: TGingerCallableFunc): TGingerValue;
 // A string already safe to emit as-is under autoescape -- either
 // pre-escaped HTML, or explicitly trusted via the "safe" filter.
 function GingerSafeStr(const V: string): TGingerValue;
@@ -164,6 +179,12 @@ begin
   Result := Default(TGingerValue);
   Result.Kind := gvCallable;
   Result.CallableVal := TMethod(V);
+end;
+
+function GingerAutoInvokeCallable(V: TGingerCallableFunc): TGingerValue;
+begin
+  Result := GingerCallable(V);
+  Result.AutoInvoke := True;
 end;
 
 function GingerIsTruthy(const V: TGingerValue): Boolean;

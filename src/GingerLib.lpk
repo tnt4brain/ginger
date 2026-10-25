@@ -64,6 +64,10 @@
         <Filename Value="GingerUtf8.pas"/>
         <UnitName Value="GingerUtf8"/>
       </Item>
+      <Item>
+        <Filename Value="GingerGlobals.pas"/>
+        <UnitName Value="GingerGlobals"/>
+      </Item>
     </Files>
     <RequiredPkgs>
       <Item>

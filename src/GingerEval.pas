@@ -5,7 +5,8 @@ unit GingerEval;
 interface
 
 uses
-  SysUtils, Math, GingerValue, GingerContext, GingerAst, GingerFilters, GingerUtf8;
+  SysUtils, Math, GingerValue, GingerContext, GingerAst, GingerFilters, GingerUtf8,
+  GingerGlobals;
 
 type
   TGingerStringArray = array of string;
@@ -325,7 +326,16 @@ begin
   end;
 
   if Node is TGingerNameNode then
-    Exit(Ctx.GetVar(TGingerNameNode(Node).Name));
+  begin
+    // ADR-0038: globals (range/dict/cycler/joiner) are a fallback, only
+    // consulted when nothing is bound under that name in any frame --
+    // a context variable of the same spelling always wins, matching
+    // upstream's context-over-globals resolution order.
+    Result := Ctx.GetVar(TGingerNameNode(Node).Name);
+    if Result.Kind = gvUndefined then
+      GingerLookupGlobal(TGingerNameNode(Node).Name, Ctx, Result);
+    Exit(Result);
+  end;
 
   if Node is TGingerTuple then
   begin
@@ -414,7 +424,14 @@ begin
     if V.Kind = gvDict then
     begin
       Result := GingerDictGet(V, TGingerGetAttr(Node).AttrName, OK);
-      if OK then Exit(Result);
+      if OK then
+      begin
+        // ADR-0038: a cycler's "current" is a live @property upstream,
+        // not a stored snapshot -- see AutoInvoke's own doc comment.
+        if (Result.Kind = gvCallable) and Result.AutoInvoke then
+          Exit(TGingerCallableFunc(Result.CallableVal)([], [], []));
+        Exit(Result);
+      end;
     end;
     Exit(GingerUndefined);
   end;

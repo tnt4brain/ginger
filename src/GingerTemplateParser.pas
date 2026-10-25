@@ -68,6 +68,27 @@ begin
   Result := -1;
 end;
 
+// Same idea as FindTopLevelIn, generalized to any reserved Name keyword --
+// used for "as" (import) and "import" (from ... import).
+function FindTopLevelName(const Tokens: TGingerExprTokenArray; StartIdx: Integer;
+  const Name: string): Integer;
+var
+  I, Depth: Integer;
+begin
+  Depth := 0;
+  for I := StartIdx to High(Tokens) - 1 do
+  begin
+    if Tokens[I].Kind = etkOp then
+    begin
+      if TextIsOneOf(Tokens[I].Text, ['(', '[', '{']) then Inc(Depth)
+      else if TextIsOneOf(Tokens[I].Text, [')', ']', '}']) then Dec(Depth);
+    end
+    else if (Depth = 0) and (Tokens[I].Kind = etkName) and (Tokens[I].Text = Name) then
+      Exit(I);
+  end;
+  Result := -1;
+end;
+
 type
   TTplParser = class
   private
@@ -85,6 +106,9 @@ type
     function ParseBlock: TGingerTplNode;
     function ParseInclude: TGingerTplNode;
     function ParseExtends: TGingerTplNode;
+    function ParseMacro: TGingerTplNode;
+    function ParseImport: TGingerTplNode;
+    function ParseFromImport: TGingerTplNode;
   public
     constructor Create(const ATokens: TGingerTokenArray);
     // Consumes nodes up to (not including) a tkStatement whose first word is
@@ -223,9 +247,15 @@ begin
               Append(ParseBlock)
             else if Keyword = 'include' then
               Append(ParseInclude)
+            else if Keyword = 'macro' then
+              Append(ParseMacro)
+            else if Keyword = 'import' then
+              Append(ParseImport)
+            else if Keyword = 'from' then
+              Append(ParseFromImport)
             else if Keyword = 'extends' then
               Fail('{% extends %} must be the first tag in the template')
-            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith', 'endblock']) then
+            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith', 'endblock', 'endmacro']) then
               Fail('unexpected {% ' + Keyword + ' %}, no matching opening tag')
             else
               Fail('unknown tag {% ' + Keyword + ' %}');
@@ -456,6 +486,161 @@ begin
   Node := TGingerTplInclude.Create;
   try
     Node.NameExpr := GingerParseExpr(RestAfterFirstWord(Cur.Value));
+    Advance;
+  except
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
+function TTplParser.ParseMacro: TGingerTplNode;
+var
+  Node: TGingerTplMacro;
+  HeaderTokens, ParamToks, SegTokens: TGingerExprTokenArray;
+  Segments: TGingerExprTokenArrayArray;
+  Depth, I, CloseIdx: Integer;
+  StopKW: string;
+begin
+  HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
+  if (HeaderTokens[0].Kind <> etkName) or (HeaderTokens[1].Kind <> etkOp) or
+     (HeaderTokens[1].Text <> '(') then
+    Fail('expected "name(...)" after "macro"');
+
+  Node := TGingerTplMacro.Create;
+  try
+    Node.Name := HeaderTokens[0].Text;
+
+    Depth := 1;
+    CloseIdx := -1;
+    for I := 2 to High(HeaderTokens) - 1 do
+    begin
+      if HeaderTokens[I].Kind = etkOp then
+      begin
+        if TextIsOneOf(HeaderTokens[I].Text, ['(', '[', '{']) then
+          Inc(Depth)
+        else if TextIsOneOf(HeaderTokens[I].Text, [')', ']', '}']) then
+        begin
+          Dec(Depth);
+          if Depth = 0 then
+          begin
+            CloseIdx := I;
+            Break;
+          end;
+        end;
+      end;
+    end;
+    if CloseIdx < 0 then Fail('unterminated parameter list in "macro"');
+    if HeaderTokens[CloseIdx + 1].Kind <> etkEOF then
+      Fail('unexpected tokens after the parameter list in "macro"');
+
+    ParamToks := Copy(HeaderTokens, 2, CloseIdx - 2);
+    SetLength(ParamToks, Length(ParamToks) + 1);
+    ParamToks[High(ParamToks)] := HeaderTokens[High(HeaderTokens)]; // eof
+
+    Segments := SplitTopLevelCommas(ParamToks);
+    for I := 0 to High(Segments) do
+    begin
+      SegTokens := Segments[I];
+      if (High(SegTokens) < 0) or (SegTokens[0].Kind <> etkName) then
+        Fail('expected a parameter name in "macro"');
+      SetLength(Node.ParamNames, Length(Node.ParamNames) + 1);
+      SetLength(Node.ParamDefaults, Length(Node.ParamDefaults) + 1);
+      Node.ParamNames[High(Node.ParamNames)] := SegTokens[0].Text;
+      if SegTokens[1].Kind = etkEOF then
+        Node.ParamDefaults[High(Node.ParamDefaults)] := nil
+      else if (SegTokens[1].Kind = etkOp) and (SegTokens[1].Text = '=') then
+        Node.ParamDefaults[High(Node.ParamDefaults)] :=
+          GingerParseExprTokens(Copy(SegTokens, 2, Length(SegTokens) - 2))
+      else
+        Fail('expected "=" after a parameter name in "macro"');
+    end;
+
+    Advance;
+    Node.Body := ParseBody(['endmacro'], StopKW);
+    Advance; // consume "endmacro"
+  except
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
+function TTplParser.ParseImport: TGingerTplNode;
+var
+  Node: TGingerTplImport;
+  HeaderTokens, NameToks: TGingerExprTokenArray;
+  AsIdx: Integer;
+begin
+  HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
+  Node := TGingerTplImport.Create;
+  try
+    AsIdx := FindTopLevelName(HeaderTokens, 0, 'as');
+    if AsIdx < 0 then Fail('expected "as name" in "import"');
+
+    NameToks := Copy(HeaderTokens, 0, AsIdx);
+    SetLength(NameToks, Length(NameToks) + 1);
+    NameToks[High(NameToks)] := HeaderTokens[High(HeaderTokens)]; // eof
+    Node.NameExpr := GingerParseExprTokens(NameToks);
+
+    if HeaderTokens[AsIdx + 1].Kind <> etkName then
+      Fail('expected a name after "as" in "import"');
+    Node.Alias := HeaderTokens[AsIdx + 1].Text;
+    if HeaderTokens[AsIdx + 2].Kind <> etkEOF then
+      Fail('unexpected tokens after the alias in "import"');
+
+    Advance;
+  except
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
+function TTplParser.ParseFromImport: TGingerTplNode;
+var
+  Node: TGingerTplFromImport;
+  HeaderTokens, NameToks, ListToks, SegTokens: TGingerExprTokenArray;
+  Segments: TGingerExprTokenArrayArray;
+  ImportIdx, I: Integer;
+begin
+  HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
+  Node := TGingerTplFromImport.Create;
+  try
+    ImportIdx := FindTopLevelName(HeaderTokens, 0, 'import');
+    if ImportIdx < 0 then Fail('expected "import name, ..." in "from"');
+
+    NameToks := Copy(HeaderTokens, 0, ImportIdx);
+    SetLength(NameToks, Length(NameToks) + 1);
+    NameToks[High(NameToks)] := HeaderTokens[High(HeaderTokens)]; // eof
+    Node.NameExpr := GingerParseExprTokens(NameToks);
+
+    ListToks := Copy(HeaderTokens, ImportIdx + 1, Length(HeaderTokens) - (ImportIdx + 1));
+    Segments := SplitTopLevelCommas(ListToks);
+    if Length(Segments) = 0 then
+      Fail('expected at least one name after "import" in "from"');
+    for I := 0 to High(Segments) do
+    begin
+      SegTokens := Segments[I];
+      if (High(SegTokens) < 0) or (SegTokens[0].Kind <> etkName) then
+        Fail('expected a name in "from ... import"');
+      SetLength(Node.ImportNames, Length(Node.ImportNames) + 1);
+      SetLength(Node.ImportAliases, Length(Node.ImportAliases) + 1);
+      Node.ImportNames[High(Node.ImportNames)] := SegTokens[0].Text;
+      if SegTokens[1].Kind = etkEOF then
+        Node.ImportAliases[High(Node.ImportAliases)] := ''
+      else if (SegTokens[1].Kind = etkName) and (SegTokens[1].Text = 'as') then
+      begin
+        if SegTokens[2].Kind <> etkName then
+          Fail('expected a name after "as" in "from ... import"');
+        Node.ImportAliases[High(Node.ImportAliases)] := SegTokens[2].Text;
+        if SegTokens[3].Kind <> etkEOF then
+          Fail('unexpected tokens after an alias in "from ... import"');
+      end
+      else
+        Fail('expected "as name" or a comma in "from ... import"');
+    end;
+
     Advance;
   except
     Node.Free;

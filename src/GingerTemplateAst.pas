@@ -118,6 +118,44 @@ type
     function ToSExpr: string; override;
   end;
 
+  // {% macro Name(ParamNames[0]=ParamDefaults[0], ...) %} Body {% endmacro %}
+  // A nil entry in ParamDefaults means that parameter is required (no "=" in
+  // the header). Defining a macro binds Name in the current scope to a
+  // callable value, the same way {% set %} binds a name -- see ADR-0009.
+  TGingerTplMacro = class(TGingerTplNode)
+  public
+    Name: string;
+    ParamNames: array of string;
+    ParamDefaults: TGingerNodeArray; // parallel to ParamNames; entries may be nil
+    Body: TGingerTplNodeArray;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
+  // {% import NameExpr as Alias %} -- binds Alias to a dict-like namespace
+  // of every top-level name (normally just macros) the named template
+  // defines, rendered in total isolation from the importing template's own
+  // context (Jinja's "without context" default for import, see ADR-0009).
+  TGingerTplImport = class(TGingerTplNode)
+  public
+    NameExpr: TGingerNode;
+    Alias: string;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
+  // {% from NameExpr import ImportNames[0] as ImportAliases[0], ... %}
+  // An empty ImportAliases[i] means no "as": the name is bound under its
+  // own spelling.
+  TGingerTplFromImport = class(TGingerTplNode)
+  public
+    NameExpr: TGingerNode;
+    ImportNames: array of string;
+    ImportAliases: array of string;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
 implementation
 
 procedure FreeTplNodes(var Nodes: TGingerTplNodeArray);
@@ -310,6 +348,67 @@ begin
     S := S + '(' + BlockNames[I] + ' (' + DumpTplNodes(BlockBodies[I]) + '))';
   end;
   Result := '(extends ' + DumpNode(ParentExpr) + ' (' + S + '))';
+end;
+
+{ TGingerTplMacro }
+
+destructor TGingerTplMacro.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to High(ParamDefaults) do
+    ParamDefaults[I].Free;
+  FreeTplNodes(Body);
+  inherited Destroy;
+end;
+
+function TGingerTplMacro.ToSExpr: string;
+var
+  I: Integer;
+  S: string;
+begin
+  S := '';
+  for I := 0 to High(ParamNames) do
+  begin
+    if I > 0 then S := S + ' ';
+    S := S + '(' + ParamNames[I] + ' ' + DumpNode(ParamDefaults[I]) + ')';
+  end;
+  Result := '(macro ' + Name + ' (' + S + ') (' + DumpTplNodes(Body) + '))';
+end;
+
+{ TGingerTplImport }
+
+destructor TGingerTplImport.Destroy;
+begin
+  NameExpr.Free;
+  inherited Destroy;
+end;
+
+function TGingerTplImport.ToSExpr: string;
+begin
+  Result := '(import ' + DumpNode(NameExpr) + ' ' + Alias + ')';
+end;
+
+{ TGingerTplFromImport }
+
+destructor TGingerTplFromImport.Destroy;
+begin
+  NameExpr.Free;
+  inherited Destroy;
+end;
+
+function TGingerTplFromImport.ToSExpr: string;
+var
+  I: Integer;
+  S: string;
+begin
+  S := '';
+  for I := 0 to High(ImportNames) do
+  begin
+    if I > 0 then S := S + ' ';
+    S := S + '(' + ImportNames[I] + ' ' + ImportAliases[I] + ')';
+  end;
+  Result := '(from-import ' + DumpNode(NameExpr) + ' (' + S + '))';
 end;
 
 end.

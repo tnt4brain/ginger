@@ -61,6 +61,20 @@ type
     procedure TestSuperInMultiLevelChainResolvesToNextLink;
     procedure TestSuperComposesWithFilter;
     procedure TestSuperRaisesWithNoParentBlock;
+    // ADR-0009: macros and import/from-import.
+    procedure TestMacroCallWithDefault;
+    procedure TestMacroPositionalAndKeywordArgsTogether;
+    procedure TestMacroMissingRequiredArgRaises;
+    procedure TestMacroUnknownKeywordArgRaises;
+    procedure TestMacroTooManyPositionalArgsRaises;
+    procedure TestMacroRecursion;
+    procedure TestMacroSeesCallerScopeVariable;
+    procedure TestLaterDefaultCanReferenceEarlierParam;
+    procedure TestImportExposesMacroViaDottedAccess;
+    procedure TestImportDoesNotLeakModuleText;
+    procedure TestFromImportPlainName;
+    procedure TestFromImportWithAlias;
+    procedure TestFromImportUndefinedNameRaises;
   end;
 
 implementation
@@ -360,6 +374,119 @@ begin
   try
     Env.RenderTemplate('base.txt', Ctx);
     Fail('expected an error calling super() with no parent block');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestMacroCallWithDefault;
+begin
+  AssertEquals('Hello, World!',
+    RenderOf('{% macro greet(name="World") %}Hello, {{ name }}!{% endmacro %}{{ greet() }}'));
+  AssertEquals('Hello, Ginger!',
+    RenderOf('{% macro greet(name="World") %}Hello, {{ name }}!{% endmacro %}{{ greet("Ginger") }}'));
+end;
+
+procedure TTestGingerRender.TestMacroPositionalAndKeywordArgsTogether;
+begin
+  AssertEquals('1-2-3', RenderOf(
+    '{% macro f(a, b, c=3) %}{{ a }}-{{ b }}-{{ c }}{% endmacro %}{{ f(1, b=2) }}'));
+end;
+
+procedure TTestGingerRender.TestMacroMissingRequiredArgRaises;
+begin
+  try
+    RenderOf('{% macro f(a) %}{{ a }}{% endmacro %}{{ f() }}');
+    Fail('expected an error for a missing required macro argument');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestMacroUnknownKeywordArgRaises;
+begin
+  try
+    RenderOf('{% macro f(a) %}{{ a }}{% endmacro %}{{ f(a=1, zzz=2) }}');
+    Fail('expected an error for an unknown macro keyword argument');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestMacroTooManyPositionalArgsRaises;
+begin
+  try
+    RenderOf('{% macro f(a) %}{{ a }}{% endmacro %}{{ f(1, 2) }}');
+    Fail('expected an error for too many positional macro arguments');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestMacroRecursion;
+begin
+  AssertEquals('3,2,1,', RenderOf(
+    '{% macro countdown(n) %}' +
+    '{% if n > 0 %}{{ n }},{{ countdown(n - 1) }}{% endif %}' +
+    '{% endmacro %}{{ countdown(3) }}'));
+end;
+
+procedure TTestGingerRender.TestMacroSeesCallerScopeVariable;
+begin
+  // Documented, deliberate deviation from Jinja (ADR-0009, 3): Ginger
+  // macros get dynamic scope, so an ambient caller variable is visible
+  // even though real Jinja would see it as undefined here.
+  Ctx.SetVar('ambient', GingerStr('from caller'));
+  AssertEquals('from caller', RenderOf(
+    '{% macro f() %}{{ ambient }}{% endmacro %}{{ f() }}'));
+end;
+
+procedure TTestGingerRender.TestLaterDefaultCanReferenceEarlierParam;
+begin
+  AssertEquals('1-1', RenderOf(
+    '{% macro f(a, b=a) %}{{ a }}-{{ b }}{% endmacro %}{{ f(1) }}'));
+end;
+
+procedure TTestGingerRender.TestImportExposesMacroViaDottedAccess;
+begin
+  Dict.SetTemplate('forms.txt', '{% macro input(name) %}<input name="{{ name }}">{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% import "forms.txt" as forms %}{{ forms.input("user") }}');
+  AssertEquals('<input name="user">', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestImportDoesNotLeakModuleText;
+begin
+  Dict.SetTemplate('forms.txt', 'this text is never rendered{% macro input() %}X{% endmacro %}');
+  Dict.SetTemplate('main.txt', '[{% import "forms.txt" as forms %}{{ forms.input() }}]');
+  AssertEquals('[X]', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestFromImportPlainName;
+begin
+  Dict.SetTemplate('forms.txt', '{% macro input(name) %}<input name="{{ name }}">{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% from "forms.txt" import input %}{{ input("user") }}');
+  AssertEquals('<input name="user">', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestFromImportWithAlias;
+begin
+  Dict.SetTemplate('forms.txt', '{% macro input(name) %}<input name="{{ name }}">{% endmacro %}');
+  Dict.SetTemplate('main.txt',
+    '{% from "forms.txt" import input as my_input %}{{ my_input("user") }}');
+  AssertEquals('<input name="user">', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestFromImportUndefinedNameRaises;
+begin
+  Dict.SetTemplate('forms.txt', '{% macro input(name) %}X{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% from "forms.txt" import textarea %}');
+  try
+    Env.RenderTemplate('main.txt', Ctx);
+    Fail('expected an error importing a name the module never defines');
   except
     on E: Exception do
       ; // expected

@@ -11,14 +11,6 @@ type
   TGingerValueKind = (gvUndefined, gvNone, gvBool, gvInt, gvFloat, gvString,
     gvList, gvDict, gvCallable);
 
-  // Returns a string rather than a TGingerValue -- a method-pointer type
-  // cannot return the very record type it is itself declared a field of
-  // (TGingerValue would still be incomplete). A rendered string is exactly
-  // what the one caller (super(), see GingerRender's ADR-0008) needs, so
-  // this is narrow by design, not a stopgap: it exists to make a handful
-  // of builtins real values, not to open up general user-defined callables.
-  TGingerCallableFunc = function: string of object;
-
   TGingerValue = record
     Kind: TGingerValueKind;
     BoolVal: Boolean;
@@ -31,10 +23,23 @@ type
     // would mutually reference TGingerValue before either is complete.
     DictKeys: array of string;
     DictVals: array of TGingerValue;
-    CallableVal: TGingerCallableFunc;
+    // Stored generically (TMethod -- Code+Data, same layout FPC gives any
+    // "of object" method pointer) for the same reason: the *real* typed
+    // signature, TGingerCallableFunc below, takes TGingerValue by value in
+    // its parameters, so it cannot itself be a field of TGingerValue
+    // (TGingerValue would still be incomplete at that point). Cast through
+    // TGingerCallableFunc(CallableVal) / TMethod(SomeCallableFunc) to use it
+    // as what it actually is.
+    CallableVal: TMethod;
   end;
 
   TGingerValueArray = array of TGingerValue;
+
+  // Positional/KwNames/KwValues mirror EvalArgs's own output shape, so a
+  // TGingerCall site (GingerEval.pas) can hand them through unchanged to a
+  // builtin (super(), ADR-0008) or a template-defined macro (ADR-0009).
+  TGingerCallableFunc = function(const Positional: TGingerValueArray;
+    const KwNames: array of string; const KwValues: TGingerValueArray): string of object;
 
   EGingerEvalError = class(Exception);
 
@@ -119,7 +124,7 @@ function GingerCallable(V: TGingerCallableFunc): TGingerValue;
 begin
   Result := Default(TGingerValue);
   Result.Kind := gvCallable;
-  Result.CallableVal := V;
+  Result.CallableVal := TMethod(V);
 end;
 
 function GingerIsTruthy(const V: TGingerValue): Boolean;

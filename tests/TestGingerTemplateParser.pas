@@ -33,6 +33,10 @@ type
     procedure TestSimpleBlock;
     procedure TestSimpleInclude;
     procedure TestExtendsCollectsBlocksAndDropsOther;
+    procedure TestSimpleMacro;
+    procedure TestMacroWithDefault;
+    procedure TestSimpleImport;
+    procedure TestFromImportWithAlias;
     procedure TestPlainTextAndOutputMixedIn;
     procedure TestUnclosedIfIsAnError;
     procedure TestStrayEndforIsAnError;
@@ -201,6 +205,62 @@ begin
     AssertEquals(
       '(extends (str base.txt) ((body ((text ...)))))',
       Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestSimpleMacro;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% macro f(a) %}...{% endmacro %}
+  Nodes := GingerParseTemplate('{% macro f(a) %}...{% endmacro %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(macro f ((a none)) ((text ...)))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestMacroWithDefault;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% macro f(a, b=1) %}...{% endmacro %}
+  Nodes := GingerParseTemplate('{% macro f(a, b=1) %}...{% endmacro %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(macro f ((a none) (b (int 1))) ((text ...)))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestSimpleImport;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% import "forms.txt" as forms %}
+  Nodes := GingerParseTemplate('{% import "forms.txt" as forms %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(import (str forms.txt) forms)', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestFromImportWithAlias;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% from "forms.txt" import input, textarea as ta %}
+  Nodes := GingerParseTemplate('{% from "forms.txt" import input, textarea as ta %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(from-import (str forms.txt) ((input ) (textarea ta)))', Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);
   end;

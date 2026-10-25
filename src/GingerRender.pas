@@ -5,7 +5,7 @@ unit GingerRender;
 interface
 
 uses
-  SysUtils, GingerValue, GingerContext, GingerTemplateAst, GingerEval;
+  SysUtils, GingerValue, GingerContext, GingerAst, GingerTemplateAst, GingerEval;
 
 // Loads and parses a template by name (TGingerEnvironment.GetTemplate already
 // has exactly this signature). Declared here, not in GingerLoader.pas, so
@@ -76,15 +76,19 @@ type
     Ctx: TGingerContext;
     Lookup: TGingerTemplateLookup;
     Overrides: TGingerBlockOverrideArray;
-    function RenderSuperHook: string;
+    function RenderSuperHook(const Positional: TGingerValueArray;
+      const KwNames: array of string; const KwValues: TGingerValueArray): string;
   public
     function RenderCurrent: string;
   end;
 
-function TGingerSuperChain.RenderSuperHook: string;
+function TGingerSuperChain.RenderSuperHook(const Positional: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): string;
 var
   Next: TGingerSuperChain;
 begin
+  if (Length(Positional) > 0) or (Length(KwNames) > 0) then
+    raise EGingerEvalError.Create('Ginger: super() does not take arguments');
   if Index + 1 > High(Chain) then
     raise EGingerEvalError.Create('Ginger: super() called with no parent block to call');
   Next := TGingerSuperChain.Create;
@@ -108,6 +112,119 @@ begin
     Result := RenderBody(Chain[Index], Ctx, Lookup, Overrides);
   finally
     Ctx.PopFrame;
+  end;
+end;
+
+// A {% macro %}'s callable (ADR-0009): binding the arguments of one call,
+// Python-style (positional fill left to right, then keyword args fill by
+// name, then defaults -- evaluated at call time, in parameter order, inside
+// the macro's own new frame, so a later default can read an earlier
+// parameter -- for whatever is still unbound; too many positional args, an
+// unknown keyword, or a still-unbound parameter with no default all raise),
+// then rendering Body against whatever Ctx was active at the *call* site --
+// dynamic, not lexical, scoping (documented deviation, ADR-0009).
+type
+  TGingerMacroCallable = class
+  private
+    ParamNames: array of string;
+    ParamDefaults: TGingerNodeArray;
+    Body: TGingerTplNodeArray;
+    Ctx: TGingerContext;
+    Lookup: TGingerTemplateLookup;
+    Overrides: TGingerBlockOverrideArray;
+    function Call(const Positional: TGingerValueArray;
+      const KwNames: array of string; const KwValues: TGingerValueArray): string;
+  end;
+
+function TGingerMacroCallable.Call(const Positional: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): string;
+var
+  Bound: array of Boolean;
+  I, J: Integer;
+  Found: Boolean;
+begin
+  if Length(Positional) > Length(ParamNames) then
+    raise EGingerEvalError.Create('Ginger: too many positional arguments for this macro');
+  SetLength(Bound, Length(ParamNames));
+  Ctx.PushFrame;
+  try
+    for I := 0 to High(Positional) do
+    begin
+      Ctx.SetVar(ParamNames[I], Positional[I]);
+      Bound[I] := True;
+    end;
+    for I := 0 to High(KwNames) do
+    begin
+      Found := False;
+      for J := 0 to High(ParamNames) do
+        if ParamNames[J] = KwNames[I] then
+        begin
+          if Bound[J] then
+            raise EGingerEvalError.Create('Ginger: got multiple values for argument "' + KwNames[I] + '"');
+          Ctx.SetVar(ParamNames[J], KwValues[I]);
+          Bound[J] := True;
+          Found := True;
+          Break;
+        end;
+      if not Found then
+        raise EGingerEvalError.Create('Ginger: unexpected keyword argument "' + KwNames[I] + '"');
+    end;
+    for I := 0 to High(ParamNames) do
+      if not Bound[I] then
+      begin
+        if not Assigned(ParamDefaults[I]) then
+          raise EGingerEvalError.Create('Ginger: missing required argument "' + ParamNames[I] + '"');
+        Ctx.SetVar(ParamNames[I], GingerEvalExpr(ParamDefaults[I], Ctx));
+      end;
+    Result := RenderBody(Body, Ctx, Lookup, Overrides);
+  finally
+    Ctx.PopFrame;
+  end;
+end;
+
+// {% import %}/{% from import %} (ADR-0009): renders ModuleName in total
+// isolation -- a brand-new TGingerContext, never the caller's -- and
+// returns a gvDict of whatever ended up bound at its top level (normally
+// just macros). The rendered text itself is discarded; only the bindings
+// matter. PushFrame first so DumpFrame(0) is well-defined even for a
+// module with no top-level statements at all.
+//
+// Any macro the module defines is owned by *that* throwaway context's
+// frame (see TGingerContext.OwnObject) -- freeing it the moment this
+// function returns would leave the dict's callable dangling the first
+// time anyone actually calls it. TakeOwnedObjects/OwnObject move those
+// objects' lifetime onto OwnerCtx (the importing template's own context)
+// before the throwaway one is torn down. A macro also *runs* against
+// whatever Ctx it was bound to at definition time (dynamic scoping, ADR-
+// 0009's point 3) -- for an in-template macro that is already the live
+// render Ctx, but here it would otherwise be the ModuleCtx about to be
+// destroyed, so it is rebound to OwnerCtx too: an imported macro, once
+// called, sees the *importer's* scope, not a dangling reference to the
+// module's own throwaway one.
+function ImportModuleNamespace(const ModuleName: string; Lookup: TGingerTemplateLookup;
+  OwnerCtx: TGingerContext): TGingerValue;
+var
+  ModuleCtx: TGingerContext;
+  Taken: TGingerObjectArray;
+  I: Integer;
+begin
+  if not Assigned(Lookup) then
+    raise EGingerEvalError.Create(
+      'Ginger: {% import %}/{% from import %} needs an environment -- render via TGingerEnvironment.RenderTemplate');
+  ModuleCtx := TGingerContext.Create;
+  try
+    ModuleCtx.PushFrame;
+    GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
+    Result := ModuleCtx.DumpFrame(0);
+    Taken := ModuleCtx.TakeOwnedObjects(0);
+    for I := 0 to High(Taken) do
+    begin
+      OwnerCtx.OwnObject(Taken[I]);
+      if Taken[I] is TGingerMacroCallable then
+        TGingerMacroCallable(Taken[I]).Ctx := OwnerCtx;
+    end;
+  finally
+    ModuleCtx.Free;
   end;
 end;
 
@@ -157,9 +274,12 @@ var
   I, J: Integer;
   Node: TGingerTplNode;
   Items: TGingerValueArray;
-  IterVal, NameVal: TGingerValue;
+  IterVal, NameVal, ModuleDict, ImportedVal: TGingerValue;
   OverrideBodies, FullChain: TGingerTplNodeArrayArray;
   SuperChain: TGingerSuperChain;
+  Macro: TGingerMacroCallable;
+  BindName: string;
+  Found: Boolean;
 begin
   Result := '';
   for I := 0 to High(Nodes) do
@@ -273,6 +393,44 @@ begin
         Result := Result + GingerRenderTemplate(Lookup(NameVal.StrVal), Ctx, Lookup);
       finally
         Ctx.PopFrame;
+      end;
+    end
+    else if Node is TGingerTplMacro then
+    begin
+      Macro := TGingerMacroCallable.Create;
+      Ctx.OwnObject(Macro); // freed when the frame holding this binding pops
+      Macro.ParamNames := TGingerTplMacro(Node).ParamNames;
+      Macro.ParamDefaults := TGingerTplMacro(Node).ParamDefaults;
+      Macro.Body := TGingerTplMacro(Node).Body;
+      Macro.Ctx := Ctx;
+      Macro.Lookup := Lookup;
+      Macro.Overrides := Overrides;
+      Ctx.SetVar(TGingerTplMacro(Node).Name, GingerCallable(@Macro.Call));
+    end
+    else if Node is TGingerTplImport then
+    begin
+      NameVal := GingerEvalExpr(TGingerTplImport(Node).NameExpr, Ctx);
+      if NameVal.Kind <> gvString then
+        raise EGingerEvalError.Create('Ginger: {% import %} name must be a string');
+      ModuleDict := ImportModuleNamespace(NameVal.StrVal, Lookup, Ctx);
+      Ctx.SetVar(TGingerTplImport(Node).Alias, ModuleDict);
+    end
+    else if Node is TGingerTplFromImport then
+    begin
+      NameVal := GingerEvalExpr(TGingerTplFromImport(Node).NameExpr, Ctx);
+      if NameVal.Kind <> gvString then
+        raise EGingerEvalError.Create('Ginger: {% from %} name must be a string');
+      ModuleDict := ImportModuleNamespace(NameVal.StrVal, Lookup, Ctx);
+      for J := 0 to High(TGingerTplFromImport(Node).ImportNames) do
+      begin
+        ImportedVal := GingerDictGet(ModuleDict, TGingerTplFromImport(Node).ImportNames[J], Found);
+        if not Found then
+          raise EGingerEvalError.Create('Ginger: "' + TGingerTplFromImport(Node).ImportNames[J] +
+            '" is not defined in the imported template');
+        BindName := TGingerTplFromImport(Node).ImportAliases[J];
+        if BindName = '' then
+          BindName := TGingerTplFromImport(Node).ImportNames[J];
+        Ctx.SetVar(BindName, ImportedVal);
       end;
     end;
   end;

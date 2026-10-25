@@ -369,10 +369,8 @@ begin
     V := GingerEvalExpr(TGingerCall(Node).Callee, Ctx);
     if V.Kind = gvCallable then
     begin
-      if (Length(TGingerCall(Node).Args.Positional) > 0) or
-         (Length(TGingerCall(Node).Args.KwNames) > 0) then
-        raise EGingerEvalError.Create('Ginger: this callable does not take arguments');
-      Exit(GingerStr(V.CallableVal()));
+      EvalArgs(TGingerCall(Node).Args, Ctx, Positional, KwNames, KwValues);
+      Exit(GingerStr(TGingerCallableFunc(V.CallableVal)(Positional, KwNames, KwValues)));
     end;
     raise EGingerEvalError.Create('Ginger: function calls are not supported yet');
   end;

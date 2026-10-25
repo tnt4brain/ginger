@@ -28,11 +28,17 @@ function UnicodeStringToUtf8(const W: UnicodeString): string;
 
 // Unicode-aware case mapping (via FPC's own unicodedata unit, part of
 // the RTL - not a Lazarus/LazUtils dependency). Simple 1:1 code-point
-// case mapping only: unlike upstream Python/Jinja, this does not apply
-// Unicode's length-changing SpecialCasing rules (German "ß" -> "SS",
-// Turkish dotted "İ" -> "i" + combining dot above), so those specific
-// characters deliberately do not match upstream output. Documented in
-// ADR-0026.
+// mapping for most of Unicode, but ADR-0030 closes the three
+// unconditional (locale-independent) SpecialCasing gaps ADR-0026/
+// ADR-0029 had documented as deviations: German "ß" now expands to
+// "SS" under |upper ('Ss' under |capitalize, its own distinct form);
+// Greek final sigma (Σ -> ς vs σ) is now context-sensitive under
+// |lower; and Turkish dotted "İ" now expands to "i" + a combining dot
+// above under |lower outside Ctx.Locale = 'tr'/'az' (ADR-0027), where
+// the plain 'i' answer it already had was correct and is left alone.
+// Plain ASCII "I"/"i"/"ı" remain locale-gated behind Ctx.Locale
+// exactly as before - that pair genuinely has no single
+// locale-independent answer at all, unlike the three fixed here.
 //
 // Locale is a deliberate Ginger-only extension (ADR-0027) with no
 // upstream Jinja equivalent. '' (the default) is the locale-independent
@@ -453,6 +459,177 @@ begin
     Result := W;
 end;
 
+{ ADR-0030: "cased" per Unicode's Final_Sigma condition, approximated
+  from Category alone (Lu/Ll/Lt) -- unicodedata exposes no Cased
+  property of its own, same kind of gap ADR-0027 found for
+  Soft_Dotted -- plus the two ordinal indicators ª/º (U+00AA/U+00BA),
+  which are letters by category (Lo) but which Unicode's real Cased
+  property also lists explicitly. Confirmed against real Python with
+  a probe that actually distinguishes "cased" from "case-ignorable"
+  (unlike a first draft's probe, which couldn't tell them apart and
+  mis-sorted these two): "ΑΣª".lower() == "ασª" (plain σ -- the scan
+  stopped at ª and found it cased, so Σ IS followed by a cased
+  letter) and "ªΣ".lower() == "ªς" (final ς -- ª itself satisfies
+  "preceded by a cased letter"). Other Cased-but-not-Lu/Ll/Lt symbols
+  (circled Latin letters, some Roman numerals) are not covered --
+  flagged in Consequences, not silently dropped. }
+function IsCasedLetter(Cp: Cardinal): Boolean;
+var
+  Cat: Byte;
+begin
+  if (Cp = $00AA) or (Cp = $00BA) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  Cat := GetProps(Cp)^.Category;
+  Result := (Cat = UGC_UppercaseLetter) or (Cat = UGC_LowercaseLetter) or (Cat = UGC_TitlecaseLetter);
+end;
+
+{ ADR-0030: Unicode's Case_Ignorable property, per its own derivation
+  rule (DerivedCoreProperties.txt): General_Category in
+  {Mn, Me, Cf, Lm, Sk}, or one of a short list of explicit exceptions
+  -- the word-break MidLetter/MidNumLet/Single_Quote characters most
+  likely to actually appear next to Greek text (apostrophe, period,
+  colon, the ordinary and Greek "ano teleia" middle dots, curly
+  quotes, one-dot leader). Confirmed against real Python by probing
+  which characters let a forward Final_Sigma scan "see past" them to
+  a cased letter beyond (e.g. "ΑΣ'Β".lower() == "ασ'β", plain σ,
+  because the scan skips the apostrophe and still finds Β), not
+  assumed from the property's name. Does not enumerate every member
+  of the real property (a handful of rare-script punctuation marks
+  are left out) -- the practical core, same discipline as every prior
+  ADR in this area. }
+function IsCaseIgnorableForFinalSigma(Cp: Cardinal): Boolean;
+var
+  Cat: Byte;
+begin
+  Cat := GetProps(Cp)^.Category;
+  if (Cat = UGC_NonSpacingMark) or (Cat = UGC_EnclosingMark) or (Cat = UGC_Format)
+     or (Cat = UGC_ModifierLetter) or (Cat = UGC_ModifierSymbol) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  case Cp of
+    $0027, $002E, $003A, $00B7, $0387, $05F4, $2018, $2019, $2024, $2027:
+      Result := True;
+  else
+    Result := False;
+  end;
+end;
+
+{ ADR-0030: Unicode's Final_Sigma condition -- Sigma (W[I], already
+  known to be $03A3) lowers to final form $03C2 rather than $03C3 when
+  preceded by a cased letter (skipping case-ignorable codepoints) and
+  NOT followed by one (same skip). Operates on W, the pre-case-mapping
+  decoded run, not the lowered result -- the condition is defined on
+  the string being cased (confirmed against "ΑΣ".lower() -> "ας",
+  where the preceding Α is still uppercase when the condition is
+  evaluated).
+
+  PrecedingCp (0 = none) seeds the backward scan when it runs off the
+  very start of W -- used only by Utf8Capitalize, to let a Σ right
+  after the string's own first codepoint still see that codepoint as
+  context, without re-running that codepoint through CaseFunc or any
+  locale exception a second time (see Utf8Capitalize; an earlier
+  version of this fix tried exactly that second run and corrupted
+  Turkish/Lithuanian output whose own lowering depends on what
+  follows the first codepoint, not just the codepoint's own value).
+  0 is a safe "no context" sentinel: it is never a real first
+  codepoint of any template text. }
+function NeedsFinalSigma(const W: UnicodeString; I: Integer; PrecedingCp: Cardinal): Boolean;
+var
+  J: Integer;
+  PrecededByCased, FollowedByCased, HitStart: Boolean;
+begin
+  PrecededByCased := False;
+  HitStart := True;
+  J := I - 1;
+  while J >= 1 do
+  begin
+    if IsCaseIgnorableForFinalSigma(Cardinal(Ord(W[J]))) then
+    begin
+      Dec(J);
+      Continue;
+    end;
+    HitStart := False;
+    PrecededByCased := IsCasedLetter(Cardinal(Ord(W[J])));
+    Break;
+  end;
+  FollowedByCased := False;
+  J := I + 1;
+  while J <= Length(W) do
+  begin
+    if IsCaseIgnorableForFinalSigma(Cardinal(Ord(W[J]))) then
+    begin
+      Inc(J);
+      Continue;
+    end;
+    FollowedByCased := IsCasedLetter(Cardinal(Ord(W[J])));
+    Break;
+  end;
+  if HitStart and (PrecedingCp <> 0) then
+    PrecededByCased := IsCasedLetter(PrecedingCp);
+  Result := PrecededByCased and not FollowedByCased;
+end;
+
+{ ADR-0030: case-maps one already-decoded run, folding in the two
+  unconditional SpecialCasing fixes on top of CaseFunc's plain 1:1
+  mapping -- Greek final sigma on the way down (stays 1:1, so it's a
+  same-length in-place fixup) and German sharp-s expansion on the way
+  up (changes length, so it's a rebuild). Shared by both of
+  Utf8MapCase's call sites so the two can't drift apart. PrecedingCp
+  (0 = none) is forwarded to NeedsFinalSigma only -- it never reaches
+  ApplyCasingException or CaseFunc, so it can never re-trigger a
+  locale exception or re-map the codepoint it describes. }
+function MapCaseRun(const W: UnicodeString; CaseFunc: TUnicodeCaseFunc; ToUpper: Boolean; const NormLocale: string; PrecedingCp: Cardinal): UnicodeString;
+var
+  RunW, WRes, Expanded: UnicodeString;
+  I: Integer;
+begin
+  RunW := W;
+  if NormLocale <> '' then RunW := ApplyCasingException(RunW, ToUpper, NormLocale);
+  CaseFunc(RunW, True, WRes);
+  if not ToUpper then
+  begin
+    if Pos(WideChar($03A3), RunW) > 0 then // Σ -- skip the scan entirely when absent
+      for I := 1 to Length(RunW) do
+        if RunW[I] = WideChar($03A3) then
+          if NeedsFinalSigma(RunW, I, PrecedingCp) then
+            WRes[I] := WideChar($03C2) // ς
+          else
+            WRes[I] := WideChar($03C3); // σ
+    // ADR-0030: Turkish/Azeri dotted İ -> plain 'i' (one char, no
+    // extra dot) is already correct via the default simple mapping
+    // UnicodeToLower gives it -- ApplyCasingException's tr/az branch
+    // never touches $0130 at all, so this unconditional expansion
+    // must be skipped under those two locales or it would wrongly
+    // add a dot SpecialCasing.txt's own tr/az lines don't call for.
+    if (Pos(WideChar($0130), RunW) > 0) and (NormLocale <> 'tr') and (NormLocale <> 'az') then
+    begin
+      Expanded := '';
+      for I := 1 to Length(RunW) do
+        if RunW[I] = WideChar($0130) then // İ
+          Expanded := Expanded + WideChar($0069) + WideChar($0307)
+        else
+          Expanded := Expanded + WRes[I];
+      WRes := Expanded;
+    end;
+  end
+  else if Pos(WideChar($00DF), RunW) > 0 then // ß -- skip the rebuild entirely when absent
+  begin
+    Expanded := '';
+    for I := 1 to Length(RunW) do
+      if RunW[I] = WideChar($00DF) then
+        Expanded := Expanded + 'SS'
+      else
+        Expanded := Expanded + WRes[I];
+    WRes := Expanded;
+  end;
+  Result := WRes;
+end;
+
 { Applies CaseFunc to every maximal run of well-formed UTF-8 in S,
   copying any invalid byte through unchanged rather than letting it be
   reinterpreted as a Latin-1 codepoint and case-mapped into something
@@ -460,12 +637,16 @@ end;
   SIGN, which uppercases to Greek U+039C). NormLocale is already
   normalized (NormalizeLocale); ApplyCasingException itself is a no-op
   for any value it doesn't recognize, so this never needs its own
-  "is this a known locale" check. }
-function Utf8MapCase(const S: string; CaseFunc: TUnicodeCaseFunc; ToUpper: Boolean; const NormLocale: string): string;
+  "is this a known locale" check. PrecedingCp (0 = none, ADR-0030) is
+  passed to MapCaseRun only for the run that starts at S's own
+  position 1 -- it seeds Final_Sigma context for a caller's own
+  preceding codepoint (see Utf8Capitalize), which is only meaningful
+  at the very start of S. }
+function Utf8MapCase(const S: string; CaseFunc: TUnicodeCaseFunc; ToUpper: Boolean; const NormLocale: string; PrecedingCp: Cardinal): string;
 var
   Len, Pos, RunStart, CharLen: Integer;
   Ok: Boolean;
-  W, WRes: UnicodeString;
+  W: UnicodeString;
 begin
   Result := '';
   Len := Length(S);
@@ -481,9 +662,10 @@ begin
       if Pos > RunStart then
       begin
         W := Utf8ToUnicodeString(Copy(S, RunStart, Pos - RunStart));
-        if NormLocale <> '' then W := ApplyCasingException(W, ToUpper, NormLocale);
-        CaseFunc(W, True, WRes);
-        Result := Result + UnicodeStringToUtf8(WRes);
+        if RunStart = 1 then
+          Result := Result + UnicodeStringToUtf8(MapCaseRun(W, CaseFunc, ToUpper, NormLocale, PrecedingCp))
+        else
+          Result := Result + UnicodeStringToUtf8(MapCaseRun(W, CaseFunc, ToUpper, NormLocale, 0));
       end;
       Result := Result + S[Pos]; // invalid byte, passed through verbatim
       Inc(Pos);
@@ -493,20 +675,34 @@ begin
   if Pos > RunStart then
   begin
     W := Utf8ToUnicodeString(Copy(S, RunStart, Pos - RunStart));
-    if NormLocale <> '' then W := ApplyCasingException(W, ToUpper, NormLocale);
-    CaseFunc(W, True, WRes);
-    Result := Result + UnicodeStringToUtf8(WRes);
+    if RunStart = 1 then
+      Result := Result + UnicodeStringToUtf8(MapCaseRun(W, CaseFunc, ToUpper, NormLocale, PrecedingCp))
+    else
+      Result := Result + UnicodeStringToUtf8(MapCaseRun(W, CaseFunc, ToUpper, NormLocale, 0));
   end;
 end;
 
 function Utf8UpperCase(const S: string; const Locale: string): string;
 begin
-  Result := Utf8MapCase(S, @UnicodeToUpper, True, NormalizeLocale(Locale));
+  Result := Utf8MapCase(S, @UnicodeToUpper, True, NormalizeLocale(Locale), 0);
 end;
 
 function Utf8LowerCase(const S: string; const Locale: string): string;
 begin
-  Result := Utf8MapCase(S, @UnicodeToLower, False, NormalizeLocale(Locale));
+  Result := Utf8MapCase(S, @UnicodeToLower, False, NormalizeLocale(Locale), 0);
+end;
+
+{ ADR-0030: internal helper used only by Utf8Capitalize, to lower a
+  string's remainder while seeding Final_Sigma context from a
+  codepoint that precedes it but isn't itself part of the string being
+  lowered (the first codepoint Utf8Capitalize has already handled
+  separately). Not part of the public interface -- no upstream filter
+  needs this, and Utf8Title deliberately does NOT use it, since
+  upstream's own do_title resets context at each word's first
+  character (see Utf8Title's doc comment). }
+function Utf8LowerCaseWithPrecedingContext(const S: string; const Locale: string; PrecedingCp: Cardinal): string;
+begin
+  Result := Utf8MapCase(S, @UnicodeToLower, False, NormalizeLocale(Locale), PrecedingCp);
 end;
 
 { ADR-0029: true Unicode titlecase for the handful of codepoints where
@@ -547,14 +743,29 @@ begin
   FirstCp := DecodeCodepoint(S, 1, CharLen);
   TitleCp := GetTitlecaseOverride(FirstCp);
   RestPart := Copy(S, CharLen + 1, Length(S) - CharLen);
-  if TitleCp <> 0 then
+  if FirstCp = $00DF then // ADR-0030: ß -> 'Ss' (capitalize's own titlecase
+    FirstPart := 'Ss'     // form, distinct from |upper's 'SS')
+  else if TitleCp <> 0 then
   begin
     FirstPart := '';
     AppendUtf8Codepoint(FirstPart, TitleCp);
   end
   else
     FirstPart := Utf8UpperCase(Copy(S, 1, CharLen), Locale);
-  Result := FirstPart + Utf8LowerCase(RestPart, Locale);
+  // ADR-0030: real str.capitalize() lowers the remainder as one slice
+  // of the ORIGINAL string, so a Final_Sigma Σ right after the first
+  // letter still sees that letter as preceding context (ground-truthed:
+  // "ΑΣ".capitalize() == "Ας", not "Ασ" -- unlike |title below, which
+  // genuinely resets context at each word's own first character, a
+  // real upstream quirk, not a Ginger one). Seed that context from the
+  // ORIGINAL first codepoint without re-running it through CaseFunc or
+  // any locale exception a second time -- an earlier version of this
+  // fix did re-lower the first codepoint (to measure and strip it) and
+  // corrupted Turkish/Lithuanian output whose own lowering depends on
+  // what follows the first codepoint, not just the codepoint's own
+  // value (e.g. Turkish 'I' + a combining dot above lowers to a single
+  // plain 'i', not to 'ı' the way lowering 'I' alone would).
+  Result := FirstPart + Utf8LowerCaseWithPrecedingContext(RestPart, Locale, FirstCp);
 end;
 
 { Python's \s (what upstream's _word_beginning_split_re actually

@@ -129,3 +129,17 @@ pinned by tests that assert the actual (non-upstream-matching)
 behavior, specifically so a later pass doesn't "fix" them into
 something that silently breaks the common case this ADR actually
 verified (Cyrillic and the Turkish-casing edge cases).
+
+**Both closed by ADR-0030 (2026-10-25)**: `Utf8UpperCase` now expands
+`ß` to `SS` (and `Utf8Capitalize`'s own first-character step to
+`Ss`); `Utf8LowerCase` now expands `İ` to `i` + a combining dot above
+outside `Ctx.Locale = 'tr'/'az'` (where the single-character `i`
+answer was already correct and stays that way) - matching upstream
+exactly in both cases. `İ` turned out to be unconditional in
+`SpecialCasing.txt` too (a first draft of ADR-0030 wrongly assumed it
+was purely locale-conditioned, since `tr`/`az` have their own override
+line for it, and left it open on that basis before correcting itself).
+The pinning tests above were renamed
+(`TestUtf8UpperAppliesSpecialCasingForSharpS`,
+`TestUtf8LowerAppliesSpecialCasingForDottedI`) to assert the new,
+correct output rather than the old deviation.

@@ -223,8 +223,9 @@ type
     // unicodedata unit (simple 1:1 mapping, not Unicode's
     // length-changing SpecialCasing rules).
     procedure TestUtf8UpperLowerOnCyrillicString;
-    procedure TestUtf8UpperDoesNotApplySpecialCasingForSharpS;
-    procedure TestUtf8LowerDoesNotApplySpecialCasingForDottedI;
+    procedure TestUtf8UpperAppliesSpecialCasingForSharpS;
+    procedure TestUtf8LowerAppliesSpecialCasingForDottedI;
+    procedure TestTurkishLocaleDottedICapitalLowersWithoutExtraDot;
     procedure TestUtf8UpperLowerUseDefaultNotTurkishLocaleCasing;
     // ADR-0027: a deliberate Ginger-only extension, Ctx.Locale.
     procedure TestTurkishLocaleUpperLowerAppliesException;
@@ -255,6 +256,18 @@ type
     procedure TestCapitalizeAppliesLocaleToFirstChar;
     procedure TestCapitalizeOnEmptyStringReturnsEmpty;
     procedure TestTitleDoesNotTreatNonAsciiSpaceAsADelimiter;
+    // ADR-0030: Greek final sigma and German sharp-s parity fixes.
+    procedure TestLowerAppliesFinalSigmaAtWordEnd;
+    procedure TestLowerGivesPlainSigmaAtWordStart;
+    procedure TestLowerAppliesFinalSigmaBeforeNonCasedChar;
+    procedure TestLowerSkipsCaseIgnorableWhenScanningForward;
+    procedure TestTitleResetsFinalSigmaContextAtWordStart;
+    procedure TestTurkishLocaleCapitalizeRemainderStillAppliesIBeforeDotException;
+    procedure TestLithuanianLocaleCapitalizeRemainderStillInsertsDotAboveBeforeAccent;
+    procedure TestCapitalizeAppliesFinalSigmaAcrossRemainder;
+    procedure TestUpperExpandsSharpSToSS;
+    procedure TestCapitalizeExpandsSharpSToSs;
+    procedure TestLowerLeavesSharpSUnchanged;
   end;
 
 implementation
@@ -2144,24 +2157,39 @@ begin
   AssertEquals(PRIVET, RenderOf('{{ x|lower }}'));
 end;
 
-procedure TTestGingerRender.TestUtf8UpperDoesNotApplySpecialCasingForSharpS;
+procedure TTestGingerRender.TestUtf8UpperAppliesSpecialCasingForSharpS;
 begin
-  // Known deviation from upstream (ADR-0026): real Jinja's 'ß'|upper ==
-  // 'SS' (Unicode's length-changing SpecialCasing rule). FPC's
-  // unicodedata.UnicodeToUpper only does simple 1:1 codepoint mapping,
-  // so Ginger's 'ß'|upper leaves it unchanged. Pinning the actual
-  // (deviating) behavior, not the upstream one, so a future pass
-  // doesn't "fix" this filter back to something that silently breaks
-  // other codepoints covered by TestUtf8UpperLowerOnCyrillicString.
+  // ADR-0026's deviation (Ginger's 'ß'|upper left ß unchanged, where
+  // real Jinja gives 'SS') is closed by ADR-0030 -- renamed from
+  // TestUtf8UpperDoesNotApplySpecialCasingForSharpS, which pinned the
+  // old, now-incorrect behavior. See ADR-0030's own
+  // TestUpperExpandsSharpSToSS for the fuller regression coverage.
   Ctx.SetVar('x', GingerStr(SHARP_S));
-  AssertEquals(SHARP_S, RenderOf('{{ x|upper }}'));
+  AssertEquals('SS', RenderOf('{{ x|upper }}'));
 end;
 
-procedure TTestGingerRender.TestUtf8LowerDoesNotApplySpecialCasingForDottedI;
+procedure TTestGingerRender.TestUtf8LowerAppliesSpecialCasingForDottedI;
 begin
-  // Known deviation from upstream (ADR-0026): real Jinja's 'İ'|lower ==
-  // 'i' + a combining dot above (U+0307), two codepoints. FPC's
-  // unicodedata.UnicodeToLower maps it to a plain 'i', one codepoint.
+  // ADR-0026's deviation (Ginger's 'İ'|lower gave plain 'i', where
+  // real Jinja gives 'i' + a combining dot above, U+0307) is closed
+  // by ADR-0030 -- this is unconditional in SpecialCasing.txt (no
+  // locale on the line at all), unlike 'I'/'i' themselves. Renamed
+  // from TestUtf8LowerDoesNotApplySpecialCasingForDottedI, which
+  // pinned the old, now-incorrect behavior.
+  Ctx.SetVar('x', GingerStr(DOTTED_CAPITAL_I));
+  AssertEquals('i' + #$CC#$87, RenderOf('{{ x|lower }}')); // i + combining dot above (U+0307)
+end;
+
+procedure TTestGingerRender.TestTurkishLocaleDottedICapitalLowersWithoutExtraDot;
+begin
+  // Under tr/az, İ|lower stays the single character 'i' -- the
+  // SpecialCasing.txt line for İ under tr/az gives plain 'i' with no
+  // extra combining dot, unlike the unconditional default line above.
+  // This already worked before ADR-0030 (the default simple mapping
+  // happened to coincide with the tr/az-correct answer); this test
+  // pins that ADR-0030's new unconditional expansion doesn't leak
+  // into the tr/az locale and add a stray dot where one shouldn't be.
+  Ctx.Locale := 'tr';
   Ctx.SetVar('x', GingerStr(DOTTED_CAPITAL_I));
   AssertEquals('i', RenderOf('{{ x|lower }}'));
 end;
@@ -2535,6 +2563,121 @@ begin
   // (non-upstream-matching) output, not the eventually-correct one.
   Ctx.SetVar('x', GingerStr('hello' + #$C2#$A0 + 'world'));
   AssertEquals('Hello' + #$C2#$A0 + 'world', RenderOf('{{ x|title }}'));
+end;
+
+procedure TTestGingerRender.TestLowerAppliesFinalSigmaAtWordEnd;
+begin
+  // "ΑΣ"|lower -> "ας": Σ preceded by cased Α, nothing follows.
+  // Ground-truthed: "ΑΣ".lower() == "ας" in real Python.
+  Ctx.SetVar('x', GingerStr(#$CE#$91 + #$CE#$A3)); // ΑΣ
+  AssertEquals(#$CE#$B1 + #$CF#$82, RenderOf('{{ x|lower }}')); // ας
+end;
+
+procedure TTestGingerRender.TestLowerGivesPlainSigmaAtWordStart;
+begin
+  // A lone Σ has nothing preceding it, so it is not "preceded by a
+  // cased letter" -- plain σ, not ς. Ground-truthed: "Σ".lower() == "σ".
+  Ctx.SetVar('x', GingerStr(#$CE#$A3)); // Σ
+  AssertEquals(#$CF#$83, RenderOf('{{ x|lower }}')); // σ
+end;
+
+procedure TTestGingerRender.TestLowerAppliesFinalSigmaBeforeNonCasedChar;
+begin
+  // "ΑΣ."|lower -> "ας.": final sigma applies when Σ is followed only
+  // by case-ignorable characters (here, just '.', itself one of
+  // IsCaseIgnorableForFinalSigma's explicit exceptions) before the end
+  // of the string -- not only at the true end with nothing at all
+  // following.
+  Ctx.SetVar('x', GingerStr(#$CE#$91 + #$CE#$A3 + '.')); // ΑΣ.
+  AssertEquals(#$CE#$B1 + #$CF#$82 + '.', RenderOf('{{ x|lower }}')); // ας.
+end;
+
+procedure TTestGingerRender.TestLowerSkipsCaseIgnorableWhenScanningForward;
+begin
+  // "ΑΣ'Β"|lower -> "ασ'β", plain σ: the apostrophe between Σ and Β is
+  // case-ignorable, so the forward scan skips past it and still finds
+  // the cased Β beyond it -- final sigma must NOT apply here, unlike
+  // the "ΑΣ." case above where nothing cased follows the ignorable
+  // character. Ground-truthed: "ΑΣ'Β".lower() == "ασ'β" in real Python.
+  Ctx.SetVar('x', GingerStr(#$CE#$91 + #$CE#$A3 + '''' + #$CE#$92)); // ΑΣ'Β
+  AssertEquals(#$CE#$B1 + #$CF#$83 + '''' + #$CE#$B2, RenderOf('{{ x|lower }}')); // ασ'β
+end;
+
+procedure TTestGingerRender.TestTitleResetsFinalSigmaContextAtWordStart;
+begin
+  // "ΑΣ"|title -> "Ασ", NOT "Ας": |title strips the word's own first
+  // codepoint into its own uppercase step, so the remainder ("Σ" alone)
+  // is lowered with no preceding context at all -- a real upstream
+  // quirk (do_title's item[1:].lower() is an isolated slice too),
+  // reproduced here rather than fixed. Ground-truthed directly against
+  // real Jinja: Template('{{ x|title }}').render(x="ΑΣ") == "Ασ".
+  Ctx.SetVar('x', GingerStr(#$CE#$91 + #$CE#$A3)); // ΑΣ
+  AssertEquals(#$CE#$91 + #$CF#$83, RenderOf('{{ x|title }}')); // Ασ (plain σ)
+end;
+
+procedure TTestGingerRender.TestTurkishLocaleCapitalizeRemainderStillAppliesIBeforeDotException;
+begin
+  // Regression guard (ADR-0030): an earlier version of the final-sigma
+  // context fix re-ran the first codepoint through Utf8LowerCase to
+  // measure and strip it, which corrupted locale exceptions whose
+  // result depends on what FOLLOWS the first codepoint, not just its
+  // own value. Here, the Turkish 'I' + combining dot above (U+0307)
+  // in the REMAINDER must still collapse to a single plain 'i' (dot
+  // deleted), exactly as TestLithuanianLowerInsertsDotAboveBeforeAccent's
+  // sibling test family already pins for |lower directly.
+  Ctx.Locale := 'tr';
+  Ctx.SetVar('x', GingerStr('x' + 'I' + #$CC#$87 + 'stanbul'));
+  AssertEquals('Xistanbul', RenderOf('{{ x|capitalize }}'));
+end;
+
+procedure TTestGingerRender.TestLithuanianLocaleCapitalizeRemainderStillInsertsDotAboveBeforeAccent;
+begin
+  // Same regression guard, Lithuanian side: 'I' + combining acute in
+  // the remainder must still gain an explicit combining dot above
+  // (inserted before the accent) under 'lt', not have that insertion
+  // silently dropped or duplicated by the context-seeding fix.
+  Ctx.Locale := 'lt';
+  Ctx.SetVar('x', GingerStr('x' + 'I' + COMBINING_ACUTE));
+  AssertEquals('Xi' + #$CC#$87 + COMBINING_ACUTE, RenderOf('{{ x|capitalize }}'));
+end;
+
+procedure TTestGingerRender.TestCapitalizeAppliesFinalSigmaAcrossRemainder;
+begin
+  // Same input through |capitalize gives a DIFFERENT result, "Ας" not
+  // "Ασ": real str.capitalize() lowers the whole remainder as a slice
+  // of the ORIGINAL string, so the first letter is still visible as
+  // preceding context to the Final_Sigma scan. Ground-truthed directly:
+  // "ΑΣ".capitalize() == "Ας". This is the asymmetry the first draft of
+  // this test pair missed by using an input ("δΑΣ") where both filters
+  // happened to agree -- see ADR-0030.
+  Ctx.SetVar('x', GingerStr(#$CE#$91 + #$CE#$A3)); // ΑΣ
+  AssertEquals(#$CE#$91 + #$CF#$82, RenderOf('{{ x|capitalize }}')); // Ας (final ς)
+end;
+
+procedure TTestGingerRender.TestUpperExpandsSharpSToSS;
+begin
+  // "straße"|upper -> "STRASSE": ß expands to two characters.
+  // Ground-truthed: 'straße'.upper() == 'STRASSE' in real Python.
+  Ctx.SetVar('x', GingerStr('stra' + #$C3#$9F + 'e')); // straße
+  AssertEquals('STRASSE', RenderOf('{{ x|upper }}'));
+end;
+
+procedure TTestGingerRender.TestCapitalizeExpandsSharpSToSs;
+begin
+  // "ßa"|capitalize -> "Ssa": capitalize's own titlecase form for ß,
+  // distinct from |upper's "SS". Ground-truthed in ADR-0029's own
+  // investigation: 'ßa'.capitalize() == 'Ssa' in real Python.
+  Ctx.SetVar('x', GingerStr(#$C3#$9F + 'a')); // ßa
+  AssertEquals('Ssa', RenderOf('{{ x|capitalize }}'));
+end;
+
+procedure TTestGingerRender.TestLowerLeavesSharpSUnchanged;
+begin
+  // ß is already lowercase; |lower must not touch it even though
+  // |upper now expands it -- a regression guard so a future change to
+  // the ToUpper branch can't bleed into the ToUpper=False path too.
+  Ctx.SetVar('x', GingerStr('stra' + #$C3#$9F + 'e')); // straße
+  AssertEquals('stra' + #$C3#$9F + 'e', RenderOf('{{ x|lower }}'));
 end;
 
 initialization

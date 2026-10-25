@@ -245,6 +245,7 @@ type
   TGingerCallerCallable = class
   private
     ParamNames: array of string;
+    ParamDefaults: TGingerNodeArray; // parallel to ParamNames; nil entry = required (ADR-0013)
     Body: TGingerTplNodeArray;
     Ctx: TGingerContext;
     Lookup: TGingerTemplateLookup;
@@ -268,6 +269,12 @@ begin
     try
       for I := 0 to High(Positional) do
         Ctx.SetVar(ParamNames[I], Positional[I]);
+      for I := Length(Positional) to High(ParamNames) do
+      begin
+        if not Assigned(ParamDefaults[I]) then
+          raise EGingerEvalError.Create('Ginger: missing required argument "' + ParamNames[I] + '" to caller()');
+        Ctx.SetVar(ParamNames[I], GingerEvalExpr(ParamDefaults[I], Ctx));
+      end;
       Result := RenderBody(Body, Ctx, Lookup, Overrides);
     finally
       Ctx.PopFrame;
@@ -562,6 +569,7 @@ begin
       CallerObj := TGingerCallerCallable.Create;
       Ctx.OwnObject(CallerObj); // freed when the frame holding this scope pops
       CallerObj.ParamNames := CallBlk.ParamNames;
+      CallerObj.ParamDefaults := CallBlk.ParamDefaults;
       CallerObj.Body := CallBlk.Body;
       CallerObj.Ctx := Ctx;
       CallerObj.Lookup := Lookup;

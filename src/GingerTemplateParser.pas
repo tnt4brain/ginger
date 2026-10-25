@@ -713,7 +713,15 @@ begin
         if (High(SegTokens) < 0) or (SegTokens[0].Kind <> etkName) then
           Fail('expected a parameter name in "call(...)"');
         SetLength(Node.ParamNames, Length(Node.ParamNames) + 1);
+        SetLength(Node.ParamDefaults, Length(Node.ParamDefaults) + 1);
         Node.ParamNames[High(Node.ParamNames)] := SegTokens[0].Text;
+        if SegTokens[1].Kind = etkEOF then
+          Node.ParamDefaults[High(Node.ParamDefaults)] := nil
+        else if (SegTokens[1].Kind = etkOp) and (SegTokens[1].Text = '=') then
+          Node.ParamDefaults[High(Node.ParamDefaults)] :=
+            GingerParseExprTokens(Copy(SegTokens, 2, Length(SegTokens) - 2))
+        else
+          Fail('expected "=" after a parameter name in "call(...)"');
       end;
 
       CallExprToks := Copy(HeaderTokens, CloseIdx + 1, Length(HeaderTokens) - (CloseIdx + 1));
@@ -740,16 +748,16 @@ begin
 end;
 
 // Recursively finds every {% block %} in Nodes -- including ones nested
-// inside {% if %}/{% for %} -- and moves each one's Body into Ext's
-// (BlockNames, BlockBodies), consuming it (Body set to nil) so Nodes can
-// still be freed safely afterwards. If the same name is found more than
-// once at this level (e.g. one in each branch of an if/else), only the
-// first is kept: the child's control flow around block tags is never
-// evaluated, so which textual occurrence "wins" is a parse-time, not a
-// render-time, decision (ADR-0008) -- matching how Jinja itself resolves
-// block names statically. Does not descend into a block's own body
-// (no block-inside-block) or into {% set %}'s block form; neither has a
-// use case yet.
+// inside {% if %}/{% for %}/{% with %}/{% set %}'s block form, and
+// inside another {% block %}'s own body (ADR-0012) -- and moves each
+// one's Body into Ext's (BlockNames, BlockBodies), consuming it (Body
+// set to nil) so Nodes can still be freed safely afterwards. If the
+// same name is found more than once at this level (e.g. one in each
+// branch of an if/else), only the first is kept: the child's control
+// flow around block tags is never evaluated, so which textual
+// occurrence "wins" is a parse-time, not a render-time, decision
+// (ADR-0008) -- matching how Jinja itself resolves block names
+// statically.
 procedure CollectBlocks(const Nodes: TGingerTplNodeArray; Ext: TGingerTplExtends);
 var
   I, J: Integer;
@@ -797,7 +805,11 @@ begin
       CollectBlocks(TGingerTplFor(Nodes[I]).ElseBody, Ext);
     end
     else if Nodes[I] is TGingerTplWith then
-      CollectBlocks(TGingerTplWith(Nodes[I]).Body, Ext);
+      CollectBlocks(TGingerTplWith(Nodes[I]).Body, Ext)
+    else if Nodes[I] is TGingerTplSet then
+      // Only the block form ({% set x %}...{% endset %}) has a Body;
+      // the inline form's Body is always empty (ADR-0013).
+      CollectBlocks(TGingerTplSet(Nodes[I]).Body, Ext);
   end;
 end;
 

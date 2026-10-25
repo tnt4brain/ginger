@@ -92,6 +92,11 @@ type
     // ADR-0012: nested blocks and the "scoped" modifier.
     procedure TestNestedBlockOverriddenThroughThreeLevelExtendsChain;
     procedure TestScopedBlockRendersSameAsPlainBlock;
+    // ADR-0013: call() param defaults, nested call, set-block nested block.
+    procedure TestCallerParamDefaultTakesEffect;
+    procedure TestCallerMissingRequiredParamRaises;
+    procedure TestNestedCallBlocksCompose;
+    procedure TestBlockNestedInsideSetBlockFormOverriddenThroughExtends;
   end;
 
 implementation
@@ -656,6 +661,52 @@ end;
 procedure TTestGingerRender.TestScopedBlockRendersSameAsPlainBlock;
 begin
   AssertEquals('...', RenderOf('{% block body scoped %}...{% endblock %}'));
+end;
+
+procedure TTestGingerRender.TestCallerParamDefaultTakesEffect;
+begin
+  AssertEquals('42', RenderOf(
+    '{% macro wrap() %}{{ caller() }}{% endmacro %}' +
+    '{% call(x=42) wrap() %}{{ x }}{% endcall %}'));
+end;
+
+procedure TTestGingerRender.TestCallerMissingRequiredParamRaises;
+begin
+  try
+    RenderOf(
+      '{% macro wrap() %}{{ caller() }}{% endmacro %}' +
+      '{% call(x) wrap() %}{{ x }}{% endcall %}');
+    Fail('expected an error for a caller() call missing a required parameter');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestNestedCallBlocksCompose;
+begin
+  // A {% call %} block whose own body contains another {% call %}
+  // block -- each builds its own TGingerCallerCallable independently,
+  // so they should compose without interfering (ADR-0013).
+  AssertEquals('[<X>]', RenderOf(
+    '{% macro inner() %}<{{ caller() }}>{% endmacro %}' +
+    '{% macro outer() %}[{{ caller() }}]{% endmacro %}' +
+    '{% call outer() %}{% call inner() %}X{% endcall %}{% endcall %}'));
+end;
+
+procedure TTestGingerRender.TestBlockNestedInsideSetBlockFormOverriddenThroughExtends;
+begin
+  // "inner" sits inside mid.txt's {% set %}...{% endset %} body, not
+  // at mid.txt's own top level -- CollectBlocks must still find it
+  // there (ADR-0013) for child.txt's override to reach all the way
+  // through to root.txt's rendered output.
+  Dict.SetTemplate('root.txt',
+    '{% set wrapper %}[root-wrap-start{% block inner %}root-inner{% endblock %}root-wrap-end]{% endset %}{{ wrapper }}');
+  Dict.SetTemplate('mid.txt',
+    '{% extends "root.txt" %}{% set wrapper %}[mid-wrap-start{% block inner %}mid-inner{% endblock %}mid-wrap-end]{% endset %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "mid.txt" %}{% block inner %}CHILD{% endblock %}');
+  AssertEquals('[root-wrap-startCHILDroot-wrap-end]', Env.RenderTemplate('child.txt', Ctx));
 end;
 
 initialization

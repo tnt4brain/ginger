@@ -164,6 +164,7 @@ type
   TGingerTplCallBlock = class(TGingerTplNode)
   public
     ParamNames: array of string;
+    ParamDefaults: TGingerNodeArray; // parallel to ParamNames; nil entry = required (ADR-0013)
     CallExpr: TGingerNode;
     Body: TGingerTplNodeArray;
     destructor Destroy; override;
@@ -433,7 +434,11 @@ end;
 { TGingerTplCallBlock }
 
 destructor TGingerTplCallBlock.Destroy;
+var
+  I: Integer;
 begin
+  for I := 0 to High(ParamDefaults) do
+    ParamDefaults[I].Free;
   CallExpr.Free;
   FreeTplNodes(Body);
   inherited Destroy;
@@ -448,7 +453,7 @@ begin
   for I := 0 to High(ParamNames) do
   begin
     if I > 0 then S := S + ' ';
-    S := S + ParamNames[I];
+    S := S + '(' + ParamNames[I] + ' ' + DumpNode(ParamDefaults[I]) + ')';
   end;
   Result := '(call (' + S + ') ' + DumpNode(CallExpr) + ' (' + DumpTplNodes(Body) + '))';
 end;
@@ -519,6 +524,8 @@ begin
     end
     else if Node is TGingerTplCallBlock then
     begin
+      for J := 0 to High(TGingerTplCallBlock(Node).ParamDefaults) do
+        if ExprReferencesName(TGingerTplCallBlock(Node).ParamDefaults[J], Name) then Exit(True);
       if ExprReferencesName(TGingerTplCallBlock(Node).CallExpr, Name) or
          TplNodesReferenceName(TGingerTplCallBlock(Node).Body, Name) then Exit(True);
     end;

@@ -40,6 +40,7 @@ type
     procedure TestFromImportWithAlias;
     procedure TestSimpleCallBlock;
     procedure TestCallBlockWithParams;
+    procedure TestCallBlockWithDefaultParam;
     procedure TestCallBlockRejectsNonCallExpr;
     procedure TestPlainTextAndOutputMixedIn;
     procedure TestUnclosedIfIsAnError;
@@ -293,7 +294,7 @@ begin
   Nodes := GingerParseTemplate('{% call f() %}...{% endcall %}');
   try
     AssertEquals(1, Length(Nodes));
-    AssertEquals('(call () (call (name f) (args ) (kwargs )) ((text ...)))', Nodes[0].ToSExpr);
+    AssertEquals('(call () (call (name f) (args ) (kwargs )) ((text ...)))', Nodes[0].ToSExpr); // no params
   finally
     FreeTplNodes(Nodes);
   end;
@@ -308,7 +309,23 @@ begin
   try
     AssertEquals(1, Length(Nodes));
     AssertEquals(
-      '(call (user) (call (name f) (args (name list)) (kwargs )) ((text ...)))',
+      '(call ((user none)) (call (name f) (args (name list)) (kwargs )) ((text ...)))',
+      Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestCallBlockWithDefaultParam;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% call(a, b=1) f() %}...{% endcall %}
+  Nodes := GingerParseTemplate('{% call(a, b=1) f() %}...{% endcall %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals(
+      '(call ((a none) (b (int 1))) (call (name f) (args ) (kwargs )) ((text ...)))',
       Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);

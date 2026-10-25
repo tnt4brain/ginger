@@ -345,6 +345,7 @@ begin
     GingerParseExpr('foo is string is sequence');
     Fail('expected a parse error chaining two "is" tests');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;

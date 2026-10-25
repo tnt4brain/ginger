@@ -338,6 +338,7 @@ begin
     GingerParseTemplate('{% call 1 + 1 %}...{% endcall %}');
     Fail('expected a parse error for "{% call %}" not calling a macro');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -364,6 +365,7 @@ begin
     GingerParseTemplate('{% if true %}...');
     Fail('expected a parse error for an unclosed "if"');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -375,6 +377,7 @@ begin
     GingerParseTemplate('{% endfor %}');
     Fail('expected a parse error for "endfor" with no matching "for"');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;

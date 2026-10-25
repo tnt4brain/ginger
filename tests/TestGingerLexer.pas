@@ -103,6 +103,7 @@ begin
     GingerLex('{{ foo');
     Fail('expected an exception for an unterminated "{{"');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;

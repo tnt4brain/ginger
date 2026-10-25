@@ -412,6 +412,7 @@ begin
     GingerParseTemplate('x{% extends "base.txt" %}');
     Fail('expected a parse error when "extends" is not the first tag');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -437,6 +438,7 @@ begin
       GingerRenderTemplate(Nodes, Ctx); // no Lookup
       Fail('expected an error for {% extends %} with no environment');
     except
+      on E: EAssertionFailedError do raise;
       on E: Exception do
         ; // expected
     end;
@@ -469,6 +471,7 @@ begin
     Env.RenderTemplate('child.txt', Ctx);
     Fail('expected a "block defined twice" error for the child''s own duplicate');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -481,6 +484,7 @@ begin
     RenderOf('{% if false %}{% block x %}A{% endblock %}{% else %}{% block x %}B{% endblock %}{% endif %}');
     Fail('expected a "block defined twice" error for the standalone duplicate');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -524,6 +528,7 @@ begin
     Env.RenderTemplate('base.txt', Ctx);
     Fail('expected an error calling super() with no parent block');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -549,6 +554,7 @@ begin
     RenderOf('{% macro f(a) %}{{ a }}{% endmacro %}{{ f() }}');
     Fail('expected an error for a missing required macro argument');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -560,6 +566,7 @@ begin
     RenderOf('{% macro f(a) %}{{ a }}{% endmacro %}{{ f(a=1, zzz=2) }}');
     Fail('expected an error for an unknown macro keyword argument');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -571,6 +578,7 @@ begin
     RenderOf('{% macro f(a) %}{{ a }}{% endmacro %}{{ f(1, 2) }}');
     Fail('expected an error for too many positional macro arguments');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -637,6 +645,7 @@ begin
     Env.RenderTemplate('main.txt', Ctx);
     Fail('expected an error importing a name the module never defines');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -690,6 +699,7 @@ begin
     RenderOf('{% macro f(a) %}{{ a }}{% endmacro %}{{ f(1, 2) }}');
     Fail('expected an error for too many positional macro arguments');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -701,6 +711,7 @@ begin
     RenderOf('{% macro f(a) %}{{ a }}{% endmacro %}{{ f(a=1, zzz=2) }}');
     Fail('expected an error for an unknown macro keyword argument');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -727,6 +738,7 @@ begin
     Env.RenderTemplate('a.txt', Ctx);
     Fail('expected a clean error for an include cycle, not a stack overflow');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -740,6 +752,7 @@ begin
     Env.RenderTemplate('a.txt', Ctx);
     Fail('expected a clean error for an extends cycle, not a stack overflow');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -753,6 +766,7 @@ begin
     Env.RenderTemplate('a.txt', Ctx);
     Fail('expected a clean error for an import cycle, not a stack overflow');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -805,6 +819,7 @@ begin
       '{% call(x) wrap() %}{{ x }}{% endcall %}');
     Fail('expected an error for a caller() call missing a required parameter');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;
@@ -888,6 +903,7 @@ begin
       '{% macro f(n) %}{% if n > 0 %}{{ f(n - 1) }}{% endif %}{% endmacro %}{{ f(200) }}');
     Fail('expected a clean error for macro recursion past the depth cap, not a stack overflow');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
   end;

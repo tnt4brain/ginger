@@ -285,6 +285,83 @@ begin
   end;
 end;
 
+// ADR-0034: self.blockname() -- always the block's final/most-derived
+// override (same chain super() walks, started at Index 0 instead of
+// wherever a super() call currently sits), lexically bound to whatever
+// template defines the self.blockname() reference (ground-truthed:
+// does not cross {% include %}; inside an imported macro resolves to
+// the macro's own defining module's blocks, not the call site's --
+// TGingerMacroCallable's new UsesSelf/SelfVal fields handle that; a
+// {% call %} body already gets the call site's own self for free via
+// TGingerCallerCallable's existing HideFramesAbove mechanism, ground-
+// truthed, no change needed there). A missing name falls through to
+// GingerEval.pas's existing generic "function calls are not supported
+// yet" error with zero extra code: GetAttr on Self (a plain gvDict)
+// finds no such key, GingerCallDictMethod doesn't recognize it either,
+// and the callee evaluates to Undefined, not gvCallable.
+type
+  TGingerSelfBlockCallable = class
+  private
+    BlockName: string;
+    Overrides: TGingerBlockOverrideArray;
+    Ctx: TGingerContext;
+    Lookup: TGingerTemplateLookup;
+    function Call(const Positional: TGingerValueArray;
+      const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+  end;
+
+function TGingerSelfBlockCallable.Call(const Positional: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  FullChain: TGingerTplNodeArrayArray;
+  Chain: TGingerSuperChain;
+begin
+  if (Length(Positional) > 0) or (Length(KwNames) > 0) then
+    raise EGingerEvalError.Create('Ginger: self.' + BlockName + '() does not take arguments');
+  // Counted against the same budget as macro/include/extends/import/
+  // recursive-for (ADR-0011/0014/0033) recursion: "{% block a %}{{ self.a() }}
+  // {% endblock %}" is a real unbounded-recursion hazard, ground-truthed
+  // (upstream raises a bare RecursionError there).
+  Ctx.PushLoad('self.' + BlockName + '()');
+  try
+    if not FindBlockOverride(Overrides, BlockName, FullChain) then
+      raise EGingerEvalError.Create('Ginger: self.' + BlockName + '() has no such block'); // defensive; Self is only ever built from known names
+    Chain := TGingerSuperChain.Create;
+    try
+      Chain.Chain := FullChain;
+      Chain.Index := 0;
+      Chain.Ctx := Ctx;
+      Chain.Lookup := Lookup;
+      Chain.Overrides := Overrides;
+      // Same wrap as super() (RenderSuperHook): GingerTextResult reads
+      // Ctx.Autoescape, the call site's live dynamic value -- NOT a
+      // BlockBaseline-pinned read. This is upstream parity, not a
+      // mechanism Ginger gets to choose freely: BlockReference.__call__
+      // reads context.eval_ctx.autoescape (the live, dynamic value),
+      // already noted in ADR-0024. Ground-truthed a case that
+      // discriminates this from a BlockBaseline-pinned wrap specifically
+      // on whether the wrap reads the call site's *live* dynamic field
+      // or the restored one *after* RenderCurrent's lexical pin is
+      // released (both are mutation-confirmed wrong, each a different
+      // way -- see ADR-0034's Decision/Tests sections): a macro,
+      // lexically written under one autoescape mode, calling self.a()
+      // while *dynamically* invoked from a differently-escaped call
+      // site really does double-escape upstream
+      // ('{% macro m() %}{{ self.a() }}{% endmacro %}{% block a %}
+      // {{ "<u>" }}{% endblock %}' under env autoescape=True, then
+      // '{% autoescape false %}{{ m() }}{% endautoescape %}' gives
+      // '&lt;u&gt;&amp;lt;u&amp;gt;') -- a BlockBaseline-pinned wrap
+      // would get this wrong (no double escape). Pinned by
+      // TestSelfBlockNameMacroCallDoubleEscapesLikeUpstream.
+      Result := GingerTextResult(Chain.RenderCurrent, Ctx);
+    finally
+      Chain.Free;
+    end;
+  finally
+    Ctx.PopLoad;
+  end;
+end;
+
 // A {% macro %}'s callable (ADR-0009): binding the arguments of one call,
 // Python-style (positional fill left to right, then keyword args fill by
 // name, then defaults -- evaluated at call time, in parameter order, inside
@@ -315,6 +392,16 @@ type
     // "loop", so whenever the macro's body references it at all, it is
     // always rebound to Undefined in the macro's own frame (ADR-0019).
     UsesLoop: Boolean;
+    // ADR-0034: same reasoning as UsesLoop above, one name over --
+    // self.blockname() is lexically bound to the macro's own defining
+    // module, not whatever happens to dynamically call the macro, so
+    // "self" must be captured at definition time and rebound inside
+    // the macro's own frame on every call, never left to leak in from
+    // the call site (ground-truthed: an imported macro's self.x() sees
+    // its own module's blocks even when called from a completely
+    // different template).
+    UsesSelf: Boolean;
+    SelfVal: TGingerValue;
     // ADR-0024: Ctx.LexicalAutoescape as it stood at the {% macro %}
     // tag itself, captured once at definition time -- swapped in only
     // for the duration of rendering Body (and evaluating ParamDefaults),
@@ -428,6 +515,8 @@ begin
       Ctx.SetVar('caller', CallerVal);
     if UsesLoop then
       Ctx.SetVar('loop', GingerUndefined);
+    if UsesSelf then
+      Ctx.SetVar('self', SelfVal);
 
     for I := 0 to High(ParamNames) do
       if not Bound[I] then
@@ -797,7 +886,8 @@ function ImportModuleNamespace(const ModuleName: string; Lookup: TGingerTemplate
 var
   ModuleCtx: TGingerContext;
   Taken: TGingerObjectArray;
-  I: Integer;
+  I, J: Integer;
+  Filtered: TGingerValue;
 begin
   if not Assigned(Lookup) then
     raise EGingerEvalError.Create(
@@ -824,13 +914,27 @@ begin
       ModuleCtx.TitlecaseWords := OwnerCtx.TitlecaseWords;
       ModuleCtx.PushFrame;
       GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
+      // ADR-0034: GingerRenderTemplate's own "self" binding lands in
+      // frame 0 too (the first-ever PushFrame above makes it the one
+      // DumpFrame(0) harvests) -- filtered back out here so it never
+      // shows up as a spurious "ns.self" on the imported namespace.
       Result := ModuleCtx.DumpFrame(0);
+      if Result.Kind = gvDict then
+      begin
+        Filtered := GingerEmptyDict;
+        for J := 0 to High(Result.DictKeys) do
+          if Result.DictKeys[J] <> 'self' then
+            Filtered := GingerDictSet(Filtered, Result.DictKeys[J], Result.DictVals[J]);
+        Result := Filtered;
+      end;
       Taken := ModuleCtx.TakeOwnedObjects(0);
       for I := 0 to High(Taken) do
       begin
         OwnerCtx.OwnObject(Taken[I]);
         if Taken[I] is TGingerMacroCallable then
-          TGingerMacroCallable(Taken[I]).Ctx := OwnerCtx;
+          TGingerMacroCallable(Taken[I]).Ctx := OwnerCtx
+        else if Taken[I] is TGingerSelfBlockCallable then
+          TGingerSelfBlockCallable(Taken[I]).Ctx := OwnerCtx;
       end;
     finally
       ModuleCtx.Free;
@@ -1235,6 +1339,8 @@ begin
       Macro.UsesKwargs := TplNodesReferenceName(Macro.Body, 'kwargs');
       Macro.UsesCaller := TplNodesReferenceName(Macro.Body, 'caller');
       Macro.UsesLoop := TplNodesReferenceName(Macro.Body, 'loop');
+      Macro.UsesSelf := TplNodesReferenceName(Macro.Body, 'self'); // ADR-0034
+      Macro.SelfVal := Ctx.GetVar('self');
       Macro.LexicalMode := Ctx.LexicalAutoescape; // ADR-0024
       Ctx.SetVar(TGingerTplMacro(Node).Name, GingerCallable(@Macro.Call));
     end
@@ -1295,6 +1401,29 @@ begin
   end;
 end;
 
+// ADR-0034: one TGingerSelfBlockCallable per finalized override name,
+// built fresh on every GingerRenderTemplate entry (not just the
+// outermost) -- ground-truthed: an {% include %}'d template gets its
+// own "self", seeing only its own blocks, never the includer's.
+function BuildSelfDict(const Overrides: TGingerBlockOverrideArray;
+  Lookup: TGingerTemplateLookup; Ctx: TGingerContext): TGingerValue;
+var
+  I: Integer;
+  Obj: TGingerSelfBlockCallable;
+begin
+  Result := GingerEmptyDict;
+  for I := 0 to High(Overrides) do
+  begin
+    Obj := TGingerSelfBlockCallable.Create;
+    Ctx.OwnObject(Obj);
+    Obj.BlockName := Overrides[I].Name;
+    Obj.Overrides := Overrides;
+    Obj.Lookup := Lookup;
+    Obj.Ctx := Ctx;
+    Result := GingerDictSet(Result, Overrides[I].Name, GingerCallable(@Obj.Call));
+  end;
+end;
+
 function GingerRenderTemplate(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
   Lookup: TGingerTemplateLookup): string;
 var
@@ -1305,6 +1434,7 @@ var
   SavedLexical: TGingerLexicalAutoescape;
   SavedBlockBaseline: Boolean;
   SavedAutoescapeEntry: Boolean;
+  SavedSelf: TGingerValue;
 begin
   // ADR-0024: OutermostBaseline is captured once, the first time this
   // Ctx enters GingerRenderTemplate at all (direct render, or the very
@@ -1345,6 +1475,15 @@ begin
     ResolvedNodes := ResolveExtendsChain(Nodes, Ctx, Lookup, Overrides, Preambles);
     Registered := nil;
     RegisterOwnBlocks(ResolvedNodes, Overrides, Registered);
+    // ADR-0034: "self" is (re)bound here, after Overrides is fully
+    // finalized, on *every* entry -- including an {% include %}/
+    // {% import %}'s own re-entry, not just the outermost one -- so
+    // each template sees only its own blocks. Saved/restored the same
+    // shape as SavedLexical/SavedAutoescapeEntry/SavedBlockBaseline
+    // above, so an include returns its includer's own "self" binding
+    // (if any) unchanged.
+    SavedSelf := Ctx.GetVar('self');
+    Ctx.SetVar('self', BuildSelfDict(Overrides, Lookup, Ctx));
     // Rendered only now, after Overrides is fully finalized (every
     // ancestor's block override merged in, and the base template's own
     // fallback links registered by RegisterOwnBlocks just above) -- see
@@ -1362,6 +1501,7 @@ begin
         Delete(Result, Length(Result), 1);
     end;
   finally
+    Ctx.SetVar('self', SavedSelf);
     Ctx.Autoescape := SavedAutoescapeEntry;
     Ctx.LexicalAutoescape := SavedLexical;
     Ctx.BlockBaseline := SavedBlockBaseline;

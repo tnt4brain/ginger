@@ -70,6 +70,23 @@ type
     // and an ordinary (non-recursive) for nested nearby must not pay for
     // a guard that only belongs on the actual loop(...) re-entry.
     procedure TestRecursiveForBeyondDepthCapRaisesCleanly;
+    procedure TestSuperWrapFollowsCallSiteAutoescape;
+    procedure TestSuperWrapFollowsCallSiteAutoescapeMirror;
+    procedure TestSelfBlockNameBasicSameTemplate;
+    procedure TestSelfBlockNameAcrossExtends;
+    procedure TestSelfBlockNameCrossBlockCall;
+    procedure TestSelfBlockNameWithSuper;
+    procedure TestSelfBlockNameMissingRaises;
+    procedure TestSelfBlockNameArgumentsRaise;
+    procedure TestSelfBlockNameRecursionCapRaisesCleanly;
+    procedure TestSelfBlockNameDoesNotCrossInclude;
+    procedure TestSelfBlockNameMacroSeesDefinitionSiteEvenInsideInclude;
+    procedure TestSelfBlockNameImportedMacroSeesOwnModule;
+    procedure TestSelfBlockNameCallerSeesCallSiteNotImportedMacro;
+    procedure TestSelfBlockNameWrapFollowsCallSiteAutoescape;
+    procedure TestSelfBlockNameWrapFollowsCallSiteAutoescapeMirror;
+    procedure TestSelfBlockNameMacroCallDoubleEscapesLikeUpstream;
+    procedure TestSelfBlockNameImportNamespaceDoesNotExposeSelf;
     procedure TestIfSimple;               // TestIfCondition.test_simple
     procedure TestIfElif;                 // TestIfCondition.test_elif
     procedure TestIfElse;                 // TestIfCondition.test_else
@@ -940,6 +957,259 @@ begin
   // super() is a real value flowing through normal evaluation, not a
   // text-substitution special case -- it composes with filters.
   AssertEquals('BASE', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSuperWrapFollowsCallSiteAutoescape;
+begin
+  // ADR-0034: super()/self.a()'s wrap reads Ctx.Autoescape (the call
+  // site's live, dynamic field), matching upstream's
+  // BlockReference.__call__ (ADR-0024). This particular shape does
+  // NOT by itself discriminate that from a BlockBaseline-pinned wrap:
+  // the call site is inside a nested {% autoescape false %}, so the
+  // output site never escapes regardless of the Safe flag either
+  // mechanism would produce. Its Mirror below (nested autoescape
+  // *true*, BlockBaseline False) does discriminate -- a pinned wrap
+  // would mark the result not-Safe and the true output site would
+  // re-escape it; see TestSelfBlockNameMacroCallDoubleEscapesLikeUpstream
+  // for a second, independent discriminator.
+  Ctx.Autoescape := True;
+  Dict.SetTemplate('base.txt', '{% block a %}<b>{{ "<u>" }}{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block a %}{% autoescape false %}{{ super() }}{% endautoescape %}{% endblock %}');
+  AssertEquals('<b>&lt;u&gt;', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSuperWrapFollowsCallSiteAutoescapeMirror;
+begin
+  Ctx.Autoescape := False;
+  Dict.SetTemplate('base.txt', '{% block a %}<b>{{ "<u>" }}{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block a %}{% autoescape true %}{{ super() }}{% endautoescape %}{% endblock %}');
+  AssertEquals('<b><u>', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameBasicSameTemplate;
+begin
+  AssertEquals('AA', RenderOf('{% block a %}A{% endblock %}{{ self.a() }}'));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameAcrossExtends;
+begin
+  // self.a() called from an *unoverridden, inherited* block (b) still
+  // resolves to the final, most-derived override of a, not base's own.
+  Dict.SetTemplate('base.txt',
+    '{% block a %}Base{% endblock %}{% block b %}B:{{ self.a() }}{% endblock %}');
+  Dict.SetTemplate('child.txt', '{% extends "base.txt" %}{% block a %}Child{% endblock %}');
+  AssertEquals('ChildB:Child', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameCrossBlockCall;
+begin
+  AssertEquals('AB-A',
+    RenderOf('{% block a %}A{% endblock %}{% block b %}B-{{ self.a() }}{% endblock %}'));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameWithSuper;
+begin
+  // self.a() (called from the unrelated block b) re-enters a's own
+  // final override from the top, same chain super() (called from
+  // inside a's own override) walks one link further out -- the two
+  // coexist without interfering with each other.
+  Dict.SetTemplate('base.txt', '{% block a %}Base{% endblock %}{% block b %}{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block a %}Child+{{ super() }}{% endblock %}' +
+    '{% block b %}B:{{ self.a() }}{% endblock %}');
+  AssertEquals('Child+BaseB:Child+Base', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameMissingRaises;
+begin
+  // Falls through to GingerEval.pas's existing generic "function calls
+  // are not supported yet" error with zero extra code (ground-truthed:
+  // upstream raises UndefinedError, "has no attribute"; Ginger has no
+  // raising-Undefined anywhere, so this just pins that it raises).
+  try
+    RenderOf('{% block a %}A{% endblock %}{{ self.nope() }}');
+    Fail('expected an error for self.nope() on a template with no block named nope');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameArgumentsRaise;
+begin
+  // Ground-truthed: self.a(1,2) and self.a(x=3) both raise upstream
+  // (BlockReference.__call__ takes no arguments at all).
+  try
+    RenderOf('{% block a %}A{% endblock %}{{ self.a(1) }}');
+    Fail('expected an error for self.a() called with a positional argument');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: EGingerEvalError do
+      ; // expected
+  end;
+  try
+    RenderOf('{% block a %}A{% endblock %}{{ self.a(x=3) }}');
+    Fail('expected an error for self.a() called with a keyword argument');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: EGingerEvalError do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameRecursionCapRaisesCleanly;
+begin
+  // Same depth cap (ADR-0011/0014) macro/recursive-for recursion
+  // already relies on -- ground-truthed against real Jinja that
+  // "{% block a %}{{ self.a() }}{% endblock %}" is a real, unbounded
+  // recursion hazard (a bare RecursionError there). The guard
+  // (Ctx.PushLoad/PopLoad around the self-callable's own re-entry)
+  // must stay in place -- not mutation-tested by removing it, since
+  // that would crash the test runner with a native stack overflow.
+  try
+    RenderOf('{% block a %}{{ self.a() }}{% endblock %}');
+    Fail('expected a clean error for self.a() recursion past the depth cap');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameDoesNotCrossInclude;
+begin
+  // Ground-truthed: an {% include %}'d template's own "self" sees
+  // only its own blocks, never the includer's -- self.a() inside
+  // included.txt (which defines no block named a) raises, exactly
+  // like TestSelfBlockNameMissingRaises above.
+  Dict.SetTemplate('includer.txt',
+    '{% block a %}INCLUDER-A{% endblock %}{% include "included.txt" %}');
+  Dict.SetTemplate('included.txt', '{{ self.a() }}');
+  try
+    Env.RenderTemplate('includer.txt', Ctx);
+    Fail('expected an error: included.txt has no block named a of its own');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameMacroSeesDefinitionSiteEvenInsideInclude;
+begin
+  // A same-template macro's self.a() is lexically bound to its own
+  // defining module's blocks (ADR-0034's UsesSelf/SelfVal capture),
+  // even when the macro is called from deep inside an {% include %}
+  // whose own, include-scoped "self" (see the test above) has nothing
+  // to do with it.
+  Dict.SetTemplate('macbase.txt',
+    '{% macro m() %}{{ self.a() }}{% endmacro %}{% block a %}MACBASE-A{% endblock %}');
+  Dict.SetTemplate('includer3.txt',
+    '{% import "macbase.txt" as mac %}{% block a %}INCLUDER3-A{% endblock %}{% include "middle.txt" %}');
+  Dict.SetTemplate('middle.txt', '{{ mac.m() }}');
+  AssertEquals('INCLUDER3-AMACBASE-A', Env.RenderTemplate('includer3.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameImportedMacroSeesOwnModule;
+begin
+  Dict.SetTemplate('macbase.txt',
+    '{% macro m() %}{{ self.a() }}{% endmacro %}{% block a %}MACBASE-A{% endblock %}');
+  Dict.SetTemplate('includer2.txt',
+    '{% import "macbase.txt" as mac %}{% block a %}INCLUDER2-A{% endblock %}{{ mac.m() }}');
+  AssertEquals('INCLUDER2-AMACBASE-A', Env.RenderTemplate('includer2.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameCallerSeesCallSiteNotImportedMacro;
+begin
+  // ADR-0034: no change needed to TGingerCallerCallable -- its
+  // existing HideFramesAbove(CallSiteDepth) mechanism (ADR-0014)
+  // already hides the invoked macro's own frame, where its UsesSelf
+  // binding lives, so the caller() body's self.a() falls straight
+  // through to the call site's own "self" instead. Ground-truthed:
+  // wrap()'s own self.modblock() still sees MOD's module, while the
+  // caller() body (written at the call site, in main) sees MAIN's.
+  Dict.SetTemplate('mod.txt',
+    '{% macro wrap() %}{{ self.modblock() }}-{{ caller() }}{% endmacro %}' +
+    '{% block modblock %}MODBLOCK{% endblock %}');
+  Dict.SetTemplate('main.txt',
+    '{% import "mod.txt" as mod %}{% block a %}MAIN-A{% endblock %}' +
+    '{% call mod.wrap() %}{{ self.a() }}{% endcall %}');
+  AssertEquals('MAIN-AMODBLOCK-MAIN-A', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameWrapFollowsCallSiteAutoescape;
+begin
+  // The self.a() mirror of TestSuperWrapFollowsCallSiteAutoescape --
+  // same GingerTextResult-based wrap, same mechanism, reused as-is
+  // (ADR-0034 needed no dedicated "wrap while still pinned" step the
+  // way ADR-0033's RenderForLevel did). Called from the *unrelated*
+  // block b, not from inside a's own override -- self.a() calling
+  // itself, from a, would be unbounded recursion (ground-truthed: a
+  // real RecursionError upstream), a different hazard already covered
+  // by TestSelfBlockNameRecursionCapRaisesCleanly above.
+  Ctx.Autoescape := True;
+  Dict.SetTemplate('base.txt', '{% block a %}<b>{{ "<u>" }}{% endblock %}{% block b %}{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block b %}{% autoescape false %}{{ self.a() }}{% endautoescape %}{% endblock %}');
+  AssertEquals('<b>&lt;u&gt;<b>&lt;u&gt;', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameWrapFollowsCallSiteAutoescapeMirror;
+begin
+  Ctx.Autoescape := False;
+  Dict.SetTemplate('base.txt', '{% block a %}<b>{{ "<u>" }}{% endblock %}{% block b %}{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block b %}{% autoescape true %}{{ self.a() }}{% endautoescape %}{% endblock %}');
+  AssertEquals('<b><u><b><u>', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameMacroCallDoubleEscapesLikeUpstream;
+begin
+  // The shape that tells GingerTextResult's dynamic-field wrap apart
+  // from BOTH wrong alternatives on an *observable difference in the
+  // number of escape passes*, not just which output region happens
+  // not to escape at all: m() is defined (LexicalMode captured) under
+  // Ctx.Autoescape := True, then called from inside
+  // {% autoescape false %}. self.a() inside m() renders block a's
+  // "<u>" per BlockBaseline (True) -- escaped once, to "&lt;u&gt;" --
+  // then GingerTextResult reads the call site's live dynamic field
+  // (False, since m() is called from inside the false region) and
+  // marks it NOT Safe; m()'s own {{ self.a() }} output site is pinned
+  // to m()'s LexicalMode (True), so it escapes the already-escaped
+  // text a second time. Ground-truthed: upstream really does
+  // double-escape here too (BlockReference.__call__ reads the live
+  // context.eval_ctx.autoescape, same mechanism). Mutation-confirmed
+  // against the full TTestGingerRender suite that this test (unlike
+  // its Mirror sibling above) is the one that catches reading
+  // Ctx.EffectiveAutoescape *after* RenderCurrent's lexical pin is
+  // released instead of GingerTextResult's live Ctx.Autoescape -- a
+  // BlockBaseline-pinned wrap fails both this test and the Mirror, and
+  // only those two, in the same full-suite run.
+  Ctx.Autoescape := True;
+  AssertEquals('&lt;u&gt;&amp;lt;u&amp;gt;',
+    RenderOf('{% macro m() %}{{ self.a() }}{% endmacro %}{% block a %}{{ "<u>" }}{% endblock %}' +
+             '{% autoescape false %}{{ m() }}{% endautoescape %}'));
+end;
+
+procedure TTestGingerRender.TestSelfBlockNameImportNamespaceDoesNotExposeSelf;
+begin
+  // ImportModuleNamespace filters the 'self' key GingerRenderTemplate's
+  // own entry binds into frame 0 (the same frame DumpFrame(0) harvests)
+  // out of the returned namespace. "ns.self is defined" alone wouldn't
+  // catch a missing filter here -- the finally block in
+  // GingerRenderTemplate rebinds 'self' back to whatever it was before
+  // (Undefined, for a fresh ModuleCtx) after DumpFrame(0) has already
+  // run, so a spurious key would still show up as Undefined either
+  // way. Iterating the namespace's own keys is what actually tells the
+  // two apart.
+  Dict.SetTemplate('macbase.txt',
+    '{% macro m() %}{{ self.a() }}{% endmacro %}{% block a %}MACBASE-A{% endblock %}');
+  Dict.SetTemplate('includer4.txt',
+    '{% import "macbase.txt" as mac %}{% for k in mac %}{{ k }},{% endfor %}');
+  AssertEquals('m,', Env.RenderTemplate('includer4.txt', Ctx));
 end;
 
 procedure TTestGingerRender.TestSuperRaisesWithNoParentBlock;

@@ -46,17 +46,17 @@ features:
      wrapping only `{{ loop(x.c) }}` → `'A&lt;li&gt;'`
 
    Both renders land on the *for-tag's own* site's answer for the
-   deeper `{{ x.t }}` (`'A&lt;li&gt;'` either way — the for-tag's own
-   site is `true` in one case and the nested nothing-wraps-anything-at-
-   depth-2 default in the other works out the same by coincidence of
-   the test values; the controlling fact is that in neither case does
-   the *call-site* wrapping change what the deeper body's own `{{ }}`
-   does). A naive "inherit whatever's live at the call site" model
-   would get the `false`-site/`true`-wrap case wrong (predicting
-   unescaped `'A<li>'`); it doesn't happen. The call site's wrapping
-   only ever affects the *returned text*, crossing back through
-   `{{ loop(x.c) }}`'s own output — ordinary, already-correct `{{ }}`
-   behavior, no new mechanism needed for that half.
+   deeper `{{ x.t }}` (`'A&lt;li&gt;'` either way): the call site's
+   nested `{% autoescape %}` never reaches into the recursive body's
+   own `{{ }}` statements, which stay pinned to the for-tag's lexical
+   position regardless. A naive "inherit whatever's live at the call
+   site" model would get the **`true`-site/`false`-wrap** case wrong
+   (predicting unescaped `'A<li>'` there, since that model would let
+   the nested `false` wrap suppress the inner `{{ x.t }}`'s own
+   escaping too); it doesn't happen, because the wrap only ever affects
+   the *returned text*, crossing back through `{{ loop(x.c) }}`'s own
+   output — ordinary, already-correct `{{ }}` behavior, no new
+   mechanism needed for that half.
 
    This is exactly the "definition site, not call site" pattern
    Ginger's macro/`caller()`/block bodies already use for `{{ }}`
@@ -147,9 +147,7 @@ second valid stop point).
   — that's purely a Ginger-side safety net, same budget as everything
   else sharing `PushLoad` — and scoping it to the actual re-entry only
   (not every level's render) keeps an ordinary for loop's existing
-  budget unchanged; a mutation check confirmed pushing on every level
-  instead would roughly double `TestMacroRecursionNearDepthCapThroughForWithFilterSucceeds`'s
-  effective chain length.
+  budget unchanged.
 - `RenderBody`'s own `TGingerTplFor` branch dispatches on `Recursive`:
   when `True`, it calls `RenderForLevel` once (`Depth0 = 0`, no
   `PushLoad`) and appends the result through the *same*

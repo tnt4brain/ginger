@@ -56,7 +56,7 @@ type
     procedure TestExtendsWithoutEnvironmentRaises;
     // ADR-0008: super() and nested block overrides.
     procedure TestExtendsBlockNestedInsideIf;
-    procedure TestExtendsDuplicateBlockNameInIfElseFirstWins;
+    procedure TestDuplicateBlockNameInIfElseRaises;
     procedure TestSuperCallsParentBlock;
     procedure TestSuperInMultiLevelChainResolvesToNextLink;
     procedure TestSuperComposesWithFilter;
@@ -367,17 +367,37 @@ begin
   AssertEquals('[Nested]', Env.RenderTemplate('child.txt', Ctx));
 end;
 
-procedure TTestGingerRender.TestExtendsDuplicateBlockNameInIfElseFirstWins;
+procedure TTestGingerRender.TestDuplicateBlockNameInIfElseRaises;
 begin
+  // Real Jinja raises "block 'name' defined twice" at compile time for
+  // any template with the same block name twice, including split
+  // across an if/else, since it never evaluates which branch would
+  // run -- ADR-0008 originally assumed the opposite ("first wins"),
+  // unchecked against upstream; corrected by ADR-0017.
   Dict.SetTemplate('base.txt', '[{% block body %}Default{% endblock %}]');
-  // The child's own if/else is never evaluated for picking a block
-  // override -- the first occurrence found by the parser's tree walk
-  // (the "if" branch, before "else") wins (ADR-0008).
   Dict.SetTemplate('child.txt',
     '{% extends "base.txt" %}' +
     '{% if false %}{% block body %}FromIf{% endblock %}' +
     '{% else %}{% block body %}FromElse{% endblock %}{% endif %}');
-  AssertEquals('[FromIf]', Env.RenderTemplate('child.txt', Ctx));
+  try
+    Env.RenderTemplate('child.txt', Ctx);
+    Fail('expected a "block defined twice" error for the child''s own duplicate');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+
+  // Same check applies to a standalone template that never extends
+  // anything -- this is the case ADR-0014's RegisterOwnBlocks actually
+  // got wrong: without this check, it would silently always render
+  // "A" here regardless of which branch's condition is true.
+  try
+    RenderOf('{% if false %}{% block x %}A{% endblock %}{% else %}{% block x %}B{% endblock %}{% endif %}');
+    Fail('expected a "block defined twice" error for the standalone duplicate');
+  except
+    on E: Exception do
+      ; // expected
+  end;
 end;
 
 procedure TTestGingerRender.TestSuperCallsParentBlock;

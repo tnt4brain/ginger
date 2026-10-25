@@ -747,6 +747,60 @@ begin
   Result := Node;
 end;
 
+// Real Jinja raises "block 'name' defined twice" at compile time
+// whenever the same block name appears more than once anywhere in one
+// template's own tree -- including nested inside if/for/with/set's
+// block form and inside another block's own body -- without ever
+// evaluating which branch would actually run at render time (verified
+// against jinja2/compiler.py's visit_Template, which walks
+// node.find_all(nodes.Block) unconditionally). ADR-0008 assumed
+// "first occurrence wins" instead, without checking upstream, and
+// that assumption masked a real bug once ADR-0014 added
+// RegisterOwnBlocks: a *standalone*, non-extending template with a
+// duplicate name split across an if/else used to silently always
+// render whichever branch's body text came first, regardless of
+// which branch the condition actually picked (ADR-0017).
+procedure CheckNoDuplicateBlockNames(const Nodes: TGingerTplNodeArray);
+var
+  Seen: array of string;
+
+  procedure Walk(const Ns: TGingerTplNodeArray);
+  var
+    I, J: Integer;
+  begin
+    for I := 0 to High(Ns) do
+    begin
+      if Ns[I] is TGingerTplBlock then
+      begin
+        for J := 0 to High(Seen) do
+          if Seen[J] = TGingerTplBlock(Ns[I]).BlockName then
+            raise EGingerTemplateParseError.Create(
+              'Ginger: block ''' + TGingerTplBlock(Ns[I]).BlockName + ''' defined twice');
+        SetLength(Seen, Length(Seen) + 1);
+        Seen[High(Seen)] := TGingerTplBlock(Ns[I]).BlockName;
+        Walk(TGingerTplBlock(Ns[I]).Body);
+      end
+      else if Ns[I] is TGingerTplIf then
+      begin
+        for J := 0 to High(TGingerTplIf(Ns[I]).Branches) do
+          Walk(TGingerTplIf(Ns[I]).Branches[J].Body);
+      end
+      else if Ns[I] is TGingerTplFor then
+      begin
+        Walk(TGingerTplFor(Ns[I]).Body);
+        Walk(TGingerTplFor(Ns[I]).ElseBody);
+      end
+      else if Ns[I] is TGingerTplWith then
+        Walk(TGingerTplWith(Ns[I]).Body)
+      else if Ns[I] is TGingerTplSet then
+        Walk(TGingerTplSet(Ns[I]).Body);
+    end;
+  end;
+
+begin
+  Walk(Nodes);
+end;
+
 // Recursively finds every {% block %} in Nodes -- including ones nested
 // inside {% if %}/{% for %}/{% with %}/{% set %}'s block form, and
 // inside another {% block %}'s own body (ADR-0012) -- and moves each
@@ -824,6 +878,7 @@ begin
     Node.ParentExpr := GingerParseExpr(RestAfterFirstWord(Cur.Value));
     Advance;
     Rest := ParseBody([], StopKW);
+    CheckNoDuplicateBlockNames(Rest);
     // Anything other than a {% block %} -- found anywhere, including
     // nested inside if/for -- produces no output once a template extends
     // something (ADR-0007/0008), so the whole tree is freed once every
@@ -831,6 +886,7 @@ begin
     CollectBlocks(Rest, Node);
     FreeTplNodes(Rest);
   except
+    FreeTplNodes(Rest);
     Node.Free;
     raise;
   end;
@@ -847,7 +903,15 @@ begin
     if (P.Cur.Kind = tkStatement) and (FirstWord(P.Cur.Value) = 'extends') then
       Result := [P.ParseExtends]
     else
+    begin
       Result := P.ParseBody([], StopKW);
+      try
+        CheckNoDuplicateBlockNames(Result);
+      except
+        FreeTplNodes(Result);
+        raise;
+      end;
+    end;
   finally
     P.Free;
   end;

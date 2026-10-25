@@ -69,6 +69,18 @@ to the values recorded before the test began. A final render of
 actual leak the bookkeeping assertions stand in for: had the `for`
 case's frame stayed stranded, `i` would still resolve to `1`.
 
+Separately, `TestMacroRecursionNearDepthCapThroughForWithFilterSucceeds`
+(added after this ADR was first accepted) closes a related gap in the
+*existing* depth-cap coverage, not a new bug: the pre-existing
+`TestMacroRecursionWellUnderDepthCapSucceeds` only proves ~10 levels
+fit on the light if/output/call path, but a real FPC stack overflow
+from deep recursion crashes the process rather than raising an
+exception - so the cap needs to fire before the native stack runs out
+even when each recursive level is heavier (a `for`, a `with`, and a
+filter call on top of the macro call itself). The new test recurses to
+99 levels (`MaxLoadDepth - 1`) through exactly that heavier shape and
+asserts the full expected output, succeeding cleanly.
+
 ## Consequences
 A `TGingerContext` can now be reused across multiple renders,
 including ones that raise, without accumulating stale frames or a

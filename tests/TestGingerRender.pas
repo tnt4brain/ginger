@@ -104,6 +104,7 @@ type
     procedure TestCallerAcceptsKeywordArguments;
     procedure TestMacroRecursionBeyondDepthCapRaisesCleanly;
     procedure TestMacroRecursionWellUnderDepthCapSucceeds;
+    procedure TestMacroRecursionNearDepthCapThroughForWithFilterSucceeds;
     // Ported directly from Jinja's tests/test_core_tags.py /
     // test_inheritance.py (TestMacros/TestInheritance), as parity
     // checks against our ADR-0010..0014 implementation.
@@ -818,6 +819,30 @@ procedure TTestGingerRender.TestMacroRecursionWellUnderDepthCapSucceeds;
 begin
   AssertEquals('10987654321', RenderOf(
     '{% macro f(n) %}{% if n > 0 %}{{ n }}{{ f(n - 1) }}{% endif %}{% endmacro %}{{ f(10) }}'));
+end;
+
+procedure TTestGingerRender.TestMacroRecursionNearDepthCapThroughForWithFilterSucceeds;
+var
+  Expected: string;
+  N: Integer;
+begin
+  // TestMacroRecursionWellUnderDepthCapSucceeds only proves ~10 levels
+  // fit on the light if/output/call path. A real FPC stack overflow
+  // from deep recursion crashes the process -- it does not raise an
+  // exception -- so the depth cap (ADR-0011/0014) actually needs to
+  // fire *before* the native stack runs out even when each recursive
+  // level is heavier: going through a "for", a "with", and a filter
+  // call, not just a bare macro call. 99 levels (MaxLoadDepth - 1)
+  // succeeding here is the real regression guard; the companion
+  // "beyond the cap" test already confirms 200 levels raises cleanly
+  // rather than crashing.
+  Expected := '';
+  for N := 99 downto 1 do
+    Expected := Expected + IntToStr(N);
+  AssertEquals(Expected, RenderOf(
+    '{% macro f(n) %}{% if n > 0 %}' +
+    '{% for i in [1] %}{% with x = n %}{{ x }}{{ f(n - 1)|upper }}{% endwith %}{% endfor %}' +
+    '{% endif %}{% endmacro %}{{ f(99) }}'));
 end;
 
 procedure TTestGingerRender.TestUpstreamThreeLevelSuperChain;

@@ -245,6 +245,16 @@ type
     procedure TestUtf8OverlongEncodingDoesNotBypassEscaping;
     procedure TestUtf8NonAsciiTemplateSourceLiteralIsCodepointAware;
     procedure TestIndexingPreservesSafeLikeLast;
+    // ADR-0029: |title/|capitalize filters.
+    procedure TestCapitalizeUppersFirstCharLowersRest;
+    procedure TestTitleUppersFirstCharOfEachWord;
+    procedure TestTitleSplitsOnHyphenAndBracketDelimiters;
+    procedure TestCapitalizeUsesTrueTitlecaseForDigraph;
+    procedure TestTitleUsesPlainUppercaseForDigraphNotTitlecase;
+    procedure TestCapitalizePreservesSafeButTitleDropsIt;
+    procedure TestCapitalizeAppliesLocaleToFirstChar;
+    procedure TestCapitalizeOnEmptyStringReturnsEmpty;
+    procedure TestTitleDoesNotTreatNonAsciiSpaceAsADelimiter;
   end;
 
 implementation
@@ -2427,6 +2437,104 @@ begin
   AssertEquals('&lt;', RenderOf('{{ "<b>"[0] }}'));
   AssertEquals('>', RenderOf('{{ ("<b>"|safe)[-1] }}'));
   AssertEquals('&gt;', RenderOf('{{ "<b>"[-1] }}'));
+end;
+
+procedure TTestGingerRender.TestCapitalizeUppersFirstCharLowersRest;
+begin
+  // Ground-truthed against real Jinja's str.capitalize() semantics:
+  // only the very first character of the whole string changes case;
+  // a non-letter first character (space) is a no-op, same as upstream.
+  AssertEquals('Hello world', RenderOf('{{ "HELLO WORLD"|capitalize }}'));
+  AssertEquals('  spaced', RenderOf('{{ "  SPACED"|capitalize }}'));
+end;
+
+procedure TTestGingerRender.TestTitleUppersFirstCharOfEachWord;
+begin
+  AssertEquals('Hello World', RenderOf('{{ "hello world"|title }}'));
+  AssertEquals('All Caps Here', RenderOf('{{ "ALL CAPS here"|title }}'));
+end;
+
+procedure TTestGingerRender.TestTitleSplitsOnHyphenAndBracketDelimiters;
+begin
+  // Ground-truthed against real Jinja: |title splits on runs of
+  // '-'/whitespace/'('/'{'/'['/'<' (upstream's _word_beginning_split_re),
+  // not just whitespace -- "foo-bar" title-cases both halves, and an
+  // apostrophe is NOT a delimiter ("don't" stays one word).
+  AssertEquals('Foo-Bar', RenderOf('{{ "foo-bar"|title }}'));
+  AssertEquals('Don''t Stop', RenderOf('{{ "don''t stop"|title }}'));
+  // '(', '{', '[' are also delimiters, which splits "a[b](c{d" into
+  // one-letter-plus-punctuation tokens -- surprising but real upstream
+  // behavior, reproduced exactly rather than "fixed" to look sensible.
+  // ('<' is a delimiter too, exercised by TestCapitalizePreservesSafeButTitleDropsIt's
+  // "<b>hello world</b>" input, not here.)
+  AssertEquals('A[B](C{D', RenderOf('{{ "a[b](c{d"|title }}'));
+end;
+
+procedure TTestGingerRender.TestCapitalizeUsesTrueTitlecaseForDigraph;
+begin
+  // The Serbian/Croatian "remember that" item from ADR-0027, finally
+  // closed: the precomposed lowercase 'lj' digraph (U+01C9) capitalizes
+  // to the true titlecase form 'Lj' (U+01C8, first-component-capital
+  // only), not the all-caps 'LJ' (U+01C7) -- ground-truthed against
+  // real Python's str.capitalize(), which uses Unicode's titlecase
+  // mapping for the first character specifically, not plain upper().
+  Ctx.SetVar('x', GingerStr(#$C7#$89 + 'ubav')); // lj + "ubav"
+  AssertEquals(#$C7#$88 + 'ubav', RenderOf('{{ x|capitalize }}')); // Lj + "ubav"
+end;
+
+procedure TTestGingerRender.TestTitleUsesPlainUppercaseForDigraphNotTitlecase;
+begin
+  // The flip side, also ground-truthed: upstream's |title filter (unlike
+  // |capitalize) genuinely uses item[0].upper(), not a true titlecase
+  // mapping, per word -- so |title on the same digraph gives the
+  // all-caps form 'LJ' (U+01C7), not 'Lj'. A real upstream quirk/asymmetry
+  // between the two filters, reproduced here rather than "fixed".
+  Ctx.SetVar('x', GingerStr(#$C7#$89 + 'ubav')); // lj + "ubav"
+  AssertEquals(#$C7#$87 + 'ubav', RenderOf('{{ x|title }}')); // LJ + "ubav"
+end;
+
+procedure TTestGingerRender.TestCapitalizePreservesSafeButTitleDropsIt;
+begin
+  // Ground-truthed against real Jinja under autoescape: |capitalize
+  // preserves Safe (Markup.capitalize() wraps its result back in
+  // Markup), |title does not (its word-splitting regex always returns
+  // plain str pieces, even for Markup input) -- the two filters
+  // genuinely disagree on this, same asymmetry class as ADR-0022's
+  // first/last finding.
+  Ctx.Autoescape := True;
+  AssertEquals('<b>hello world</b>',
+    RenderOf('{{ ("<b>hello world</b>"|safe)|capitalize }}'));
+  AssertEquals('&lt;B&gt;hello World&lt;/b&gt;',
+    RenderOf('{{ ("<b>hello world</b>"|safe)|title }}'));
+end;
+
+procedure TTestGingerRender.TestCapitalizeAppliesLocaleToFirstChar;
+begin
+  // Ginger-only extension beyond upstream (which has no locale
+  // parameter for |capitalize at all) -- consistent with ADR-0027
+  // threading Ctx.Locale through |upper/|lower: the first character's
+  // case mapping honors the Turkish exception too.
+  Ctx.Locale := 'tr';
+  AssertEquals(#$C4#$B0 + 'stanbul', RenderOf('{{ "istanbul"|capitalize }}')); // İstanbul
+end;
+
+procedure TTestGingerRender.TestCapitalizeOnEmptyStringReturnsEmpty;
+begin
+  AssertEquals('', RenderOf('{{ ""|capitalize }}'));
+  AssertEquals('', RenderOf('{{ ""|title }}'));
+end;
+
+procedure TTestGingerRender.TestTitleDoesNotTreatNonAsciiSpaceAsADelimiter;
+begin
+  // Documented limitation (ADR-0029 Consequences): upstream's \s treats
+  // U+00A0 (non-breaking space) as a word boundary -- ground-truthed,
+  // real Jinja renders "hello world"|title as "Hello World".
+  // Ginger's byte-level delimiter scan only sees ASCII bytes, so the
+  // NBSP's UTF-8 continuation byte never matches IsTitleDelimByte and
+  // the whole "hello<NBSP>world" is one token -- pinning the *current*
+  // (non-upstream-matching) output, not the eventually-correct one.
+  Ctx.SetVar('x', GingerStr('hello' + #$C2#$A0 + 'world'));
+  AssertEquals('Hello' + #$C2#$A0 + 'world', RenderOf('{{ x|title }}'));
 end;
 
 initialization

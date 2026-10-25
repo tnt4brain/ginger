@@ -44,6 +44,34 @@ function UnicodeStringToUtf8(const W: UnicodeString): string;
 function Utf8UpperCase(const S: string; const Locale: string = ''): string;
 function Utf8LowerCase(const S: string; const Locale: string = ''): string;
 
+// ADR-0029: |capitalize's first-character case mapping. Matches
+// upstream's str.capitalize() exactly, including the one place it
+// genuinely differs from plain uppercasing: the true Unicode titlecase
+// mapping for the handful of codepoints where it's distinct from
+// uppercase (ground-truthed against real Python -- see the ADR for
+// why this needed checking rather than assuming .upper() and .title()
+// agree). Rest of S is lowercased. Locale is a further Ginger-only
+// extension beyond upstream (which has no locale parameter for this
+// filter at all), threaded through for the same reason ADR-0027 added
+// it to Utf8UpperCase/Utf8LowerCase.
+function Utf8Capitalize(const S: string; const Locale: string = ''): string;
+
+// ADR-0029: |title's per-word case mapping. Matches upstream's
+// do_title's _word_beginning_split_re as closely as a byte-level scan
+// allows: runs of '-', the ASCII whitespace/control bytes
+// IsTitleDelimByte checks, '(', '{', '[', '<'. Python's own \s also
+// matches several non-ASCII space codepoints (NBSP U+00A0 among them)
+// that this byte-level scan cannot see without decoding every
+// codepoint -- a documented limitation, see ADR-0029's Consequences.
+// For every token (including delimiter tokens, a no-op
+// since they're never letters) uppercases its first codepoint and
+// lowercases the rest -- plain uppercase, NOT the titlecase override
+// Utf8Capitalize uses, since that's genuinely what upstream's
+// item[0].upper() does (confirmed against real Jinja: |title on a
+// precomposed digraph gives the full-caps form, not the titlecase
+// form -- a real upstream quirk, reproduced here rather than "fixed").
+function Utf8Title(const S: string; const Locale: string = ''): string;
+
 implementation
 
 uses
@@ -479,6 +507,98 @@ end;
 function Utf8LowerCase(const S: string; const Locale: string): string;
 begin
   Result := Utf8MapCase(S, @UnicodeToLower, False, NormalizeLocale(Locale));
+end;
+
+{ ADR-0029: true Unicode titlecase for the handful of codepoints where
+  it genuinely differs from plain uppercase -- the Latin digraphs used
+  in Serbian/Croatian (and Czech/Slovak dz) orthography, each a triple
+  of (all-caps, titlecase, lowercase) codepoints sharing one titlecase
+  form (confirmed against UnicodeData.txt's own title-mapping field,
+  not assumed). Returns 0 ("no override, use plain uppercase") for
+  everything else, which is every other codepoint Unicode defines,
+  including the ~30 Greek "prosgegrammeni" letters where titlecase
+  also differs from uppercase -- deliberately not covered, same
+  "practical core, not the full property" choice ADR-0027 already made
+  for Lithuanian's Soft_Dotted, since no European language in practice
+  needs those. }
+function GetTitlecaseOverride(Cp: Cardinal): Cardinal;
+begin
+  case Cp of
+    $01C4, $01C5, $01C6: Result := $01C5; // DŽ / Dž / dž
+    $01C7, $01C8, $01C9: Result := $01C8; // LJ / Lj / lj
+    $01CA, $01CB, $01CC: Result := $01CB; // NJ / Nj / nj
+    $01F1, $01F2, $01F3: Result := $01F2; // DZ / Dz / dz
+  else
+    Result := 0;
+  end;
+end;
+
+function Utf8Capitalize(const S: string; const Locale: string): string;
+var
+  CharLen: Integer;
+  FirstCp, TitleCp: Cardinal;
+  FirstPart, RestPart: string;
+begin
+  if S = '' then
+  begin
+    Result := '';
+    Exit;
+  end;
+  FirstCp := DecodeCodepoint(S, 1, CharLen);
+  TitleCp := GetTitlecaseOverride(FirstCp);
+  RestPart := Copy(S, CharLen + 1, Length(S) - CharLen);
+  if TitleCp <> 0 then
+  begin
+    FirstPart := '';
+    AppendUtf8Codepoint(FirstPart, TitleCp);
+  end
+  else
+    FirstPart := Utf8UpperCase(Copy(S, 1, CharLen), Locale);
+  Result := FirstPart + Utf8LowerCase(RestPart, Locale);
+end;
+
+{ Python's \s (what upstream's _word_beginning_split_re actually
+  matches, confirmed by enumerating it directly rather than assumed
+  equal to Unicode's White_Space property) includes the ASCII
+  information-separator controls $1C-$1F, not just the common
+  whitespace bytes -- included here since they're free to check at the
+  byte level. Non-ASCII members of that same \s set (NBSP U+00A0, the
+  U+2000-U+200A/U+2028/U+2029/U+202F/U+205F space separators) are NOT
+  covered: see Utf8Title's own doc comment and ADR-0029's Consequences
+  for why this is a documented limitation rather than fixed here. }
+function IsTitleDelimByte(B: Byte): Boolean;
+begin
+  Result := (B = Ord('-')) or (B = Ord(' ')) or (B = 9) or (B = 10) or
+    (B = 11) or (B = 12) or (B = 13) or (B in [$1C, $1D, $1E, $1F]) or
+    (B = Ord('(')) or (B = Ord('{')) or (B = Ord('[')) or (B = Ord('<'));
+end;
+
+function Utf8Title(const S: string; const Locale: string): string;
+var
+  Len, I, Start, CharLen: Integer;
+  InDelim: Boolean;
+  Token, FirstPart, RestPart: string;
+begin
+  Result := '';
+  Len := Length(S);
+  I := 1;
+  while I <= Len do
+  begin
+    Start := I;
+    InDelim := IsTitleDelimByte(Byte(S[I]));
+    while (I <= Len) and (IsTitleDelimByte(Byte(S[I])) = InDelim) do
+      Inc(I);
+    Token := Copy(S, Start, I - Start);
+    // Every token's first codepoint uppercases, the rest lowercases --
+    // including delimiter tokens, a no-op there since '-'/' '/'('/etc.
+    // have no case. Plain uppercase, not Utf8Capitalize's titlecase
+    // override: upstream's do_title genuinely uses item[0].upper(), not
+    // str.title(), per word (see this function's own doc comment).
+    DecodeOne(Token, 1, CharLen);
+    RestPart := Copy(Token, CharLen + 1, Length(Token) - CharLen);
+    FirstPart := Utf8UpperCase(Copy(Token, 1, CharLen), Locale);
+    Result := Result + FirstPart + Utf8LowerCase(RestPart, Locale);
+  end;
 end;
 
 end.

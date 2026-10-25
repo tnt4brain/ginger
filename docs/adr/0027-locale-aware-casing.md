@@ -1,7 +1,10 @@
 # ADR-0027: `Ctx.Locale` adds Turkish/Azeri and Lithuanian casing exceptions
 
 ## Status
-Accepted (2026-10-25)
+Accepted (2026-10-25). Absorbed the former ADR-0028 (Lithuanian, split
+out at first, then merged back in here once it turned out the two
+always get read/cited together) -- ADR-0028 no longer exists as a
+file; that number is retired, not reused.
 
 ## Context
 ADR-0026 confirmed that Ginger's `|upper`/`|lower` match real Jinja's

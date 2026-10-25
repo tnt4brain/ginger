@@ -153,6 +153,34 @@ begin
     Result := GingerStr(Utf8LowerCase(GingerToDisplayString(Value), Locale));
 end;
 
+// ADR-0029: mirrors upstream's str.capitalize() exactly, including
+// Markup.capitalize() wrapping its result back in Markup -- Safe is
+// preserved, ground-truthed against a real Jinja render under
+// autoescape (unlike FilterTitle below, which drops it). Locale is a
+// Ginger-only extension beyond upstream, same reasoning as
+// FilterUpper/FilterLower above.
+function FilterCapitalize(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string): TGingerValue;
+begin
+  if (Value.Kind = gvString) and Value.Safe then
+    Result := GingerSafeStr(Utf8Capitalize(Value.StrVal, Locale))
+  else
+    Result := GingerStr(Utf8Capitalize(GingerToDisplayString(Value), Locale));
+end;
+
+// ADR-0029: mirrors upstream's do_title exactly, including dropping
+// Safe unconditionally -- upstream's own word-splitting regex returns
+// plain str pieces even for Markup input, so Safe never survives the
+// round trip regardless of the input, ground-truthed against a real
+// Jinja render under autoescape.
+function FilterTitle(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string): TGingerValue;
+begin
+  Result := GingerStr(Utf8Title(GingerToDisplayString(Value), Locale));
+end;
+
 function FilterDefault(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
@@ -379,6 +407,8 @@ begin
   BuiltinsRegistered := True;
   GingerRegisterEvalCtxFilter('upper', @FilterUpper);
   GingerRegisterEvalCtxFilter('lower', @FilterLower);
+  GingerRegisterEvalCtxFilter('capitalize', @FilterCapitalize);
+  GingerRegisterEvalCtxFilter('title', @FilterTitle);
   GingerRegisterFilter('default', @FilterDefault);
   GingerRegisterFilter('d', @FilterDefault);
   GingerRegisterFilter('length', @FilterLength);

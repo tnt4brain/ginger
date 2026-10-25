@@ -73,6 +73,18 @@ end;
 function RenderBody(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
   Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray): string; forward;
 
+// ADR-0021/0020: wraps a text producer's (macro/caller()/super()/
+// block-form {% set %}) rendered body as a value -- Safe when Ctx has
+// autoescape on, since this is template-authored markup, not a raw
+// user value that still needs escaping once it reaches {{ output }}.
+function GingerTextResult(const S: string; Ctx: TGingerContext): TGingerValue;
+begin
+  if Ctx.Autoescape then
+    Result := GingerSafeStr(S)
+  else
+    Result := GingerStr(S);
+end;
+
 // Registers the resolved (final, non-extends) template's own block
 // bodies -- including ones nested inside another block, inside
 // if/for/with/set -- as the LAST link of each name's override chain,
@@ -173,7 +185,7 @@ begin
     Next.Ctx := Ctx;
     Next.Lookup := Lookup;
     Next.Overrides := Overrides;
-    Result := GingerStr(Next.RenderCurrent);
+    Result := GingerTextResult(Next.RenderCurrent, Ctx);
   finally
     Next.Free;
   end;
@@ -322,7 +334,7 @@ begin
           raise EGingerEvalError.Create('Ginger: missing required argument "' + ParamNames[I] + '"');
         Ctx.SetVar(ParamNames[I], GingerEvalExpr(ParamDefaults[I], Ctx));
       end;
-    Result := GingerStr(RenderBody(Body, Ctx, Lookup, Overrides));
+    Result := GingerTextResult(RenderBody(Body, Ctx, Lookup, Overrides), Ctx);
   finally
     Ctx.PopFrame;
   end;
@@ -461,7 +473,7 @@ begin
             raise EGingerEvalError.Create('Ginger: missing required argument "' + ParamNames[I] + '" to caller()');
           Ctx.SetVar(ParamNames[I], GingerEvalExpr(ParamDefaults[I], Ctx));
         end;
-      Result := GingerStr(RenderBody(Body, Ctx, Lookup, Overrides));
+      Result := GingerTextResult(RenderBody(Body, Ctx, Lookup, Overrides), Ctx);
     finally
       Ctx.PopFrame;
     end;
@@ -507,6 +519,7 @@ begin
     ModuleCtx := TGingerContext.Create;
     try
       ModuleCtx.CopyLoadChainFrom(OwnerCtx);
+      ModuleCtx.Autoescape := OwnerCtx.Autoescape;
       ModuleCtx.PushFrame;
       GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
       Result := ModuleCtx.DumpFrame(0);
@@ -608,7 +621,7 @@ var
   I, J: Integer;
   Node: TGingerTplNode;
   Items: TGingerValueArray;
-  IterVal, NameVal, ModuleDict, ImportedVal: TGingerValue;
+  IterVal, NameVal, ModuleDict, ImportedVal, OutVal: TGingerValue;
   OverrideBodies, FullChain: TGingerTplNodeArrayArray;
   SuperChain: TGingerSuperChain;
   Macro: TGingerMacroCallable;
@@ -631,7 +644,16 @@ begin
     if Node is TGingerTplText then
       Result := Result + TGingerTplText(Node).Text
     else if Node is TGingerTplOutput then
-      Result := Result + GingerToDisplayString(GingerEvalExpr(TGingerTplOutput(Node).Expr, Ctx))
+    begin
+      OutVal := GingerEvalExpr(TGingerTplOutput(Node).Expr, Ctx);
+      // ADR-0021: the one place autoescape actually escapes -- not
+      // {% call %}/{% include %}/block concatenation, which append text
+      // that's already fully rendered.
+      if Ctx.Autoescape and not ((OutVal.Kind = gvString) and OutVal.Safe) then
+        Result := Result + GingerEscapeHtml(GingerToDisplayString(OutVal)).StrVal
+      else
+        Result := Result + GingerToDisplayString(OutVal);
+    end
     else if Node is TGingerTplIf then
     begin
       for J := 0 to High(TGingerTplIf(Node).Branches) do
@@ -732,7 +754,7 @@ begin
           GingerEvalExpr(TGingerTplSet(Node).Expr, Ctx))
       else
         Ctx.SetVar(TGingerTplSet(Node).VarName,
-          GingerStr(RenderBody(TGingerTplSet(Node).Body, Ctx, Lookup, Overrides)));
+          GingerTextResult(RenderBody(TGingerTplSet(Node).Body, Ctx, Lookup, Overrides), Ctx));
     end
     else if Node is TGingerTplWith then
     begin

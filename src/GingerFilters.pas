@@ -114,6 +114,27 @@ begin
     Result := Value;
 end;
 
+// ADR-0021: marks Value trusted as-is -- {{ output }} under autoescape
+// will not HTML-escape it a second time.
+function FilterSafe(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := GingerSafeStr(GingerToDisplayString(Value));
+end;
+
+// ADR-0021: HTML-escapes Value explicitly, e.g. inside an expression
+// where autoescape alone wouldn't reach it. Idempotent on an already-
+// Safe string (matching markupsafe's own Markup.escape), so
+// {{ x|e|e }} never double-escapes.
+function FilterEscape(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  if (Value.Kind = gvString) and Value.Safe then
+    Result := Value
+  else
+    Result := GingerEscapeHtml(GingerToDisplayString(Value));
+end;
+
 function FilterLength(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
@@ -211,6 +232,9 @@ begin
   GingerRegisterFilter('first', @FilterFirst);
   GingerRegisterFilter('last', @FilterLast);
   GingerRegisterFilter('join', @FilterJoin);
+  GingerRegisterFilter('safe', @FilterSafe);
+  GingerRegisterFilter('escape', @FilterEscape);
+  GingerRegisterFilter('e', @FilterEscape);
 
   GingerRegisterTest('defined', @TestDefined);
   GingerRegisterTest('undefined', @TestUndefined);

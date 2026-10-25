@@ -31,6 +31,13 @@ type
     // TGingerCallableFunc(CallableVal) / TMethod(SomeCallableFunc) to use it
     // as what it actually is.
     CallableVal: TMethod;
+    // ADR-0021: true only for a gvString already HTML-escaped (or
+    // explicitly marked trusted via the "safe" filter) -- autoescape's
+    // {{ output }} site skips escaping it a second time. Meaningless
+    // for every other Kind; always False unless a constructor sets it,
+    // since every TGingerValue-returning function here starts from
+    // Default(TGingerValue).
+    Safe: Boolean;
   end;
 
   TGingerValueArray = array of TGingerValue;
@@ -55,6 +62,14 @@ function GingerStr(const V: string): TGingerValue;
 function GingerList(const Items: TGingerValueArray): TGingerValue;
 function GingerEmptyDict: TGingerValue;
 function GingerCallable(V: TGingerCallableFunc): TGingerValue;
+// A string already safe to emit as-is under autoescape -- either
+// pre-escaped HTML, or explicitly trusted via the "safe" filter.
+function GingerSafeStr(const V: string): TGingerValue;
+// Escapes &, <, >, ' and " in that order (matching Python markupsafe's
+// own _escape_inner exactly -- & first, so the entities it introduces
+// for the other four characters are never themselves re-escaped), and
+// returns the result already marked Safe.
+function GingerEscapeHtml(const V: string): TGingerValue;
 
 function GingerIsTruthy(const V: TGingerValue): Boolean;
 // Python str()-style rendering, used both for {{ output }} and for the
@@ -108,6 +123,27 @@ begin
   Result := Default(TGingerValue);
   Result.Kind := gvString;
   Result.StrVal := V;
+end;
+
+function GingerSafeStr(const V: string): TGingerValue;
+begin
+  Result := Default(TGingerValue);
+  Result.Kind := gvString;
+  Result.StrVal := V;
+  Result.Safe := True;
+end;
+
+function GingerEscapeHtml(const V: string): TGingerValue;
+var
+  S: string;
+begin
+  S := V;
+  S := StringReplace(S, '&', '&amp;', [rfReplaceAll]);
+  S := StringReplace(S, '>', '&gt;', [rfReplaceAll]);
+  S := StringReplace(S, '<', '&lt;', [rfReplaceAll]);
+  S := StringReplace(S, '''', '&#39;', [rfReplaceAll]);
+  S := StringReplace(S, '"', '&#34;', [rfReplaceAll]);
+  Result := GingerSafeStr(S);
 end;
 
 function GingerList(const Items: TGingerValueArray): TGingerValue;

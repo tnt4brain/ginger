@@ -39,6 +39,12 @@ type
     // chain) trips MaxLoadDepth (ADR-0011).
     LoadChain: array of string;
   public
+    // ADR-0021: whether {{ output }} HTML-escapes a non-Safe gvString.
+    // Defaults False (object fields are always zero-initialized on
+    // Create). Lives on Ctx, not the environment, since RenderOf and
+    // other direct GingerRenderTemplate callers bypass
+    // TGingerEnvironment entirely.
+    Autoescape: Boolean;
     destructor Destroy; override;
     procedure PushFrame;
     procedure PopFrame;

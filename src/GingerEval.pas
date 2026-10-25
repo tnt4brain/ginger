@@ -53,12 +53,33 @@ begin
   Result := A - PyFloorDiv(A, B) * B;
 end;
 
-function EvalBinary(const Op: string; const L, R: TGingerValue): TGingerValue;
+// Safe-propagating concatenation (ADR-0021), matching Python markupsafe's
+// own Markup.__add__/__radd__: if either side is already Safe, the
+// *other* side gets HTML-escaped (a Safe side is trusted as-is, never
+// re-escaped) and the result is Safe; if neither side is Safe, it's a
+// plain concatenation, same as before this ADR. Used unconditionally by
+// "+" (Python's `+` always goes through Markup.__add__ when either
+// operand is Markup, autoescape or not); "~" only reaches this when
+// autoescape is on -- see the "concat" branch in EvalBinary.
+function GingerConcatStrings(const LStr, RStr: string; LSafe, RSafe: Boolean): TGingerValue;
+var
+  LOut, ROut: string;
+begin
+  if not LSafe and not RSafe then
+    Exit(GingerStr(LStr + RStr));
+  if LSafe then LOut := LStr else LOut := GingerEscapeHtml(LStr).StrVal;
+  if RSafe then ROut := RStr else ROut := GingerEscapeHtml(RStr).StrVal;
+  Result := GingerSafeStr(LOut + ROut);
+end;
+
+function EvalBinary(const Op: string; const L, R: TGingerValue; Autoescape: Boolean): TGingerValue;
 var
   BothInt: Boolean;
   LF, RF: Double;
   I, N: Int64;
   Items: TGingerValueArray;
+  LStr, RStr: string;
+  LSafe, RSafe: Boolean;
 begin
   if Op = 'and' then
   begin
@@ -71,12 +92,24 @@ begin
     Exit(R);
   end;
   if Op = 'concat' then
-    Exit(GingerStr(GingerToDisplayString(L) + GingerToDisplayString(R)));
+  begin
+    if L.Kind = gvString then LStr := L.StrVal else LStr := GingerToDisplayString(L);
+    if R.Kind = gvString then RStr := R.StrVal else RStr := GingerToDisplayString(R);
+    // Matches upstream's own split: "~" compiles to markup_join only when
+    // autoescape is on; otherwise str_join just concatenates the plain
+    // text, ignoring Safe on either side (unlike "+", which always goes
+    // through Markup.__add__ regardless of autoescape).
+    if not Autoescape then
+      Exit(GingerStr(LStr + RStr));
+    if L.Kind = gvString then LSafe := L.Safe else LSafe := False;
+    if R.Kind = gvString then RSafe := R.Safe else RSafe := False;
+    Exit(GingerConcatStrings(LStr, RStr, LSafe, RSafe));
+  end;
 
   if Op = 'add' then
   begin
     if (L.Kind = gvString) and (R.Kind = gvString) then
-      Exit(GingerStr(L.StrVal + R.StrVal));
+      Exit(GingerConcatStrings(L.StrVal, R.StrVal, L.Safe, R.Safe));
     if (L.Kind = gvList) and (R.Kind = gvList) then
     begin
       Items := Copy(L.ListVal, 0, Length(L.ListVal));
@@ -343,7 +376,7 @@ begin
     // templates don't rely on side effects in expressions, so eager
     // evaluation of R is harmless.
     R := GingerEvalExpr(TGingerBinary(Node).Right, Ctx);
-    Exit(EvalBinary(TGingerBinary(Node).Op, L, R));
+    Exit(EvalBinary(TGingerBinary(Node).Op, L, R, Ctx.Autoescape));
   end;
 
   if Node is TGingerCompare then

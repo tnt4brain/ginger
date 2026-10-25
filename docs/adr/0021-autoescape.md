@@ -1,0 +1,155 @@
+# ADR-0021: autoescape
+
+## Status
+Accepted (2026-10-25)
+
+## Context
+Real Jinja escapes HTML special characters (`&`, `<`, `>`, `'`, `"`) in
+every `{{ output }}` by default when rendering HTML/XML templates -
+the single most important XSS defense a template engine provides for
+the Flask-style web story this project targets. Ginger had no
+mechanism for this at all: a `{{ output }}` was always the raw display
+text, and there was no way for a macro/`caller()`/`super()` body (or a
+filter result) to say "this text is already safe HTML, don't escape
+it" versus "this is a raw value that still needs escaping" - the
+distinction real Jinja's `Markup`/`markupsafe` makes everywhere.
+ADR-0020 (callables return a real `TGingerValue` instead of plain
+text) was a direct prerequisite: without it, there was nowhere to put
+a "safe" marker that would survive a macro call.
+
+## Decision
+`TGingerValue` gains a `Safe: Boolean` field, meaningful only on
+`gvString` - true for an HTML string that is either already escaped
+or explicitly trusted (`|safe`). A flag, not a new `TGingerValueKind`,
+mirrors how real Jinja's `Markup` is itself a `str` subclass: a Safe
+string still behaves as a string everywhere (truthiness, `==`, `in`,
+`length`, as a dict key) with no extra `case Kind of` branches needed
+anywhere that doesn't specifically care about escaping. Every
+`TGingerValue`-returning constructor in `GingerValue.pas` already
+starts from `Default(TGingerValue)`, so `Safe` defaults to `False`
+with no separate initialization audit needed.
+
+`Ctx.Autoescape: Boolean` (default `False`) is the switch - on
+`TGingerContext`, not `TGingerEnvironment`, because `RenderOf` and
+other direct `GingerRenderTemplate` callers bypass the environment
+entirely. With it off (the default), every existing test's behavior is
+unchanged byte-for-byte.
+
+`{{ output }}` (`RenderBody`'s `TGingerTplOutput` case) is the only
+place *autoescape itself* escapes anything, and only when
+`Ctx.Autoescape` is on and the value is not already a Safe `gvString`.
+Nowhere else driven by the autoescape switch - not `{% call %}`, not
+`{% include %}`, not block-override concatenation - escapes anything,
+because all of those already append text that was itself produced by
+rendering (text that passed through `{{ output }}`, literal template
+source, or another text producer already marked Safe), never a raw,
+not-yet-escaped value. (Separately, `GingerConcatStrings` and the
+`escape`/`e` filter call `GingerEscapeHtml` directly, independent of
+`Ctx.Autoescape` - see below.)
+
+Four kinds of "text producer" - a macro call, a `{% call %}`'s
+`caller()`, `super()`, and the block *form* of `{% set %}`
+(`{% set x %}...{% endset %}`) - render their body to a plain `string`
+exactly as before, then wrap it: Safe when `Ctx.Autoescape` is on
+(it's template-authored markup, the same trust level as literal
+template text), a plain string otherwise. A shared helper,
+`GingerTextResult(S, Ctx)`, makes this one rule instead of four
+separate ad-hoc decisions.
+
+String `+` (always `Markup.__add__`/`__radd__` in real Jinja, autoescape
+or not, since it fires whenever either operand actually is Markup) and
+`~` (which upstream's compiler only routes through the Markup-aware
+`markup_join` when autoescape is on - with it off, `~` compiles to
+`str_join`, a plain `str()`-and-concatenate that ignores Markup
+entirely) both get the same Safe-propagating treatment, but `~` only
+when `Ctx.Autoescape` is on: if either operand is Safe, the *other*
+operand gets HTML-escaped and the result is Safe; if neither is Safe
+(or autoescape is off, for `~`), it's a plain concatenation, unchanged
+from before this ADR. A Safe operand is never re-escaped by this rule
+- it's already trusted.
+
+Two filters: `safe` (marks its input trusted, unconditionally) and
+`escape`/`e` (HTML-escapes, but is a no-op on an already-Safe string,
+so `{{ x|e|e }}` never double-escapes). Most other existing filters
+are unaffected - `default` returns one of its own arguments unchanged
+(Safe or not, same as upstream), list `first`/`last` return a list
+item unchanged, and `length` returns an int, so none of those "drop"
+anything. The ones that actually do build fresh text - `upper`,
+`lower`, `join`, and the single-character-string path of `first`/`last`
+- return a brand-new `GingerStr(...)`, dropping any `Safe` flag on
+their input. This is a known, deliberate gap, not a harmless one: real
+Jinja's `Markup.upper()`/`.join()`/etc. return another `Markup`
+(staying Safe), so `{{ m()|upper }}` on a macro that emits `<b>x</b>`
+renders the literal text `&lt;B&gt;X&lt;/B&gt;` instead of `<B>X</B>` -
+visible breakage a template author would notice immediately, not a
+redundant-but-harmless re-escape. `TestAutoescapeTransformFilterDropsSafety`
+pins this down so it stays a documented, visible gap instead of a
+silent one. `join` is the filter most likely to matter in practice
+(joining macro outputs) and the most expensive to fix properly:
+upstream's `sync_do_join` needs `eval_ctx.autoescape` to decide whether
+to escape at all, and `TGingerFilterFunc` has no `Ctx` parameter to
+give it that. Revisit filter-by-filter - `upper`/`lower` are cheap
+(just keep `Value.Safe`), `join` needs a signature change - if a real
+template needs `{{ caller()|upper }}` or `{{ [m1(), m2()]|join }}` to
+stay unescaped.
+
+## Implementation
+- `GingerValue.pas`: `Safe: Boolean` field; `GingerSafeStr(V)`
+  (`gvString`, `Safe := True`); `GingerEscapeHtml(V)` (escapes `&`,
+  `<`, `>`, `'`, `"` in that exact order - verified against Python
+  markupsafe's own `_escape_inner` via curl - then returns the result
+  via `GingerSafeStr`).
+- `GingerContext.pas`: `Autoescape: Boolean` field, default `False`.
+  `ImportModuleNamespace` (`GingerRender.pas`) copies it from the
+  importing `OwnerCtx` onto the throwaway `ModuleCtx`, alongside the
+  load-chain it already copies.
+- `GingerRender.pas`: `GingerTextResult(S, Ctx)` helper; used by
+  `TGingerMacroCallable.Call`, `TGingerCallerCallable.Call`,
+  `TGingerSuperChain.RenderSuperHook`, and the block-form `{% set %}`
+  case in `RenderBody`. The `{{ output }}` case in `RenderBody` is the
+  sole escape site.
+- `GingerEval.pas`: `GingerConcatStrings(LStr, RStr, LSafe, RSafe)`
+  implements the `Markup.__add__`/`__radd__` rule above; the string-`add`
+  (`+`) branch of `EvalBinary` always calls it, the `concat` (`~`)
+  branch only when `Autoescape` is true (an explicit parameter threaded
+  from `Ctx.Autoescape` at `EvalBinary`'s one call site in
+  `GingerEvalExpr`), matching `visit_Concat`'s `markup_join`/`str_join`
+  split in upstream's compiler.
+- `GingerFilters.pas`: `safe`/`escape`/`e` filters.
+
+## Test strategy
+Discriminators, all requiring `Ctx.Autoescape := True` unless noted:
+plain output escapes (`TestAutoescapeEscapesPlainOutput`, the only one
+that also checks the off-by-default case); `|e|e` doesn't double-escape
+(`TestAutoescapeEscapeFilterIsIdempotent`); a macro's own literal
+markup isn't escaped (`TestAutoescapeMacroOutputIsNotDoubleEscaped` -
+the case that motivated ADR-0020); a macro *argument* still escapes
+exactly once, inside the macro body where `{{ x }}` runs
+(`TestAutoescapeMacroArgumentEscapesExactlyOnce`); `caller()` and
+`super()` output are both Safe while a raw sub-expression inside them
+still escapes (`TestAutoescapeCallerAndSuperOutputAreSafe`); block-form
+`{% set %}` is Safe (`TestAutoescapeBlockFormSetIsSafe`); concatenation
+escapes only the non-Safe side, both operand orders
+(`TestAutoescapeConcatenationEscapesTheUnsafeSide`); with autoescape
+off, `~` ignores Safe entirely rather than triggering escaping of
+either side (`TestConcatIgnoresSafetyWithAutoescapeOff`), while `+`
+propagates Safe regardless of autoescape
+(`TestAddAlwaysPropagatesSafetyRegardlessOfAutoescape`); a transform filter
+drops Safe, so its result still gets escaped
+(`TestAutoescapeTransformFilterDropsSafety`); the exact entity set and
+order (`TestAutoescapeExactEntities`). Two verbatim upstream ports from
+`tests/test_filters.py`: `test_escape` (`TestUpstreamFilterEscape` -
+`|escape` works with autoescape off, since it's an explicit filter
+call) and `test_safe` (`TestUpstreamFilterSafeUnderAutoescape`).
+
+## Consequences
+Autoescape is opt-in (`Ctx.Autoescape := True`), not yet exposed as an
+`Environment`-level setting or a `{% autoescape %}` block tag - a
+caller wanting it on for every render sets the flag on their shared
+`Ctx` once. Both of those remain natural, small follow-ups rather than
+blockers: the `{% autoescape %}` tag is one node plus a
+push/pop-in-try/finally of `Ctx.Autoescape` around its body (the same
+shape ADR-0016 already established for every other scoped-flag), and
+an `Environment`-level default is a one-line default to apply when
+constructing a render's `Ctx`. Neither was needed to prove the core
+mechanism correct, which is what this ADR actually had to settle.

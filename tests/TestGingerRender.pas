@@ -163,6 +163,22 @@ type
     // key-first deviation).
     procedure TestDictItemsKeysValuesGet;
     procedure TestImportedMacroNamedItemsWinsOverDictItemsMethod;
+    // ADR-0021: autoescape. Off by default (every test above runs with
+    // it off, unchanged); these explicitly turn Ctx.Autoescape on.
+    procedure TestAutoescapeEscapesPlainOutput;
+    procedure TestAutoescapeEscapeFilterIsIdempotent;
+    procedure TestAutoescapeMacroOutputIsNotDoubleEscaped;
+    procedure TestAutoescapeMacroArgumentEscapesExactlyOnce;
+    procedure TestAutoescapeCallerAndSuperOutputAreSafe;
+    procedure TestAutoescapeBlockFormSetIsSafe;
+    procedure TestAutoescapeConcatenationEscapesTheUnsafeSide;
+    procedure TestConcatIgnoresSafetyWithAutoescapeOff;
+    procedure TestAddAlwaysPropagatesSafetyRegardlessOfAutoescape;
+    procedure TestAutoescapeTransformFilterDropsSafety;
+    procedure TestAutoescapeExactEntities;
+    // Ported from Jinja's tests/test_filters.py.
+    procedure TestUpstreamFilterEscape;
+    procedure TestUpstreamFilterSafeUnderAutoescape;
   end;
 
 implementation
@@ -1395,6 +1411,120 @@ begin
   Dict.SetTemplate('mod.txt', '{% macro items() %}custom-items{% endmacro %}');
   Dict.SetTemplate('main.txt', '{% import "mod.txt" as ns %}{{ ns.items() }}');
   AssertEquals('custom-items', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestAutoescapeEscapesPlainOutput;
+begin
+  AssertEquals('<b>', RenderOf('{{ "<b>" }}'));
+  Ctx.Autoescape := True;
+  AssertEquals('&lt;b&gt;', RenderOf('{{ "<b>" }}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeEscapeFilterIsIdempotent;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('&lt;b&gt;', RenderOf('{{ "<b>"|e|e }}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeMacroOutputIsNotDoubleEscaped;
+begin
+  // The case that motivated ADR-0020: a macro's own rendered body is
+  // template-authored markup, not a raw value -- it must come back
+  // Safe, or this would render "&lt;b&gt;" instead.
+  Ctx.Autoescape := True;
+  AssertEquals('<b>', RenderOf('{% macro m() %}<b>{% endmacro %}{{ m() }}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeMacroArgumentEscapesExactlyOnce;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('&lt;i&gt;', RenderOf(
+    '{% macro m(x) %}{{ x }}{% endmacro %}{{ m("<i>") }}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeCallerAndSuperOutputAreSafe;
+begin
+  Ctx.Autoescape := True;
+  // caller() mixing literal markup with an escaped sub-expression.
+  AssertEquals('<b>&lt;i&gt;</b>', RenderOf(
+    '{% macro wrap() %}<b>{{ caller() }}</b>{% endmacro %}' +
+    '{% call wrap() %}{{ "<i>" }}{% endcall %}'));
+  // super() -- the base's own literal markup plus the override's.
+  Dict.SetTemplate('base.txt', '{% block body %}<base>{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block body %}<child>{{ super() }}{% endblock %}');
+  AssertEquals('<child><base>', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestAutoescapeBlockFormSetIsSafe;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('<b>', RenderOf('{% set x %}<b>{% endset %}{{ x }}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeConcatenationEscapesTheUnsafeSide;
+begin
+  Ctx.Autoescape := True;
+  // A Safe operand is trusted as-is; the other side still gets escaped
+  // -- matching Python markupsafe's own Markup.__add__/__radd__.
+  AssertEquals('<b>&lt;i&gt;', RenderOf('{{ "<b>"|safe ~ "<i>" }}'));
+  AssertEquals('&lt;i&gt;<b>', RenderOf('{{ "<i>" ~ "<b>"|safe }}'));
+end;
+
+procedure TTestGingerRender.TestConcatIgnoresSafetyWithAutoescapeOff;
+begin
+  // Upstream's "~" only routes through the Markup-aware markup_join
+  // when autoescape is on; with it off, visit_Concat uses str_join,
+  // a plain str()-and-concatenate that ignores Markup entirely. So
+  // with Ctx.Autoescape left False (the default), a |safe operand
+  // must not trigger escaping of the other side -- str_join escapes
+  // nothing, Safe or not.
+  Ctx.Autoescape := False;
+  AssertEquals('<b><i>', RenderOf('{{ "<b>"|safe ~ "<i>" }}'));
+end;
+
+procedure TTestGingerRender.TestAddAlwaysPropagatesSafetyRegardlessOfAutoescape;
+begin
+  // Unlike "~", "+" always goes through Markup.__add__/__radd__ in
+  // upstream, autoescape or not -- it fires whenever either operand
+  // actually is Markup, which |safe produces regardless of context.
+  Ctx.Autoescape := False;
+  AssertEquals('<b>&lt;i&gt;', RenderOf('{{ "<b>"|safe + "<i>" }}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeTransformFilterDropsSafety;
+begin
+  // |upper builds new content from Value's display text rather than
+  // returning Value itself, so it drops any Safe flag -- the result
+  // still gets escaped at {{ output }} (ADR-0021's documented
+  // simplification: unlike real Markup.upper(), which stays Markup).
+  Ctx.Autoescape := True;
+  AssertEquals('&lt;B&gt;', RenderOf('{{ "<b>"|upper }}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeExactEntities;
+begin
+  Ctx.Autoescape := True;
+  // Ginger source text: {{ '&<>\'"' }} -- a single-quoted string
+  // literal containing &, <, >, an escaped (literal) ', and ". Built
+  // via Chr(39) rather than doubled Pascal quotes, to keep the quoting
+  // unambiguous at a glance.
+  AssertEquals('&amp;&lt;&gt;&#39;&#34;', RenderOf(
+    '{{ ' + Chr(39) + '&<>\' + Chr(39) + '"' + Chr(39) + ' }}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamFilterEscape;
+begin
+  // |escape works regardless of Ctx.Autoescape -- an explicit filter
+  // call, not the implicit {{ output }} site.
+  AssertEquals('&lt;&#34;&gt;&amp;', RenderOf('{{ ''<">&''|escape }}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamFilterSafeUnderAutoescape;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('<div>foo</div>', RenderOf('{{ "<div>foo</div>"|safe }}'));
+  AssertEquals('&lt;div&gt;foo&lt;/div&gt;', RenderOf('{{ "<div>foo</div>" }}'));
 end;
 
 initialization

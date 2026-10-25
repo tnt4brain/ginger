@@ -801,6 +801,31 @@ begin
   Walk(Nodes);
 end;
 
+// Moves this template's own *top-level* {% macro %}/{% import %}/
+// {% from import %}/{% set %} nodes out of Nodes and into Ext.Preamble,
+// nilling the moved slots so a later FreeTplNodes(Nodes) does not
+// double-free them. Deliberately not recursive -- a macro/import/set
+// nested inside an if/for/with here is still ordinary non-block
+// content once the template extends something, discarded exactly as
+// before (ADR-0018 only restores the top-level case real Jinja
+// templates actually rely on: "extend layout, then {% from "forms"
+// import field %}, then call it inside a block" and "{% extends
+// "layout" %}{% set active_page = ... %}"). Must run before
+// CollectBlocks, which moves/nils block bodies out of the same array.
+procedure ExtractPreamble(Nodes: TGingerTplNodeArray; Ext: TGingerTplExtends);
+var
+  I: Integer;
+begin
+  for I := 0 to High(Nodes) do
+    if (Nodes[I] is TGingerTplMacro) or (Nodes[I] is TGingerTplImport) or
+       (Nodes[I] is TGingerTplFromImport) or (Nodes[I] is TGingerTplSet) then
+    begin
+      SetLength(Ext.Preamble, Length(Ext.Preamble) + 1);
+      Ext.Preamble[High(Ext.Preamble)] := Nodes[I];
+      Nodes[I] := nil;
+    end;
+end;
+
 // Recursively finds every {% block %} in Nodes -- including ones nested
 // inside {% if %}/{% for %}/{% with %}/{% set %}'s block form, and
 // inside another {% block %}'s own body (ADR-0012) -- and moves each
@@ -878,6 +903,7 @@ begin
     Node.ParentExpr := GingerParseExpr(RestAfterFirstWord(Cur.Value));
     Advance;
     Rest := ParseBody([], StopKW);
+    ExtractPreamble(Rest, Node);
     CheckNoDuplicateBlockNames(Rest);
     // Anything other than a {% block %} -- found anywhere, including
     // nested inside if/for -- produces no output once a template extends
@@ -900,6 +926,16 @@ var
 begin
   P := TTplParser.Create(GingerLex(Source));
   try
+    // Real Jinja allows whitespace-only text before {% extends %} (common
+    // when the tag sits on its own line); only non-whitespace content
+    // before it is rejected (TestExtendsMustBeFirstTagIsAnError). Peeking
+    // at the next token without consuming it first means a template that
+    // is genuinely just whitespace, or whitespace followed by anything
+    // other than {% extends %}, is never silently altered.
+    if (P.Cur.Kind = tkText) and (Trim(P.Cur.Value) = '') and
+       (P.Pos < High(P.Tokens)) and (P.Tokens[P.Pos + 1].Kind = tkStatement) and
+       (FirstWord(P.Tokens[P.Pos + 1].Value) = 'extends') then
+      P.Advance;
     if (P.Cur.Kind = tkStatement) and (FirstWord(P.Cur.Value) = 'extends') then
       Result := [P.ParseExtends]
     else

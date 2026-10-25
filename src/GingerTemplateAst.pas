@@ -114,6 +114,13 @@ type
     ParentExpr: TGingerNode;
     BlockNames: array of string;
     BlockBodies: array of TGingerTplNodeArray;
+    // This template's own top-level {% macro %}/{% import %}/
+    // {% from import %}/{% set %} nodes -- the only non-block content
+    // that survives {% extends %} discarding everything else, run
+    // against the live Ctx (child-first) before the resolved base
+    // template renders (ADR-0018). Anything *nested* inside if/for/
+    // with here is still discarded, matching BlockBodies' own scope.
+    Preamble: TGingerTplNodeArray;
     destructor Destroy; override;
     function ToSExpr: string; override;
   end;
@@ -353,6 +360,7 @@ begin
   ParentExpr.Free;
   for I := 0 to High(BlockBodies) do
     FreeTplNodes(BlockBodies[I]);
+  FreeTplNodes(Preamble);
   inherited Destroy;
 end;
 
@@ -367,7 +375,10 @@ begin
     if I > 0 then S := S + ' ';
     S := S + '(' + BlockNames[I] + ' (' + DumpTplNodes(BlockBodies[I]) + '))';
   end;
-  Result := '(extends ' + DumpNode(ParentExpr) + ' (' + S + '))';
+  Result := '(extends ' + DumpNode(ParentExpr) + ' (' + S + ')';
+  if Length(Preamble) > 0 then
+    Result := Result + ' (preamble (' + DumpTplNodes(Preamble) + '))';
+  Result := Result + ')';
 end;
 
 { TGingerTplMacro }
@@ -507,6 +518,7 @@ begin
       if ExprReferencesName(TGingerTplExtends(Node).ParentExpr, Name) then Exit(True);
       for J := 0 to High(TGingerTplExtends(Node).BlockBodies) do
         if TplNodesReferenceName(TGingerTplExtends(Node).BlockBodies[J], Name) then Exit(True);
+      if TplNodesReferenceName(TGingerTplExtends(Node).Preamble, Name) then Exit(True);
     end
     else if Node is TGingerTplMacro then
     begin

@@ -53,6 +53,7 @@ type
     procedure TestExtendsDiscardsNonBlockContent;
     procedure TestExtendsMultiLevelChainNearestOverrideWins;
     procedure TestExtendsMustBeFirstTagIsAnError;
+    procedure TestWhitespaceOnlyTextBeforeExtendsIsAllowed;
     procedure TestExtendsWithoutEnvironmentRaises;
     // ADR-0008: super() and nested block overrides.
     procedure TestExtendsBlockNestedInsideIf;
@@ -118,6 +119,11 @@ type
     // one failed render's stranded frames or loop/macro variables into
     // the next one.
     procedure TestRaisingPathsLeaveCtxCleanForReuse;
+    // ADR-0018: a child's own top-level macro/import/from-import/set
+    // survives {% extends %} discarding everything else.
+    procedure TestUpstreamMacroDefinedInChildCallableFromItsOwnBlock;
+    procedure TestFromImportAfterExtendsUsableInsideBlock;
+    procedure TestSetAfterExtendsVisibleToBaseTemplate;
   end;
 
 implementation
@@ -339,6 +345,16 @@ begin
     on E: Exception do
       ; // expected
   end;
+end;
+
+procedure TTestGingerRender.TestWhitespaceOnlyTextBeforeExtendsIsAllowed;
+begin
+  // Real Jinja allows a leading newline/indentation before {% extends %}
+  // (common when the tag sits on its own source line) -- only genuine
+  // non-whitespace content before it is rejected.
+  Dict.SetTemplate('base.txt', '[{% block body %}Default{% endblock %}]');
+  Dict.SetTemplate('child.txt', #10 + '  {% extends "base.txt" %}');
+  AssertEquals('[Default]', Env.RenderTemplate('child.txt', Ctx));
 end;
 
 procedure TTestGingerRender.TestExtendsWithoutEnvironmentRaises;
@@ -906,6 +922,46 @@ begin
   // bookkeeping: the stranded "for" frame from the third case, if it
   // had not been popped, would make "i" still resolve to 1 here.
   AssertEquals('', RenderOf('{{ i }}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamMacroDefinedInChildCallableFromItsOwnBlock;
+begin
+  // Ported from Jinja's tests/test_regression.py::test_fixed_macro_scoping_bug.
+  // A child template's own top-level {% macro %} must be callable from
+  // that same child's block override -- before ADR-0018, ParseExtends
+  // discarded every non-block node, so the macro never existed at all.
+  Dict.SetTemplate('a.txt', '{% macro i() %}{{ p(''a'', b) }}{% endmacro %}' + '[{% for b in [1, 2] %}{{ i() }}{% endfor %}]');
+  Dict.SetTemplate('b.txt', '{% extends "a.txt" %}{% macro p(a, b) %}{{ a }}{{ b }}{% endmacro %}');
+  AssertEquals('[a1a2]', Env.RenderTemplate('b.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestFromImportAfterExtendsUsableInsideBlock;
+begin
+  // The standard layout pattern: extend a base template, import a
+  // helper macro at the child's top level, then call it from inside a
+  // block override -- real Jinja supports this; before ADR-0018 the
+  // {% from import %} node was silently discarded.
+  Dict.SetTemplate('forms.txt', '{% macro field(name) %}<input name="{{ name }}">{% endmacro %}');
+  Dict.SetTemplate('base.txt', '[{% block body %}{% endblock %}]');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}' +
+    '{% from "forms.txt" import field %}' +
+    '{% block body %}{{ field("user") }}{% endblock %}');
+  AssertEquals('[<input name="user">]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSetAfterExtendsVisibleToBaseTemplate;
+begin
+  // The "Highlighting Active Menu Items" trick from Jinja's own docs:
+  // {% extends "layout.html" %}{% set active_page = "index" %}, where
+  // the layout reads active_page while rendering its own body (not
+  // from inside a block override -- the base template's top-level
+  // content itself).
+  Dict.SetTemplate('layout.txt', '[{{ active_page }}|{% block body %}{% endblock %}]');
+  Dict.SetTemplate('child.txt',
+    '{% extends "layout.txt" %}{% set active_page = "index" %}' +
+    '{% block body %}Body{% endblock %}');
+  AssertEquals('[index|Body]', Env.RenderTemplate('child.txt', Ctx));
 end;
 
 initialization

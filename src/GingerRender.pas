@@ -488,6 +488,16 @@ begin
   if ParentName.Kind <> gvString then
     raise EGingerEvalError.Create('Ginger: {% extends %} name must be a string');
 
+  // This level's own top-level macro/import/from-import/set bindings
+  // run now, against the live Ctx, before resolving anything further
+  // up the chain -- child-first, so a block further up this function's
+  // recursion (i.e. further toward the root) sees them already bound,
+  // matching "extend layout, then {% from "forms.html" import field %},
+  // then use it inside a block" and the "{% set active_page = ... %}"
+  // trick (ADR-0018). The rendered text is discarded; only the
+  // bindings matter, same as {% import %} itself.
+  RenderBody(Ext.Preamble, Ctx, Lookup, Overrides);
+
   Ctx.PushLoad(ParentName.StrVal);
   try
     Result := ResolveExtendsChain(Lookup(ParentName.StrVal), Ctx, Lookup, Overrides);

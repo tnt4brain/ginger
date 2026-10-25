@@ -222,6 +222,21 @@ type
     procedure TestUtf8UpperDoesNotApplySpecialCasingForSharpS;
     procedure TestUtf8LowerDoesNotApplySpecialCasingForDottedI;
     procedure TestUtf8UpperLowerUseDefaultNotTurkishLocaleCasing;
+    // ADR-0027: a deliberate Ginger-only extension, Ctx.Locale.
+    procedure TestTurkishLocaleUpperLowerAppliesException;
+    procedure TestTurkishLocaleDoesNotAffectOtherLetters;
+    procedure TestEmptyLocaleStillUsesDefaultCasing;
+    procedure TestTurkishLocaleCapitalIBeforeCombiningDotLowersWithoutTheDot;
+    procedure TestAzeriLocaleIsAcceptedLikeTurkish;
+    procedure TestLocaleWithRegionSubtagIsNormalized;
+    procedure TestLocalePropagatesThroughImport;
+    // ADR-0027: Lithuanian.
+    procedure TestLithuanianLowerInsertsDotAboveBeforeAccent;
+    procedure TestLithuanianLowerDoesNotInsertDotWithoutAFollowingAccent;
+    procedure TestLithuanianPrecomposedAccentedCapitalILowersUnconditionally;
+    procedure TestLithuanianUpperDeletesRedundantDotAboveAfterSoftDottedBase;
+    procedure TestLithuanianOgonekLetterLowersWithDotUnderMoreAbove;
+    procedure TestLithuanianUpperWithoutLtLocaleKeepsDotAbove;
     procedure TestUtf8InvalidByteIsPassedThroughAsOneUnit;
     procedure TestUtf8OverlongEncodingDoesNotBypassEscaping;
     procedure TestUtf8NonAsciiTemplateSourceLiteralIsCodepointAware;
@@ -2113,15 +2128,19 @@ end;
 
 procedure TTestGingerRender.TestUtf8UpperLowerUseDefaultNotTurkishLocaleCasing;
 begin
-  // The classic "Turkish I problem": a locale-aware upper/lower would
-  // map plain ASCII 'i' to Turkish dotted 'İ' and 'I' to Turkish
-  // dotless 'ı'. Ground-truthed against real Jinja: it does NOT do
-  // this -- 'i'|upper == plain 'I' and 'I'|lower == plain 'i', the
-  // same locale-independent default-Unicode-casing result FPC's
-  // unicodedata unit gives without being told otherwise. This matches
-  // upstream exactly (unlike the ß/İ-lower cases above, which don't),
-  // so if this test ever starts failing, it means a locale dependency
-  // crept in somewhere -- not that it needs "fixing" to be Turkish.
+  // Pins the Locale = '' (default) case specifically -- see ADR-0027's
+  // TestTurkishLocaleUpperLowerAppliesException for the Locale = 'tr'
+  // case, which asserts the opposite pairing on purpose. The classic
+  // "Turkish I problem": a Turkish-locale upper/lower maps plain ASCII
+  // 'i' to dotted 'İ' and 'I' to dotless 'ı'. Ground-truthed against
+  // real Jinja: with no locale in play, it does NOT do this -- 'i'|upper
+  // == plain 'I' and 'I'|lower == plain 'i', the same locale-independent
+  // default-Unicode-casing result FPC's unicodedata unit gives without
+  // being told otherwise. This matches upstream exactly (unlike the
+  // ß/İ-lower cases above, which don't), so if this test ever starts
+  // failing with Ctx.Locale left at its default '', it means a locale
+  // dependency crept into the default path -- not that it needs
+  // "fixing" to be Turkish by default.
   Ctx.SetVar('x', GingerStr('i'));
   AssertEquals('I', RenderOf('{{ x|upper }}'));
   Ctx.SetVar('x', GingerStr('I'));
@@ -2130,6 +2149,178 @@ begin
   // itself and not to dotted 'İ' -- same default-casing rule.
   Ctx.SetVar('x', GingerStr(DOTLESS_SMALL_I));
   AssertEquals('I', RenderOf('{{ x|upper }}'));
+end;
+
+procedure TTestGingerRender.TestTurkishLocaleUpperLowerAppliesException;
+begin
+  // ADR-0027: Ctx.Locale := 'tr' is a deliberate Ginger-only extension
+  // -- no upstream Jinja equivalent to ground-truth against (Python's
+  // str.upper()/lower() take no locale argument at all). Expected
+  // values come straight from Unicode's SpecialCasing.txt "tr"
+  // condition: plain ASCII 'i' uppers to dotted 'İ' (U+0130), not
+  // plain 'I'; plain ASCII 'I' lowers to dotless 'ı' (U+0131), not
+  // plain 'i' -- the opposite pairing from TestUtf8UpperLowerUseDefaultNotTurkishLocaleCasing
+  // above, which pins the Locale = '' case.
+  Ctx.Locale := 'tr';
+  Ctx.SetVar('x', GingerStr('i'));
+  AssertEquals(DOTTED_CAPITAL_I, RenderOf('{{ x|upper }}'));
+  Ctx.SetVar('x', GingerStr('I'));
+  AssertEquals(DOTLESS_SMALL_I, RenderOf('{{ x|lower }}'));
+  // Uppercase 'TR' is accepted too.
+  Ctx.Locale := 'TR';
+  Ctx.SetVar('x', GingerStr('i'));
+  AssertEquals(DOTTED_CAPITAL_I, RenderOf('{{ x|upper }}'));
+end;
+
+procedure TTestGingerRender.TestTurkishLocaleDoesNotAffectOtherLetters;
+begin
+  // The Turkish exception is specifically for ASCII I/i -- it must not
+  // change how any other letter (including the already-distinct
+  // Turkish letters İ/ı themselves, or unrelated Cyrillic) cases.
+  Ctx.Locale := 'tr';
+  Ctx.SetVar('x', GingerStr(PRIVET));
+  AssertEquals(PRIVET_UPPER, RenderOf('{{ x|upper }}'));
+  Ctx.SetVar('x', GingerStr(DOTTED_CAPITAL_I));
+  AssertEquals('i', RenderOf('{{ x|lower }}')); // unchanged from the Locale = '' case
+  Ctx.SetVar('x', GingerStr(DOTLESS_SMALL_I));
+  AssertEquals('I', RenderOf('{{ x|upper }}')); // unchanged from the Locale = '' case
+end;
+
+procedure TTestGingerRender.TestEmptyLocaleStillUsesDefaultCasing;
+begin
+  // Ctx.Locale defaults to '' (object fields are zero-initialized), so
+  // every template that never sets it keeps the Locale = '' behavior
+  // pinned by TestUtf8UpperLowerUseDefaultNotTurkishLocaleCasing --
+  // this just confirms a freshly-created Ctx (as SetUp makes for every
+  // test) really does default that way, rather than assuming it.
+  AssertEquals('', Ctx.Locale);
+  Ctx.SetVar('x', GingerStr('i'));
+  AssertEquals('I', RenderOf('{{ x|upper }}'));
+end;
+
+procedure TTestGingerRender.TestTurkishLocaleCapitalIBeforeCombiningDotLowersWithoutTheDot;
+begin
+  // SpecialCasing.txt: 0049's tr/az lower mapping to 'ı' only applies
+  // "Not_Before_Dot" -- when 'I' is immediately followed by a combining
+  // dot above (U+0307), that condition fails, so 'I' falls through to
+  // its plain default lower ('i'), and the dot itself is separately
+  // deleted by its own "After_I" condition on that same locale. So
+  // "I" + U+0307 lowers to a single plain 'i', not 'ı' + U+0307 and
+  // not 'i' + U+0307.
+  Ctx.Locale := 'tr';
+  // Negative control: COMBINING_ACUTE is U+0301, not the specific
+  // U+0307 the rule looks for, so 'I' must still take the ordinary
+  // ı-mapping and the accent passes through untouched.
+  Ctx.SetVar('x', GingerStr('I' + COMBINING_ACUTE));
+  AssertEquals(DOTLESS_SMALL_I + COMBINING_ACUTE, RenderOf('{{ x|lower }}'));
+  // The actual rule: 'I' immediately before U+0307 COMBINING DOT ABOVE.
+  Ctx.SetVar('x', GingerStr('I' + #$CC#$87));
+  AssertEquals('i', RenderOf('{{ x|lower }}'));
+end;
+
+procedure TTestGingerRender.TestAzeriLocaleIsAcceptedLikeTurkish;
+begin
+  // SpecialCasing.txt's "az" lines are identical to its "tr" lines for
+  // every codepoint this ADR implements -- same exceptions apply.
+  Ctx.Locale := 'az';
+  Ctx.SetVar('x', GingerStr('i'));
+  AssertEquals(DOTTED_CAPITAL_I, RenderOf('{{ x|upper }}'));
+  Ctx.SetVar('x', GingerStr('I'));
+  AssertEquals(DOTLESS_SMALL_I, RenderOf('{{ x|lower }}'));
+end;
+
+procedure TTestGingerRender.TestLocaleWithRegionSubtagIsNormalized;
+begin
+  // A real locale API is more likely to hand back 'tr-TR' or 'tr_TR'
+  // than the bare 'tr' this ADR's other tests use directly -- both
+  // must still be recognized as Turkish.
+  Ctx.Locale := 'tr-TR';
+  Ctx.SetVar('x', GingerStr('i'));
+  AssertEquals(DOTTED_CAPITAL_I, RenderOf('{{ x|upper }}'));
+  Ctx.Locale := 'tr_TR';
+  AssertEquals(DOTTED_CAPITAL_I, RenderOf('{{ x|upper }}'));
+end;
+
+procedure TTestGingerRender.TestLocalePropagatesThroughImport;
+begin
+  // Same bug class ADR-0024 already fixed for Autoescape: a {% import %}
+  // renders the module on its own throwaway Ctx, which must inherit
+  // Locale from the importer rather than defaulting to ''.
+  Ctx.Locale := 'tr';
+  Dict.SetTemplate('m.txt', '{% set t = "i"|upper %}');
+  Dict.SetTemplate('main.txt', '{% import "m.txt" as m %}{{ m.t }}');
+  AssertEquals(DOTTED_CAPITAL_I, Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestLithuanianLowerInsertsDotAboveBeforeAccent;
+begin
+  // SpecialCasing.txt 'lt' More_Above: capital I immediately followed
+  // by a combining mark of class Above (here, combining acute, CCC
+  // 230 -- confirmed via unicodedata.GetProps this session) lowers to
+  // 'i' + an explicit combining dot above, inserted before the accent,
+  // so the dot isn't visually lost under it.
+  Ctx.Locale := 'lt';
+  Ctx.SetVar('x', GingerStr('I' + COMBINING_ACUTE));
+  AssertEquals('i' + #$CC#$87 + COMBINING_ACUTE, RenderOf('{{ x|lower }}'));
+  // Same rule applies to capital J.
+  Ctx.SetVar('x', GingerStr('J' + COMBINING_ACUTE));
+  AssertEquals('j' + #$CC#$87 + COMBINING_ACUTE, RenderOf('{{ x|lower }}'));
+end;
+
+procedure TTestGingerRender.TestLithuanianLowerDoesNotInsertDotWithoutAFollowingAccent;
+begin
+  // Without a following Above-class mark, plain 'I' lowers normally --
+  // no dot inserted, same as the Locale = '' default.
+  Ctx.Locale := 'lt';
+  Ctx.SetVar('x', GingerStr('I'));
+  AssertEquals('i', RenderOf('{{ x|lower }}'));
+  Ctx.SetVar('x', GingerStr('Isla')); // a plain word, no combining mark anywhere
+  AssertEquals('isla', RenderOf('{{ x|lower }}'));
+end;
+
+procedure TTestGingerRender.TestLithuanianPrecomposedAccentedCapitalILowersUnconditionally;
+begin
+  // Ì/Í/Ĩ (precomposed capital I with grave/acute/tilde) always
+  // decompose to i + dot above + the accent under 'lt', unconditionally
+  // -- not just when some other mark happens to follow.
+  Ctx.Locale := 'lt';
+  Ctx.SetVar('x', GingerStr(#$C3#$8C)); // Ì, U+00CC
+  AssertEquals('i' + #$CC#$87 + #$CC#$80, RenderOf('{{ x|lower }}'));
+end;
+
+procedure TTestGingerRender.TestLithuanianUpperDeletesRedundantDotAboveAfterSoftDottedBase;
+begin
+  // The reverse direction: a combining dot above immediately following
+  // one of the soft-dotted base letters this ADR covers (i/j) is
+  // redundant once uppercased (the uppercase letter carries no dot to
+  // disambiguate), so 'lt' deletes it.
+  Ctx.Locale := 'lt';
+  Ctx.SetVar('x', GingerStr('i' + #$CC#$87));
+  AssertEquals('I', RenderOf('{{ x|upper }}'));
+  Ctx.SetVar('x', GingerStr('j' + #$CC#$87));
+  AssertEquals('J', RenderOf('{{ x|upper }}'));
+end;
+
+procedure TTestGingerRender.TestLithuanianOgonekLetterLowersWithDotUnderMoreAbove;
+begin
+  // Į (capital I WITH OGONEK, U+012E) is its own SpecialCasing 'lt'
+  // line, not a decomposed I + combining ogonek -- same More_Above
+  // condition as plain I/J: lowers with an inserted dot only when
+  // immediately followed by an Above-class mark.
+  Ctx.Locale := 'lt';
+  Ctx.SetVar('x', GingerStr(#$C4#$AE + COMBINING_ACUTE)); // Į + acute
+  AssertEquals(#$C4#$AF + #$CC#$87 + COMBINING_ACUTE, RenderOf('{{ x|lower }}'));
+  Ctx.SetVar('x', GingerStr(#$C4#$AE)); // Į alone, no following mark
+  AssertEquals(#$C4#$AF, RenderOf('{{ x|lower }}'));
+end;
+
+procedure TTestGingerRender.TestLithuanianUpperWithoutLtLocaleKeepsDotAbove;
+begin
+  // Control: outside Locale = 'lt', the dot-deletion-after-soft-dotted
+  // rule must not fire -- 'i' + combining dot above uppercases to 'I'
+  // plus the dot carried through as its own mark, same as Locale = ''.
+  Ctx.SetVar('x', GingerStr('i' + #$CC#$87));
+  AssertEquals('I' + #$CC#$87, RenderOf('{{ x|upper }}'));
 end;
 
 procedure TTestGingerRender.TestUtf8InvalidByteIsPassedThroughAsOneUnit;

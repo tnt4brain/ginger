@@ -16,10 +16,15 @@ type
   // whether autoescape is on (e.g. "join", which must decide whether to
   // HTML-escape at all) registers here instead of as a plain
   // TGingerFilterFunc, rather than widening that public signature and
-  // breaking every already-registered user filter.
+  // breaking every already-registered user filter. ADR-0027 added
+  // Locale to this same signature rather than a third one -- only one
+  // built-in filter ("join") used it before upper/lower needed Locale
+  // too, so there was no broad "already-registered user filter" base
+  // to protect here the way there was for the plain signature above.
   TGingerEvalCtxFilterFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray; const KwNames: array of string;
-    const KwValues: TGingerValueArray; Autoescape: Boolean): TGingerValue;
+    const KwValues: TGingerValueArray; Autoescape: Boolean;
+    const Locale: string): TGingerValue;
   TGingerTestFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray): Boolean;
 
@@ -125,22 +130,27 @@ end;
 // Cyrillic) correctly. Known deviation from upstream, see ADR-0026:
 // Unicode's length-changing SpecialCasing rules ("ß" -> "SS") aren't
 // applied -- only simple 1:1 codepoint case mapping.
+// ADR-0027: registered as an eval-ctx filter (not a plain one) purely
+// to reach Ctx.Locale -- Autoescape is accepted but unused, same as
+// FilterJoin ignoring Locale below.
 function FilterUpper(const Value: TGingerValue; const Args: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string): TGingerValue;
 begin
   if (Value.Kind = gvString) and Value.Safe then
-    Result := GingerSafeStr(Utf8UpperCase(Value.StrVal))
+    Result := GingerSafeStr(Utf8UpperCase(Value.StrVal, Locale))
   else
-    Result := GingerStr(Utf8UpperCase(GingerToDisplayString(Value)));
+    Result := GingerStr(Utf8UpperCase(GingerToDisplayString(Value), Locale));
 end;
 
 function FilterLower(const Value: TGingerValue; const Args: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string): TGingerValue;
 begin
   if (Value.Kind = gvString) and Value.Safe then
-    Result := GingerSafeStr(Utf8LowerCase(Value.StrVal))
+    Result := GingerSafeStr(Utf8LowerCase(Value.StrVal, Locale))
   else
-    Result := GingerStr(Utf8LowerCase(GingerToDisplayString(Value)));
+    Result := GingerStr(Utf8LowerCase(GingerToDisplayString(Value), Locale));
 end;
 
 function FilterDefault(const Value: TGingerValue; const Args: TGingerValueArray;
@@ -255,7 +265,7 @@ end;
 //     every item once the join is known to involve Markup at all.
 function FilterJoin(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
-  Autoescape: Boolean): TGingerValue;
+  Autoescape: Boolean; const Locale: string): TGingerValue;
 var
   Sep, S: string;
   SepSafe, AnySafe: Boolean;
@@ -358,8 +368,8 @@ procedure GingerRegisterBuiltins;
 begin
   if BuiltinsRegistered then Exit;
   BuiltinsRegistered := True;
-  GingerRegisterFilter('upper', @FilterUpper);
-  GingerRegisterFilter('lower', @FilterLower);
+  GingerRegisterEvalCtxFilter('upper', @FilterUpper);
+  GingerRegisterEvalCtxFilter('lower', @FilterLower);
   GingerRegisterFilter('default', @FilterDefault);
   GingerRegisterFilter('d', @FilterDefault);
   GingerRegisterFilter('length', @FilterLength);

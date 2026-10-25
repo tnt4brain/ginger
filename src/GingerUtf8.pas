@@ -33,8 +33,16 @@ function UnicodeStringToUtf8(const W: UnicodeString): string;
 // Turkish dotted "İ" -> "i" + combining dot above), so those specific
 // characters deliberately do not match upstream output. Documented in
 // ADR-0026.
-function Utf8UpperCase(const S: string): string;
-function Utf8LowerCase(const S: string): string;
+//
+// Locale is a deliberate Ginger-only extension (ADR-0027) with no
+// upstream Jinja equivalent. '' (the default) is the locale-independent
+// mapping above; 'tr'/'TR' additionally applies the two Turkish
+// SpecialCasing exceptions for plain ASCII I/i (Unicode's own default
+// mapping is not locale-specific, so these need their own override):
+// 'I' lowers to 'ı' (U+0131) instead of 'i', and 'i' uppers to 'İ'
+// (U+0130) instead of 'I'. Any other Locale value behaves like ''.
+function Utf8UpperCase(const S: string; const Locale: string = ''): string;
+function Utf8LowerCase(const S: string; const Locale: string = ''): string;
 
 implementation
 
@@ -259,12 +267,173 @@ type
   TUnicodeCaseFunc = function(const AString: UnicodeString; const AIgnoreInvalidSequence: Boolean;
     out AResultString: UnicodeString): Integer;
 
+{ Turkish/Azeri SpecialCasing exceptions (ADR-0027), read directly from
+  Unicode's SpecialCasing.txt ("tr" and "az" conditions are identical):
+  plain ASCII 'I'/'i' case to 'ı'/'İ' instead of Unicode's
+  locale-independent default 'i'/'I'. unicodedata.UnicodeToUpper/
+  UnicodeToLower have no locale parameter at all, so this is applied
+  as a pre-substitution on the decoded run, before CaseFunc runs: 'İ'
+  is already uppercase and 'ı' already lowercase, so CaseFunc leaves
+  either alone afterwards.
+
+  Uppercasing is a straight 1:1 substitution: every 'i' (U+0069) becomes
+  'İ' (U+0130); unconditional, per SpecialCasing.txt's plain "tr" (no
+  extra condition) on that line.
+
+  Lowercasing is context-sensitive on 'I' (U+0049), so this returns a
+  new string rather than substituting in place -- the two rules
+  together can change the string's length:
+  - "I" immediately followed by a combining dot above (U+0307) lowers
+    to plain 'i' with that U+0307 *deleted*, not 'ı' -- SpecialCasing.txt's
+    "Not_Before_Dot" condition on 0049->0131 means the ı-mapping
+    specifically does NOT apply here, so 0049 falls through to its
+    unconditional default ('i'), and 0307's own "After_I" condition
+    deletes it separately. Two codepoints become one.
+  - Any other "I" (not immediately before a combining dot above) lowers
+    to 'ı' (U+0131), the Not_Before_Dot case.
+  Every other codepoint, including plain 'i', 'İ' and 'ı' themselves,
+  and a combining dot above that doesn't immediately follow an "I", is
+  passed through unchanged by this function (CaseFunc still runs on
+  the result afterward and handles ordinary casing for everything this
+  function didn't touch). }
+function ApplyTurkishCasingException(const W: UnicodeString; ToUpper: Boolean): UnicodeString;
+var
+  I: Integer;
+begin
+  Result := '';
+  if ToUpper then
+  begin
+    for I := 1 to Length(W) do
+      if W[I] = WideChar($0069) then
+        Result := Result + WideChar($0130) // 'i' -> 'İ'
+      else
+        Result := Result + W[I];
+    Exit;
+  end;
+  I := 1;
+  while I <= Length(W) do
+  begin
+    if (W[I] = WideChar($0049)) and (I < Length(W)) and (W[I + 1] = WideChar($0307)) then
+    begin
+      Result := Result + WideChar($0069); // 'I' + combining dot above -> plain 'i', dot deleted
+      Inc(I, 2);
+    end
+    else
+    begin
+      if W[I] = WideChar($0049) then
+        Result := Result + WideChar($0131) // 'I' (not before a dot) -> 'ı'
+      else
+        Result := Result + W[I];
+      Inc(I);
+    end;
+  end;
+end;
+
+{ True for a combining mark whose canonical combining class is 230
+  (Above), read from unicodedata's own per-codepoint table (TUC_Prop.CCC)
+  rather than a hardcoded accent list -- so this covers every accent
+  with that class, not just the common ones a test happens to try. }
+function IsAboveCombiningMark(C: WideChar): Boolean;
+begin
+  Result := GetProps(Cardinal(Ord(C)))^.CCC = 230;
+end;
+
+{ The practical core of Unicode's Soft_Dotted property (PropList.txt
+  has ~30 entries, mostly mathematical/phonetic/subscript letters no
+  Lithuanian text uses) -- just the three base letters ADR-0027's
+  Lithuanian rules themselves are defined over: plain i/j and i-ogonek.
+  See the ADR's Consequences for what this deliberately doesn't cover. }
+function IsSoftDottedBase(C: WideChar): Boolean;
+begin
+  Result := (C = WideChar($0069)) or (C = WideChar($006A)) or (C = WideChar($012F));
+end;
+
+{ Lithuanian SpecialCasing exceptions (ADR-0027), read from
+  SpecialCasing.txt's "lt" lines: lowercasing I/J/Į (capital i, j,
+  i-ogonek) immediately followed by a combining mark of class Above
+  inserts an explicit combining dot above before that mark, so the
+  dot isn't visually lost under the accent ("More_Above" condition);
+  Ì/Í/Ĩ (precomposed capital I with grave/acute/tilde) always lower
+  this way, unconditionally, for the same reason. Uppercasing deletes
+  a combining dot above that immediately follows one of the (limited,
+  see IsSoftDottedBase) soft-dotted base letters this covers, since an
+  uppercase base letter has no dot to distinguish
+  ("After_Soft_Dotted" condition). }
+function ApplyLithuanianCasingException(const W: UnicodeString; ToUpper: Boolean): UnicodeString;
+var
+  I: Integer;
+begin
+  Result := '';
+  I := 1;
+  if ToUpper then
+  begin
+    while I <= Length(W) do
+    begin
+      if IsSoftDottedBase(W[I]) and (I < Length(W)) and (W[I + 1] = WideChar($0307)) then
+      begin
+        Result := Result + W[I]; // base letter kept; CaseFunc uppercases it normally next
+        Inc(I, 2); // the dot above that followed it is deleted
+      end
+      else
+      begin
+        Result := Result + W[I];
+        Inc(I);
+      end;
+    end;
+    Exit;
+  end;
+  while I <= Length(W) do
+  begin
+    case Word(W[I]) of
+      $00CC: begin Result := Result + WideChar($0069) + WideChar($0307) + WideChar($0300); Inc(I); Continue; end; // Ì
+      $00CD: begin Result := Result + WideChar($0069) + WideChar($0307) + WideChar($0301); Inc(I); Continue; end; // Í
+      $0128: begin Result := Result + WideChar($0069) + WideChar($0307) + WideChar($0303); Inc(I); Continue; end; // Ĩ
+    end;
+    if ((W[I] = WideChar($0049)) or (W[I] = WideChar($004A)) or (W[I] = WideChar($012E)))
+       and (I < Length(W)) and IsAboveCombiningMark(W[I + 1]) then
+    begin
+      case Word(W[I]) of
+        $0049: Result := Result + WideChar($0069) + WideChar($0307); // I -> i + dot
+        $004A: Result := Result + WideChar($006A) + WideChar($0307); // J -> j + dot
+        $012E: Result := Result + WideChar($012F) + WideChar($0307); // Į -> į + dot
+      end;
+      Inc(I);
+      Continue;
+    end;
+    Result := Result + W[I];
+    Inc(I);
+  end;
+end;
+
+function NormalizeLocale(const Locale: string): string;
+var
+  P: Integer;
+begin
+  Result := LowerCase(Locale);
+  P := Pos('-', Result);
+  if P = 0 then P := Pos('_', Result);
+  if P > 0 then SetLength(Result, P - 1);
+end;
+
+function ApplyCasingException(const W: UnicodeString; ToUpper: Boolean; const NormLocale: string): UnicodeString;
+begin
+  if (NormLocale = 'tr') or (NormLocale = 'az') then
+    Result := ApplyTurkishCasingException(W, ToUpper)
+  else if NormLocale = 'lt' then
+    Result := ApplyLithuanianCasingException(W, ToUpper)
+  else
+    Result := W;
+end;
+
 { Applies CaseFunc to every maximal run of well-formed UTF-8 in S,
   copying any invalid byte through unchanged rather than letting it be
   reinterpreted as a Latin-1 codepoint and case-mapped into something
   else entirely (e.g. a lone $B5 would otherwise become U+00B5 MICRO
-  SIGN, which uppercases to Greek U+039C). }
-function Utf8MapCase(const S: string; CaseFunc: TUnicodeCaseFunc): string;
+  SIGN, which uppercases to Greek U+039C). NormLocale is already
+  normalized (NormalizeLocale); ApplyCasingException itself is a no-op
+  for any value it doesn't recognize, so this never needs its own
+  "is this a known locale" check. }
+function Utf8MapCase(const S: string; CaseFunc: TUnicodeCaseFunc; ToUpper: Boolean; const NormLocale: string): string;
 var
   Len, Pos, RunStart, CharLen: Integer;
   Ok: Boolean;
@@ -284,6 +453,7 @@ begin
       if Pos > RunStart then
       begin
         W := Utf8ToUnicodeString(Copy(S, RunStart, Pos - RunStart));
+        if NormLocale <> '' then W := ApplyCasingException(W, ToUpper, NormLocale);
         CaseFunc(W, True, WRes);
         Result := Result + UnicodeStringToUtf8(WRes);
       end;
@@ -295,19 +465,20 @@ begin
   if Pos > RunStart then
   begin
     W := Utf8ToUnicodeString(Copy(S, RunStart, Pos - RunStart));
+    if NormLocale <> '' then W := ApplyCasingException(W, ToUpper, NormLocale);
     CaseFunc(W, True, WRes);
     Result := Result + UnicodeStringToUtf8(WRes);
   end;
 end;
 
-function Utf8UpperCase(const S: string): string;
+function Utf8UpperCase(const S: string; const Locale: string): string;
 begin
-  Result := Utf8MapCase(S, @UnicodeToUpper);
+  Result := Utf8MapCase(S, @UnicodeToUpper, True, NormalizeLocale(Locale));
 end;
 
-function Utf8LowerCase(const S: string): string;
+function Utf8LowerCase(const S: string; const Locale: string): string;
 begin
-  Result := Utf8MapCase(S, @UnicodeToLower);
+  Result := Utf8MapCase(S, @UnicodeToLower, False, NormalizeLocale(Locale));
 end;
 
 end.

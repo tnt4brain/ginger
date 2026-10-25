@@ -1,7 +1,10 @@
 # ADR-0026: `upper`/`lower` use codepoint-aware, locale-independent case mapping
 
 ## Status
-Accepted (2026-10-25)
+Accepted (2026-10-25). Amended by ADR-0027 (2026-10-25): `Ctx.Locale`
+adds explicit, opt-in Turkish/Azeri and Lithuanian exceptions to the
+locale-independent default this ADR establishes -- that default
+remains what every template gets unless `Ctx.Locale` says otherwise.
 
 ## Context
 Alongside ADR-0025's indexing/length/iteration gap, `FilterUpper`/

@@ -582,6 +582,11 @@ begin
       // becomes the imported module's own baseline, same independence
       // {% include %} gets from OutermostBaseline directly.
       ModuleCtx.Autoescape := OwnerCtx.OutermostBaseline;
+      // ADR-0027: Locale has no "baseline" concept of its own (nothing
+      // sets it mid-render the way {% autoescape %} sets Autoescape),
+      // so it just copies straight from the live OwnerCtx -- same
+      // shape as CopyLoadChainFrom above, not OutermostBaseline's.
+      ModuleCtx.Locale := OwnerCtx.Locale;
       ModuleCtx.PushFrame;
       GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
       Result := ModuleCtx.DumpFrame(0);

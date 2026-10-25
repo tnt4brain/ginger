@@ -467,7 +467,7 @@ begin
     V := GingerEvalExpr(TGingerFilter(Node).Node, Ctx);
     GingerEvalArgs(TGingerFilter(Node).Args, Ctx, Positional, KwNames, KwValues);
     if GingerLookupEvalCtxFilter(TGingerFilter(Node).FilterName, EvalCtxFilterFunc) then
-      Exit(EvalCtxFilterFunc(V, Positional, KwNames, KwValues, Ctx.Autoescape));
+      Exit(EvalCtxFilterFunc(V, Positional, KwNames, KwValues, Ctx.Autoescape, Ctx.Locale));
     if not GingerLookupFilter(TGingerFilter(Node).FilterName, FilterFunc) then
       raise EGingerEvalError.Create('Ginger: no filter named "' + TGingerFilter(Node).FilterName + '"');
     Exit(FilterFunc(V, Positional, KwNames, KwValues));

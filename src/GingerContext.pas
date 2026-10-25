@@ -58,6 +58,16 @@ type
     // other direct GingerRenderTemplate callers bypass
     // TGingerEnvironment entirely.
     Autoescape: Boolean;
+    // ADR-0027: a deliberate Ginger-only extension, no upstream
+    // Jinja equivalent (real Jinja's |upper/|lower take no locale
+    // argument at all). Defaults to '' (locale-independent default
+    // Unicode casing). Recognized by |upper/|lower
+    // (GingerFilters.pas/GingerUtf8.pas), case-insensitive with an
+    // optional -REGION/_REGION subtag stripped: 'tr'/'az' (the
+    // classic "Turkish I" exceptions: plain ASCII 'I' lowers to 'ı',
+    // 'i' uppers to 'İ') and 'lt' (Lithuanian's dot-preservation
+    // rules around i/j/į). Any other value behaves like ''.
+    Locale: string;
     // ADR-0024: see TGingerLexicalAutoescape above. Read only by
     // EffectiveAutoescape below.
     LexicalAutoescape: TGingerLexicalAutoescape;

@@ -155,8 +155,20 @@ in the same change for the sites that needed the `GingerUtf8` unit - see
 ADR-0026 for that specific dependency/correctness discussion.
 
 Dict `first`/`last` (upstream returns the first/last *key*; Ginger
-currently returns `Undefined` for a dict in both filters) is a
-separate, smaller gap, not covered by this ADR.
+previously returned `Undefined` for a dict in both filters) was a
+separate, smaller gap, not covered by this ADR -- **closed 2026-10-25**:
+`FilterFirst`/`FilterLast` (`GingerFilters.pas`) now return
+`Value.DictKeys[0]`/`Value.DictKeys[High(...)]` for a `gvDict`, same
+key-iteration order `{% for k in d %}` already uses
+(`GingerRender.pas`'s `gvDict` branch of `TGingerTplFor`). Ground-truthed
+against a real Jinja render (`d={'a':1,'b':2,'c':3}`,
+`{{ d|first }} / {{ d|last }}` -> `a / c`); an empty dict renders
+empty for both, same as an empty list/string already did. Dict keys
+are always plain strings in Ginger's model, so there's no `Safe` flag
+to propagate either way. Two new tests:
+`TestFirstLastOnDictReturnFirstLastKey`,
+`TestFirstLastOnEmptyDictReturnUndefined`. 258/258 tests, 0 unfreed
+blocks.
 
 `TestIndexingPreservesSafeLikeLast` covers the `s[i]`-keeps-Safe fix
 described above.

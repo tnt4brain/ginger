@@ -216,6 +216,11 @@ end;
 // (Environment(autoescape=True), '{{ ("<b>"|safe)|first }}' -> '&lt;',
 // escaped -- Safe genuinely dropped). Do NOT "fix" this to match
 // FilterLast below -- the asymmetry is upstream's, not a Ginger bug.
+// ADR-0025 closed-out gap: on a dict, both filters iterate by key
+// (insertion order, same as {% for k in d %} -- GingerRender.pas's
+// gvDict branch of TGingerTplFor confirms this) -- ground-truthed
+// against a real Jinja render, dict keys are always plain strings in
+// Ginger's model so there's no Safe to propagate either way.
 function FilterFirst(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
@@ -223,6 +228,8 @@ begin
     Result := Value.ListVal[0]
   else if (Value.Kind = gvString) and (Value.StrVal <> '') then
     Result := GingerStr(Utf8CharAt(Value.StrVal, 1))
+  else if (Value.Kind = gvDict) and (Length(Value.DictKeys) > 0) then
+    Result := GingerStr(Value.DictKeys[0])
   else
     Result := GingerUndefined;
 end;
@@ -248,6 +255,8 @@ begin
     else
       Result := GingerStr(Utf8CharAt(Value.StrVal, Utf8Length(Value.StrVal)));
   end
+  else if (Value.Kind = gvDict) and (Length(Value.DictKeys) > 0) then
+    Result := GingerStr(Value.DictKeys[High(Value.DictKeys)])
   else
     Result := GingerUndefined;
 end;

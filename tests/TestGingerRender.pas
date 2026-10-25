@@ -163,6 +163,10 @@ type
     // key-first deviation).
     procedure TestDictItemsKeysValuesGet;
     procedure TestImportedMacroNamedItemsWinsOverDictItemsMethod;
+    // ADR-0025 (closed-out gap): |first/|last on a dict return its
+    // first/last key.
+    procedure TestFirstLastOnDictReturnFirstLastKey;
+    procedure TestFirstLastOnEmptyDictReturnUndefined;
     // ADR-0021: autoescape. Off by default (every test above runs with
     // it off, unchanged); these explicitly turn Ctx.Autoescape on.
     procedure TestAutoescapeEscapesPlainOutput;
@@ -1463,6 +1467,32 @@ begin
     '{% for v in d.values() %}{{ v }}{% if not loop.last %},{% endif %}{% endfor %}'));
   AssertEquals('1', RenderOf('{{ d.get(''a'') }}'));
   AssertEquals('missing', RenderOf('{{ d.get(''z'', ''missing'') }}'));
+end;
+
+procedure TTestGingerRender.TestFirstLastOnDictReturnFirstLastKey;
+var
+  D: TGingerValue;
+begin
+  // Ground-truthed against real Jinja: {{ d|first }} / {{ d|last }}
+  // with d={'a':1,'b':2,'c':3} renders "a / c" -- both filters iterate
+  // a dict by its keys (insertion order), same as {% for k in d %}.
+  D := GingerEmptyDict;
+  D := GingerDictSet(D, 'a', GingerInt(1));
+  D := GingerDictSet(D, 'b', GingerInt(2));
+  D := GingerDictSet(D, 'c', GingerInt(3));
+  Ctx.SetVar('d', D);
+  AssertEquals('a', RenderOf('{{ d|first }}'));
+  AssertEquals('c', RenderOf('{{ d|last }}'));
+end;
+
+procedure TTestGingerRender.TestFirstLastOnEmptyDictReturnUndefined;
+begin
+  // Ground-truthed: real Jinja renders both as empty, same as an empty
+  // list/string already does (environment.undefined(...), the default
+  // Undefined's display text).
+  Ctx.SetVar('d', GingerEmptyDict);
+  AssertEquals('', RenderOf('{{ d|first }}'));
+  AssertEquals('', RenderOf('{{ d|last }}'));
 end;
 
 procedure TTestGingerRender.TestImportedMacroNamedItemsWinsOverDictItemsMethod;

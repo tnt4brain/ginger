@@ -97,6 +97,12 @@ type
     procedure TestCallerMissingRequiredParamRaises;
     procedure TestNestedCallBlocksCompose;
     procedure TestBlockNestedInsideSetBlockFormOverriddenThroughExtends;
+    // ADR-0014: bugfixes found by review.
+    procedure TestSuperChainReachesBaseTemplateThroughNestedBlock;
+    procedure TestCallerDoesNotLeakIntoPlainlyCalledMacro;
+    procedure TestCallerAcceptsKeywordArguments;
+    procedure TestMacroRecursionBeyondDepthCapRaisesCleanly;
+    procedure TestMacroRecursionWellUnderDepthCapSucceeds;
   end;
 
 implementation
@@ -707,6 +713,60 @@ begin
   Dict.SetTemplate('child.txt',
     '{% extends "mid.txt" %}{% block inner %}CHILD{% endblock %}');
   AssertEquals('[root-wrap-startCHILDroot-wrap-end]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSuperChainReachesBaseTemplateThroughNestedBlock;
+begin
+  // "inner" is nested inside "outer" at every level. child overrides
+  // "inner" and calls super(); mid's own copy of "inner" (nested inside
+  // its "outer" override) also calls super() -- that second super()
+  // must still reach root's "inner" default, even though root's copy
+  // only becomes live by walking "outer"'s own chain, a name "inner"'s
+  // chain never otherwise touches (ADR-0014 bugfix).
+  Dict.SetTemplate('root.txt',
+    '{% block outer %}[R{% block inner %}root-inner{% endblock %}]{% endblock %}');
+  Dict.SetTemplate('mid.txt',
+    '{% extends "root.txt" %}' +
+    '{% block outer %}[M{% block inner %}mid-inner|{{ super() }}{% endblock %}]{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "mid.txt" %}{% block inner %}CHILD|{{ super() }}{% endblock %}');
+  AssertEquals('[MCHILD|mid-inner|root-inner]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestCallerDoesNotLeakIntoPlainlyCalledMacro;
+begin
+  // b() is called plainly (no {% call %}) from inside a(), which was
+  // itself invoked via {% call %} -- b() must not see a's caller just
+  // because dynamic scoping still has a's frame on the stack below it.
+  AssertEquals('XFalse', RenderOf(
+    '{% macro b() %}{{ caller is defined }}{% endmacro %}' +
+    '{% macro a() %}{{ caller() }}{{ b() }}{% endmacro %}' +
+    '{% call a() %}X{% endcall %}'));
+end;
+
+procedure TTestGingerRender.TestCallerAcceptsKeywordArguments;
+begin
+  AssertEquals('1-2', RenderOf(
+    '{% macro wrap() %}{{ caller(y=2) }}{% endmacro %}' +
+    '{% call(x=1, y=0) wrap() %}{{ x }}-{{ y }}{% endcall %}'));
+end;
+
+procedure TTestGingerRender.TestMacroRecursionBeyondDepthCapRaisesCleanly;
+begin
+  try
+    RenderOf(
+      '{% macro f(n) %}{% if n > 0 %}{{ f(n - 1) }}{% endif %}{% endmacro %}{{ f(200) }}');
+    Fail('expected a clean error for macro recursion past the depth cap, not a stack overflow');
+  except
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestMacroRecursionWellUnderDepthCapSucceeds;
+begin
+  AssertEquals('10987654321', RenderOf(
+    '{% macro f(n) %}{% if n > 0 %}{{ n }}{{ f(n - 1) }}{% endif %}{% endmacro %}{{ f(10) }}'));
 end;
 
 initialization

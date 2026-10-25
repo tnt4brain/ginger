@@ -30,6 +30,9 @@ other body-carrying node kind it now walks (ADR-0012).
    caller invoked with fewer positional arguments than required
    (no-default) parameters now raises clearly instead of silently
    leaving that name `gvUndefined`.
+   **Correction (ADR-0014):** the "no syntax for `caller(x=1)`" claim
+   above was wrong - it parses fine, and silently dropping those
+   keyword args was a real bug, fixed in ADR-0014, not here.
    `ToSExpr`'s param-list format changes from a bare name list to
    `(name default)` pairs, matching `TGingerTplMacro`'s own format
    (`none` for a required parameter) - existing AST-shape tests

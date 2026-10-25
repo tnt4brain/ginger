@@ -63,6 +63,71 @@ end;
 function RenderBody(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
   Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray): string; forward;
 
+// Registers the resolved (final, non-extends) template's own block
+// bodies -- including ones nested inside another block, inside
+// if/for/with/set -- as the LAST link of each name's override chain,
+// without consuming them (unlike CollectBlocks, this template is
+// actually about to be rendered for real, live Body intact). Without
+// this, a name overridden only through an ancestor whose own copy of
+// that name is nested inside something else never gets this
+// template's real content into its chain at all: super() walked far
+// enough would otherwise reach an empty link instead of the base
+// template's actual default (ADR-0014 bugfix). First-occurrence-per-
+// name wins within this one walk (same convention as CollectBlocks),
+// tracked via Registered so a name appearing in two branches of the
+// template's own if/else is not registered twice.
+procedure RegisterOwnBlocks(const Nodes: TGingerTplNodeArray;
+  var Overrides: TGingerBlockOverrideArray; var Registered: TGingerStringArray);
+var
+  I, J, Idx: Integer;
+  Blk: TGingerTplBlock;
+  Already: Boolean;
+begin
+  for I := 0 to High(Nodes) do
+  begin
+    if Nodes[I] is TGingerTplBlock then
+    begin
+      Blk := TGingerTplBlock(Nodes[I]);
+      Already := False;
+      for J := 0 to High(Registered) do
+        if Registered[J] = Blk.BlockName then
+        begin
+          Already := True;
+          Break;
+        end;
+      if not Already then
+      begin
+        SetLength(Registered, Length(Registered) + 1);
+        Registered[High(Registered)] := Blk.BlockName;
+        Idx := OverrideIndex(Overrides, Blk.BlockName);
+        if Idx < 0 then
+        begin
+          SetLength(Overrides, Length(Overrides) + 1);
+          Idx := High(Overrides);
+          Overrides[Idx].Name := Blk.BlockName;
+        end;
+        SetLength(Overrides[Idx].Bodies, Length(Overrides[Idx].Bodies) + 1);
+        Overrides[Idx].Bodies[High(Overrides[Idx].Bodies)] := Blk.Body;
+      end;
+      RegisterOwnBlocks(Blk.Body, Overrides, Registered); // block-inside-block
+    end
+    else if Nodes[I] is TGingerTplIf then
+    begin
+      for J := 0 to High(TGingerTplIf(Nodes[I]).Branches) do
+        RegisterOwnBlocks(TGingerTplIf(Nodes[I]).Branches[J].Body, Overrides, Registered);
+    end
+    else if Nodes[I] is TGingerTplFor then
+    begin
+      RegisterOwnBlocks(TGingerTplFor(Nodes[I]).Body, Overrides, Registered);
+      RegisterOwnBlocks(TGingerTplFor(Nodes[I]).ElseBody, Overrides, Registered);
+    end
+    else if Nodes[I] is TGingerTplWith then
+      RegisterOwnBlocks(TGingerTplWith(Nodes[I]).Body, Overrides, Registered)
+    else if Nodes[I] is TGingerTplSet then
+      RegisterOwnBlocks(TGingerTplSet(Nodes[I]).Body, Overrides, Registered);
+  end;
+end;
+
 // Renders one link of a block's override chain (Chain[Index]), making
 // "super" available inside it as a callable that renders Chain[Index+1]
 // -- an ordinary frame-scoped template variable for the duration of this
@@ -126,6 +191,7 @@ end;
 type
   TGingerMacroCallable = class
   private
+    Name: string; // for PushLoad's chain message only (ADR-0014)
     ParamNames: array of string;
     ParamDefaults: TGingerNodeArray;
     Body: TGingerTplNodeArray;
@@ -154,22 +220,28 @@ begin
   if (Length(Positional) > Length(ParamNames)) and not UsesVarargs then
     raise EGingerEvalError.Create('Ginger: too many positional arguments for this macro');
   SetLength(Bound, Length(ParamNames));
-  Ctx.PushFrame;
+  // Counted against the same budget as include/extends/import (ADR-0011)
+  // -- unbounded macro recursion is just as unrecoverable an FPC stack
+  // overflow as an include cycle, and nothing bounded it before
+  // (ADR-0014 bugfix).
+  Ctx.PushLoad('macro ' + Name);
   try
-    for I := 0 to High(Positional) do
-    begin
-      if I <= High(ParamNames) then
+    Ctx.PushFrame;
+    try
+      for I := 0 to High(Positional) do
       begin
-        Ctx.SetVar(ParamNames[I], Positional[I]);
-        Bound[I] := True;
-      end
-      else
-      begin
-        SetLength(ExtraPositional, Length(ExtraPositional) + 1);
-        ExtraPositional[High(ExtraPositional)] := Positional[I];
+        if I <= High(ParamNames) then
+        begin
+          Ctx.SetVar(ParamNames[I], Positional[I]);
+          Bound[I] := True;
+        end
+        else
+        begin
+          SetLength(ExtraPositional, Length(ExtraPositional) + 1);
+          ExtraPositional[High(ExtraPositional)] := Positional[I];
+        end;
       end;
-    end;
-    if UsesVarargs then
+      if UsesVarargs then
       Ctx.SetVar('varargs', GingerList(ExtraPositional));
 
     HaveCaller := False;
@@ -215,7 +287,13 @@ begin
     end;
     // A "caller" keyword is never "unexpected" -- a {% call %} always
     // supplies one, whether or not this macro reads it (ADR-0010).
-    if UsesCaller and HaveCaller then
+    // Bound unconditionally whenever UsesCaller, even to Undefined when
+    // this particular call passed none (dynamic scoping means a macro
+    // called plainly, with no {% call %} wrapper, from *inside* another
+    // macro's caller() body would otherwise see that outer caller
+    // leaking through, same reason varargs/kwargs are always bound
+    // too -- ADR-0014 bugfix).
+    if UsesCaller then
       Ctx.SetVar('caller', CallerVal);
 
     for I := 0 to High(ParamNames) do
@@ -228,6 +306,9 @@ begin
     Result := RenderBody(Body, Ctx, Lookup, Overrides);
   finally
     Ctx.PopFrame;
+  end;
+  finally
+    Ctx.PopLoad;
   end;
 end;
 
@@ -259,28 +340,62 @@ function TGingerCallerCallable.Call(const Positional: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): string;
 var
   Hidden: TGingerHiddenFrames;
-  I: Integer;
+  Bound: array of Boolean;
+  I, J: Integer;
+  Found: Boolean;
 begin
   if Length(Positional) > Length(ParamNames) then
     raise EGingerEvalError.Create('Ginger: too many positional arguments for this caller()');
+  SetLength(Bound, Length(ParamNames));
+  // Counted against the same budget as macro calls and include/extends/
+  // import (ADR-0011/0014): a macro calling caller() which itself calls
+  // the same macro again, say, is just as real a recursion risk.
+  Ctx.PushLoad('caller()');
+  try
   Hidden := Ctx.HideFramesAbove(CallSiteDepth);
   try
     Ctx.PushFrame;
     try
       for I := 0 to High(Positional) do
-        Ctx.SetVar(ParamNames[I], Positional[I]);
-      for I := Length(Positional) to High(ParamNames) do
       begin
-        if not Assigned(ParamDefaults[I]) then
-          raise EGingerEvalError.Create('Ginger: missing required argument "' + ParamNames[I] + '" to caller()');
-        Ctx.SetVar(ParamNames[I], GingerEvalExpr(ParamDefaults[I], Ctx));
+        Ctx.SetVar(ParamNames[I], Positional[I]);
+        Bound[I] := True;
       end;
+      // caller(x=1) -- keyword args bound by name, same as a macro call
+      // (ADR-0013 said there was "no syntax" for this; there is, and
+      // silently dropping KwNames/KwValues here was a bug -- ADR-0014).
+      for I := 0 to High(KwNames) do
+      begin
+        Found := False;
+        for J := 0 to High(ParamNames) do
+          if ParamNames[J] = KwNames[I] then
+          begin
+            if Bound[J] then
+              raise EGingerEvalError.Create('Ginger: got multiple values for argument "' + KwNames[I] + '" to caller()');
+            Ctx.SetVar(ParamNames[J], KwValues[I]);
+            Bound[J] := True;
+            Found := True;
+            Break;
+          end;
+        if not Found then
+          raise EGingerEvalError.Create('Ginger: unexpected keyword argument "' + KwNames[I] + '" to caller()');
+      end;
+      for I := 0 to High(ParamNames) do
+        if not Bound[I] then
+        begin
+          if not Assigned(ParamDefaults[I]) then
+            raise EGingerEvalError.Create('Ginger: missing required argument "' + ParamNames[I] + '" to caller()');
+          Ctx.SetVar(ParamNames[I], GingerEvalExpr(ParamDefaults[I], Ctx));
+        end;
       Result := RenderBody(Body, Ctx, Lookup, Overrides);
     finally
       Ctx.PopFrame;
     end;
   finally
     Ctx.UnhideFrames(Hidden);
+  end;
+  finally
+    Ctx.PopLoad;
   end;
 end;
 
@@ -474,14 +589,22 @@ begin
     end
     else if Node is TGingerTplBlock then
     begin
-      // The full super() chain: every override, nearest-first, with this
-      // template's own body as the implicit last link (see ADR-0008).
+      // The full super() chain: every override, nearest-first. The base
+      // template's own body -- this node's, when nothing overrode it,
+      // or the node RegisterOwnBlocks found with this same name
+      // elsewhere in the base template when something did -- is always
+      // already the chain's last link by the time RenderBody runs
+      // (GingerRenderTemplate calls RegisterOwnBlocks on the resolved
+      // tree before this), so no extra append is needed here (ADR-0014
+      // bugfix: appending this *node's* own Body here, unconditionally,
+      // used to silently lose the base template's real content whenever
+      // this node was itself a nested block inside an over-written
+      // ancestor body, whose own Body had already been emptied out by
+      // CollectBlocks).
       if FindBlockOverride(Overrides, TGingerTplBlock(Node).BlockName, OverrideBodies) then
         FullChain := OverrideBodies
       else
-        FullChain := nil;
-      SetLength(FullChain, Length(FullChain) + 1);
-      FullChain[High(FullChain)] := TGingerTplBlock(Node).Body;
+        FullChain := [TGingerTplBlock(Node).Body]; // defensive fallback; should not happen
 
       SuperChain := TGingerSuperChain.Create;
       try
@@ -520,6 +643,7 @@ begin
     begin
       Macro := TGingerMacroCallable.Create;
       Ctx.OwnObject(Macro); // freed when the frame holding this binding pops
+      Macro.Name := TGingerTplMacro(Node).Name;
       Macro.ParamNames := TGingerTplMacro(Node).ParamNames;
       Macro.ParamDefaults := TGingerTplMacro(Node).ParamDefaults;
       Macro.Body := TGingerTplMacro(Node).Body;
@@ -591,9 +715,12 @@ function GingerRenderTemplate(const Nodes: TGingerTplNodeArray; Ctx: TGingerCont
 var
   Overrides: TGingerBlockOverrideArray;
   ResolvedNodes: TGingerTplNodeArray;
+  Registered: TGingerStringArray;
 begin
   Overrides := nil;
   ResolvedNodes := ResolveExtendsChain(Nodes, Ctx, Lookup, Overrides);
+  Registered := nil;
+  RegisterOwnBlocks(ResolvedNodes, Overrides, Registered);
   Result := RenderBody(ResolvedNodes, Ctx, Lookup, Overrides);
   if (Result <> '') and (Result[Length(Result)] = #10) then
   begin

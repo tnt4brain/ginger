@@ -69,7 +69,7 @@ type
     procedure Fail(const Msg: string);
 
     function ParseTupleOrExpr(ExplicitParens, TopLevel: Boolean;
-      WithCondExpr: Boolean = True): TGingerNode;
+      WithCondExpr: Boolean = True; const ExtraEndName: string = ''): TGingerNode;
     function ParseExpression(WithCondExpr: Boolean = True): TGingerNode;
     function ParseOr: TGingerNode;
     function ParseAnd: TGingerNode;
@@ -170,7 +170,7 @@ begin
 end;
 
 function TParser.ParseTupleOrExpr(ExplicitParens, TopLevel: Boolean;
-  WithCondExpr: Boolean): TGingerNode;
+  WithCondExpr: Boolean; const ExtraEndName: string): TGingerNode;
 var
   Args: TGingerNodeArray;
   IsTuple: Boolean;
@@ -182,6 +182,14 @@ var
       Result := Cur.Kind = etkEOF
     else
       Result := CurIsOp(')');
+    // ADR-0033: upstream's extra_end_rules (parse_tuple) is checked only
+    // right after a comma is consumed -- Length(Args) > 0 here means at
+    // least one comma already went by this loop. A bare "recursive" as
+    // the very first token (no comma yet) is never iterable-filter
+    // business; it would just be an ordinary (if odd) expression.
+    if not Result and (Length(Args) > 0) and (ExtraEndName <> '') and
+       CurIsName(ExtraEndName) then
+      Result := True;
   end;
 
 begin
@@ -874,7 +882,12 @@ var
 begin
   P := TParser.Create(Tokens);
   try
-    Result := P.ParseTupleOrExpr(False, True, False);
+    // ADR-0033: "recursive" stops the tuple right after a comma, same as
+    // upstream's extra_end_rules=("name:recursive",) -- "if" is
+    // deliberately NOT in this list (ground-truthed: a trailing comma
+    // right before "if" is a real TemplateSyntaxError upstream, not a
+    // second valid stop point).
+    Result := P.ParseTupleOrExpr(False, True, False, 'recursive');
     EndPos := P.CurrentPos;
   finally
     P.Free;

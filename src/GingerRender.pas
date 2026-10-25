@@ -73,6 +73,22 @@ end;
 function RenderBody(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
   Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray): string; forward;
 
+// ADR-0033: renders one level of a "{% for ... recursive %}" loop --
+// either the outermost pass or a re-entry through loop(iterable) -- and
+// returns the result as a Safe-or-not TGingerValue, never appends it
+// directly. Ground-truthed against upstream's compiler.py: a recursive
+// for-tag's generated loop() function is called *even for the initial
+// pass* via start_write/write(await loop(...))/end_write -- the exact
+// same output-escaping path as any {{ expr }} statement -- so the whole
+// "{% for recursive %}...{% endfor %}" construct behaves, from the
+// outside, like one {{ loop(initial_iterable) }} call sitting where the
+// for-tag itself is written. See RenderForLevel's own comment for why
+// Ctx.LexicalAutoescape (not Ctx.Autoescape) must be pinned to the
+// for-tag's own captured baseline for the whole call.
+function RenderForLevel(ForNode: TGingerTplFor; const Items: TGingerValueArray;
+  Ctx: TGingerContext; Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray;
+  ForBaseline: TGingerLexicalAutoescape; Depth0: Integer): TGingerValue; forward;
+
 // Shared by a "{% for %}"'s per-item body iteration and its ADR-0032
 // inline-"if" filter pass -- both bind the same loop target(s) to the same
 // kind of value the same way (single name, or tuple-unpacking into several).
@@ -90,6 +106,35 @@ begin
         IntToStr(Length(VarNames)) + ' names');
     for K := 0 to High(VarNames) do
       Ctx.SetVar(VarNames[K], Item.ListVal[K]);
+  end;
+end;
+
+// Shared by the "{% for %}" tag's own Iterable evaluation and (ADR-0033)
+// loop(iterable)'s re-entry argument -- a list/string/dict's keys/list
+// coerced into one TGingerValueArray of items; anything else iterates
+// as empty, same as before this ADR.
+function GingerIterableToItems(const V: TGingerValue): TGingerValueArray;
+var
+  Chars: TGingerCharArray;
+  J: Integer;
+begin
+  case V.Kind of
+    gvList: Result := V.ListVal;
+    gvString:
+      begin
+        Chars := Utf8SplitChars(V.StrVal);
+        SetLength(Result, Length(Chars));
+        for J := 0 to High(Result) do
+          Result[J] := GingerStr(Chars[J]);
+      end;
+    gvDict:
+      begin
+        SetLength(Result, Length(V.DictKeys));
+        for J := 0 to High(Result) do
+          Result[J] := GingerStr(V.DictKeys[J]);
+      end;
+  else
+    Result := nil;
   end;
 end;
 
@@ -422,9 +467,28 @@ type
     Index0: Integer;
     HaveLastChanged: Boolean;
     LastChanged: TGingerValueArray;
+    // ADR-0033: only populated for a "recursive" for-tag's loop dict --
+    // Node/Lookup/Overrides/Ctx/ForBaseline are this level's own render
+    // context, captured once when this instance is created, so Call (an
+    // actual loop(iterable) invocation from inside the body) can render
+    // one more level without needing anything from its own caller's
+    // frame. Depth0 is *this* level's own depth0 -- the value the next,
+    // deeper instance's Depth0 is one more than. A non-recursive for's
+    // loop dict leaves Node nil; Call still exists on every loop dict
+    // (ADR-0033's Consequences: giving every loop a CallableVal is
+    // cheaper than threading a second "is this callable" check through
+    // GingerEval.pas) but raises when Node is nil.
+    Node: TGingerTplFor;
+    Lookup: TGingerTemplateLookup;
+    Overrides: TGingerBlockOverrideArray;
+    Ctx: TGingerContext;
+    ForBaseline: TGingerLexicalAutoescape;
+    Depth0: Integer;
     function Cycle(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
     function Changed(const Positional: TGingerValueArray;
+      const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+    function Call(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
   end;
 
@@ -456,6 +520,154 @@ begin
     HaveLastChanged := True;
   end;
   Result := GingerBool(not SameAsLast);
+end;
+
+// ADR-0033: loop(iterable) -- a recursive re-entry one level deeper.
+// Ground-truthed against upstream's LoopContext.__call__ (runtime.py):
+// it never touches context.eval_ctx itself, and never pushes anything
+// onto a recursion-chain guard either -- both of those are the *compiled
+// template's* job, not the loop object's. Here that means: the
+// PushLoad/PopLoad guard belongs right here, around only the actual
+// re-entry, not around the initial (depth-0) pass this object was
+// itself created for (RenderForLevel's own caller never calls PushLoad)
+// -- otherwise an ordinary, non-recursive for loop nested near a
+// TestMacroRecursionNearDepthCapThroughForWithFilterSucceeds-style chain
+// would roughly double its effective depth for no reason, and every for
+// loop (not just recursive ones) would pay for a guard it doesn't need.
+function TGingerLoopCallable.Call(const Positional: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  if Node = nil then
+    raise EGingerEvalError.Create(
+      'Ginger: The loop must have the ''recursive'' marker to be called recursively.');
+  if Length(Positional) <> 1 then
+    raise EGingerEvalError.Create('Ginger: loop() takes exactly one argument');
+  Ctx.PushLoad('loop recursion');
+  try
+    Result := RenderForLevel(Node, GingerIterableToItems(Positional[0]), Ctx, Lookup,
+      Overrides, ForBaseline, Depth0 + 1);
+  finally
+    Ctx.PopLoad;
+  end;
+end;
+
+// ADR-0033: see this function's forward declaration (above BindForLoopTargets)
+// for why the whole thing -- not just the final Safe-wrap -- runs with
+// Ctx.LexicalAutoescape pinned to ForBaseline. Ground-truthed directly: a
+// nested, literal "{% autoescape %}" wrapping *only* a loop(...) call site
+// changes how that call's *returned text* gets escaped once it flows back
+// through the enclosing "{{ loop(...) }}" output (ordinary, unchanged
+// {{ }}-site behaviour -- Ctx.Autoescape, the dynamic field, is deliberately
+// left untouched here, same as the macro/caller() pattern), but it must NOT
+// change how the body *itself* renders at the deeper level -- that stays
+// pinned to the for-tag's own site, identically at every depth, because
+// upstream recompiles nothing: the same frame.eval_ctx governs every call.
+// Two real Jinja renders proved this is not "inherit the call site's live
+// state": wrapping loop(x.c) in a *literal* true or false autoescape region
+// never changed whether the recursive body's own {{ }} output escaped --
+// only whether the text loop() handed back got escaped *again* crossing
+// that boundary.
+function RenderForLevel(ForNode: TGingerTplFor; const Items: TGingerValueArray;
+  Ctx: TGingerContext; Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray;
+  ForBaseline: TGingerLexicalAutoescape; Depth0: Integer): TGingerValue;
+var
+  SavedLexical: TGingerLexicalAutoescape;
+  BodyText: string;
+  LoopState: TGingerLoopCallable;
+  LoopDict: TGingerValue;
+  J: Integer;
+begin
+  SavedLexical := Ctx.LexicalAutoescape;
+  Ctx.LexicalAutoescape := ForBaseline;
+  try
+    BodyText := '';
+    if Length(Items) = 0 then
+    begin
+      // ADR-0033: upstream shares the SAME buffer/else-handling between
+      // a recursive loop() call and the top-level for -- else_frame.buffer
+      // IS loop_frame.buffer (compiler.py) -- so loop([]) at a leaf must
+      // trigger its own else, going through the same wrap as the body
+      // would (ground-truthed: loop(x.c) with x.c=[] renders the else
+      // text, not an empty string skipped by the caller).
+      Ctx.PushFrame;
+      try
+        BodyText := RenderBody(ForNode.ElseBody, Ctx, Lookup, Overrides);
+      finally
+        Ctx.PopFrame;
+      end;
+    end
+    else
+    begin
+      Ctx.PushFrame;
+      try
+        LoopState := TGingerLoopCallable.Create;
+        Ctx.OwnObject(LoopState);
+        LoopState.Node := ForNode;
+        LoopState.Lookup := Lookup;
+        LoopState.Overrides := Overrides;
+        LoopState.Ctx := Ctx;
+        LoopState.ForBaseline := ForBaseline;
+        LoopState.Depth0 := Depth0;
+        for J := 0 to High(Items) do
+        begin
+          Ctx.PushFrame;
+          try
+            LoopState.Index0 := J;
+            BindForLoopTargets(Ctx, ForNode.VarNames, Items[J]);
+
+            LoopDict := GingerEmptyDict;
+            LoopDict := GingerDictSet(LoopDict, 'index', GingerInt(J + 1));
+            LoopDict := GingerDictSet(LoopDict, 'index0', GingerInt(J));
+            LoopDict := GingerDictSet(LoopDict, 'revindex', GingerInt(Length(Items) - J));
+            LoopDict := GingerDictSet(LoopDict, 'revindex0', GingerInt(Length(Items) - J - 1));
+            LoopDict := GingerDictSet(LoopDict, 'first', GingerBool(J = 0));
+            LoopDict := GingerDictSet(LoopDict, 'last', GingerBool(J = High(Items)));
+            LoopDict := GingerDictSet(LoopDict, 'length', GingerInt(Length(Items)));
+            if J > 0 then
+              LoopDict := GingerDictSet(LoopDict, 'previtem', Items[J - 1])
+            else
+              LoopDict := GingerDictSet(LoopDict, 'previtem', GingerUndefined);
+            if J < High(Items) then
+              LoopDict := GingerDictSet(LoopDict, 'nextitem', Items[J + 1])
+            else
+              LoopDict := GingerDictSet(LoopDict, 'nextitem', GingerUndefined);
+            LoopDict := GingerDictSet(LoopDict, 'depth0', GingerInt(Depth0));
+            LoopDict := GingerDictSet(LoopDict, 'depth', GingerInt(Depth0 + 1));
+            LoopDict := GingerDictSet(LoopDict, 'cycle', GingerCallable(@LoopState.Cycle));
+            LoopDict := GingerDictSet(LoopDict, 'changed', GingerCallable(@LoopState.Changed));
+            // ADR-0033: loop itself is callable -- GingerDictSet's whole-
+            // record copy carries this field through every call above
+            // "for free" (GingerValue.pas's TGingerValue is a flat record;
+            // CallableVal exists on a gvDict value regardless of Kind).
+            LoopDict.CallableVal := TMethod(TGingerCallableFunc(@LoopState.Call));
+            Ctx.SetVar('loop', LoopDict);
+
+            BodyText := BodyText + RenderBody(ForNode.Body, Ctx, Lookup, Overrides);
+          finally
+            Ctx.PopFrame;
+          end;
+        end;
+      finally
+        Ctx.PopFrame;
+      end;
+    end;
+    // ADR-0021/0024-style wrap, evaluated while ForBaseline is still
+    // pinned -- laTrue/laFalse used as-is (upstream's non-volatile
+    // branch), laDefer falling through to the live, dynamic
+    // Ctx.Autoescape (upstream's volatile branch, checked at the moment
+    // the generated loop() function is about to return -- i.e. now,
+    // after this level's body has already fully rendered). Deliberately
+    // NOT GingerTextResult: that always reads the dynamic field only,
+    // which would use whatever's live at this *call's* call site rather
+    // than the for-tag's own baseline, getting the very case this ADR
+    // ground-truthed wrong.
+    if Ctx.EffectiveAutoescape then
+      Result := GingerSafeStr(BodyText)
+    else
+      Result := GingerStr(BodyText);
+  finally
+    Ctx.LexicalAutoescape := SavedLexical;
+  end;
 end;
 
 // {% call(params) macro_call_expr %} Body {% endcall %} (ADR-0010): Body
@@ -711,8 +923,7 @@ var
   I, J: Integer;
   Node: TGingerTplNode;
   Items: TGingerValueArray;
-  Chars: TGingerCharArray;
-  IterVal, NameVal, ModuleDict, ImportedVal, OutVal: TGingerValue;
+  IterVal, NameVal, ModuleDict, ImportedVal, OutVal, ForValue: TGingerValue;
   OverrideBodies, FullChain: TGingerTplNodeArrayArray;
   SuperChain: TGingerSuperChain;
   Macro: TGingerMacroCallable;
@@ -728,7 +939,7 @@ var
   Positional, KwValues: TGingerValueArray;
   KwNames: TGingerStringArray;
   SavedAutoescape: Boolean;
-  SavedLexical: TGingerLexicalAutoescape;
+  SavedLexical, ForBaseline: TGingerLexicalAutoescape;
   AutoescapeExpr: TGingerNode;
   AutoescapeBool: Boolean;
 begin
@@ -766,25 +977,14 @@ begin
     end
     else if Node is TGingerTplFor then
     begin
+      // ADR-0033: captured here, at the for-tag's own lexical position,
+      // before anything else about this tag runs -- the baseline every
+      // level of a "recursive" loop's body renders under, identically
+      // at every depth, regardless of what any nested "{% autoescape %}"
+      // around a later loop(...) call site is doing (see RenderForLevel).
+      ForBaseline := Ctx.LexicalAutoescape;
       IterVal := GingerEvalExpr(TGingerTplFor(Node).Iterable, Ctx);
-      case IterVal.Kind of
-        gvList: Items := IterVal.ListVal;
-        gvString:
-          begin
-            Chars := Utf8SplitChars(IterVal.StrVal);
-            SetLength(Items, Length(Chars));
-            for J := 0 to High(Items) do
-              Items[J] := GingerStr(Chars[J]);
-          end;
-        gvDict:
-          begin
-            SetLength(Items, Length(IterVal.DictKeys));
-            for J := 0 to High(Items) do
-              Items[J] := GingerStr(IterVal.DictKeys[J]);
-          end;
-      else
-        Items := nil;
-      end;
+      Items := GingerIterableToItems(IterVal);
 
       // ADR-0032: filter eagerly, before anything loop.*-related is built,
       // so index/first/last/length/revindex/cycle all reflect the filtered
@@ -814,7 +1014,21 @@ begin
         Items := Filtered;
       end;
 
-      if Length(Items) = 0 then
+      if TGingerTplFor(Node).Recursive then
+      begin
+        // ADR-0033: even the outermost pass of a recursive for goes
+        // through the exact same output-escaping decision an ordinary
+        // "{{ expr }}" statement would -- it's appended here, never
+        // RenderBody'd directly into Result, matching upstream's own
+        // "loop(...)" call-and-write for the initial pass too.
+        ForValue := RenderForLevel(TGingerTplFor(Node), Items, Ctx, Lookup, Overrides,
+          ForBaseline, 0);
+        if Ctx.EffectiveAutoescape and not ((ForValue.Kind = gvString) and ForValue.Safe) then
+          Result := Result + GingerEscapeHtml(GingerToDisplayString(ForValue)).StrVal
+        else
+          Result := Result + GingerToDisplayString(ForValue);
+      end
+      else if Length(Items) = 0 then
         Result := Result + RenderBody(TGingerTplFor(Node).ElseBody, Ctx, Lookup, Overrides)
       else
       begin
@@ -850,8 +1064,18 @@ begin
                 LoopDict := GingerDictSet(LoopDict, 'nextitem', Items[J + 1])
               else
                 LoopDict := GingerDictSet(LoopDict, 'nextitem', GingerUndefined);
+              // ADR-0033: depth/depth0 on every loop, not just a
+              // recursive one's -- ground-truthed, a plain loop's own
+              // "loop.depth" is 1 upstream too. CallableVal is set
+              // unconditionally as well (LoopState.Node stays nil here,
+              // so Call() raises upstream's exact "must have the
+              // 'recursive' marker" message rather than falling through
+              // to GingerEval.pas's generic "not supported yet").
+              LoopDict := GingerDictSet(LoopDict, 'depth0', GingerInt(0));
+              LoopDict := GingerDictSet(LoopDict, 'depth', GingerInt(1));
               LoopDict := GingerDictSet(LoopDict, 'cycle', GingerCallable(@LoopState.Cycle));
               LoopDict := GingerDictSet(LoopDict, 'changed', GingerCallable(@LoopState.Changed));
+              LoopDict.CallableVal := TMethod(TGingerCallableFunc(@LoopState.Call));
               Ctx.SetVar('loop', LoopDict);
 
               Result := Result + RenderBody(TGingerTplFor(Node).Body, Ctx, Lookup, Overrides);

@@ -12,7 +12,7 @@ type
 
 // Parses a full template source into a flat top-level node list (the
 // implicit root "body"). {% if/elif/else/endif %}, {% for ... in ...
-// [if test] / else / endfor %} (ADR-0032; "recursive" not yet supported),
+// [if test] [recursive] / else / endfor %} (ADR-0032/0033),
 // {% set name = expr %} / {% set name %}...{% endset %},
 // and {% with name=expr, ... %}...{% endwith %} are recognized; any other
 // {% ... %} keyword is a parse error (not yet implemented).
@@ -406,7 +406,7 @@ begin
       AfterTest := AfterIterable;
 
     if (AfterTest[0].Kind = etkName) and (AfterTest[0].Text = 'recursive') then
-      Fail('"{% for ... recursive %}" is not yet supported')
+      Node.Recursive := True // ADR-0033
     else if AfterTest[0].Kind <> etkEOF then
       Fail('unexpected "' + AfterTest[0].Text + '" in a "for" loop header');
 

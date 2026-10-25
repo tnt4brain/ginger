@@ -31,6 +31,45 @@ type
     procedure TestForLoopFilterInNestedLoopSeesOuterLoopVar;
     procedure TestForLoopFilterWithTupleUnpacking;
     procedure TestForLoopFilterMisparseRegressionNoLongerTreatsBareIfAsTernary;
+    // ADR-0033: ported from Jinja's test_core_tags.py::TestForLoop.test_recursive.
+    procedure TestUpstreamRecursiveFor;
+    // ADR-0033: TestForLoop.test_recursive_lookaround.
+    procedure TestUpstreamRecursiveForLookaround;
+    // ADR-0033: a plain (non-recursive) "{% for %}" nested inside a
+    // recursive one's body shadows the outer "loop" with its own, same
+    // as any other nested for -- ground-truthed: calling the INNER
+    // loop(...) raises the non-recursive error (it shadows, it isn't
+    // merged with the outer recursive one), and its own loop.depth is 1
+    // regardless of how deep the outer recursion currently is.
+    procedure TestPlainForNestedInsideRecursiveForShadowsOuterLoop;
+    // ADR-0033: depth/depth0 exist on every loop, not only a recursive
+    // one's, and a non-recursive loop's own are always depth=1/depth0=0.
+    procedure TestLoopDepthOnOrdinaryForIsOne;
+    // ADR-0033: depth/depth0 on a recursive loop count recursion levels,
+    // not plain loop-nesting (ported from TestForLoop.test_recursive_depth0
+    // / test_recursive_depth, combined into one render).
+    procedure TestUpstreamRecursiveForDepthCountsRecursionNotNesting;
+    // ADR-0033: loop(x) on a *non-recursive* for's loop raises upstream's
+    // exact message, not Ginger's generic "function calls are not
+    // supported yet" -- ground-truthed via E:\Python.
+    procedure TestCallingLoopOnNonRecursiveForRaisesUpstreamsMessage;
+    // ADR-0033: an empty iterable at a leaf of the recursion triggers
+    // *that level's* own else, same as a top-level empty for would --
+    // ground-truthed: loop([]) renders the else body, not "".
+    procedure TestRecursiveForEmptyChildRendersElseAtThatLevel;
+    // ADR-0033: the for-tag's own lexical position governs escaping at
+    // every recursion depth, immune to what a nested, literal
+    // "{% autoescape %}" wrapping only a loop(...) *call site* is doing --
+    // ground-truthed against real Jinja (two renders, outer true/wrap
+    // false and outer false/wrap true, both showed the call-site wrap only
+    // ever affects the *returned text*, never the deeper level's own
+    // {{ }} output).
+    procedure TestRecursiveForAutoescapeFollowsForTagNotCallSite;
+    // ADR-0033: the depth cap (ADR-0011/0014) must fire for unbounded
+    // recursive-for recursion too, same as it already does for macros --
+    // and an ordinary (non-recursive) for nested nearby must not pay for
+    // a guard that only belongs on the actual loop(...) re-entry.
+    procedure TestRecursiveForBeyondDepthCapRaisesCleanly;
     procedure TestIfSimple;               // TestIfCondition.test_simple
     procedure TestIfElif;                 // TestIfCondition.test_elif
     procedure TestIfElse;                 // TestIfCondition.test_else
@@ -497,6 +536,143 @@ begin
   // "[1][3]" (odd items only), ground-truthed via E:\Python.
   AssertEquals('[1][3]',
     RenderOf('{% for item in [1,2,3] if item is odd %}[{{ item }}]{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamRecursiveFor;
+begin
+  // test_core_tags.py::TestForLoop.test_recursive, ground-truthed via
+  // E:\Python: seq=[{a:1,b:[{a:2},{a:3}]},{a:4,b:[{a:5},{a:6}]}].
+  AssertEquals('[1<[2][3]>][4<[5][6]>]', RenderOf(
+    '{% set seq = [{"a":1,"b":[{"a":2,"b":[]},{"a":3,"b":[]}]},' +
+    '{"a":4,"b":[{"a":5,"b":[]},{"a":6,"b":[]}]}] %}' +
+    '{% for item in seq recursive %}[{{ item.a }}' +
+    '{% if item.b %}<{{ loop(item.b) }}>{% endif %}]{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamRecursiveForLookaround;
+begin
+  // test_core_tags.py::TestForLoop.test_recursive_lookaround,
+  // ground-truthed via E:\Python (upstream's own doctest value did not
+  // reproduce verbatim once actually run -- this is the real output):
+  // seq=[{a:1,b:[{a:1},{a:2}]},{a:2,b:[{a:3},{a:4}]}].
+  AssertEquals('[None.1.2][None.1.2][1.2.None][1.2.None][None.3.4][3.4.None]', RenderOf(
+    '{% set seq = [{"a":1,"b":[{"a":1,"b":[]},{"a":2,"b":[]}]},' +
+    '{"a":2,"b":[{"a":3,"b":[]},{"a":4,"b":[]}]}] %}' +
+    '{% for item in seq recursive %}' +
+    '[{{ loop.previtem.a if loop.previtem is defined else "None" }}.{{ item.a }}.' +
+    '{{ loop.nextitem.a if loop.nextitem is defined else "None" }}]' +
+    '{% if item.b %}{{ loop(item.b) }}{% endif %}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestPlainForNestedInsideRecursiveForShadowsOuterLoop;
+begin
+  // Ground-truthed via E:\Python: a plain "{% for %}" inside a recursive
+  // one's body shadows "loop" with its own (non-recursive) loop dict --
+  // calling THAT one raises the non-recursive error exactly as if it
+  // were the only loop in the template, and its own loop.depth is 1
+  // regardless of the outer recursion's current depth.
+  try
+    RenderOf(
+      '{% set tree = [{"t":"A","c":[]}] %}' +
+      '{% for x in tree recursive %}' +
+      '{% for y in [1] %}{{ loop(9) }}{% endfor %}' +
+      '{% endfor %}');
+    Fail('expected the inner (non-recursive) loop() call to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      AssertEquals('Ginger: The loop must have the ''recursive'' marker to be called recursively.',
+        E.Message);
+  end;
+  AssertEquals('D1D1', RenderOf(
+    '{% set tree = [{"t":"A","c":[{"t":"B","c":[]}]}] %}' +
+    '{% for x in tree recursive %}' +
+    '{% for y in [1] %}D{{ loop.depth }}{% endfor %}' +
+    '{% if x.c %}{{ loop(x.c) }}{% endif %}' +
+    '{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestLoopDepthOnOrdinaryForIsOne;
+begin
+  // Ground-truthed via E:\Python: an ordinary, non-recursive for's own
+  // loop.depth is 1 (and depth0 is 0) too, not just a recursive one's.
+  AssertEquals('0:1', RenderOf('{% for x in [1] %}{{ loop.depth0 }}:{{ loop.depth }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamRecursiveForDepthCountsRecursionNotNesting;
+begin
+  // test_core_tags.py::TestForLoop.test_recursive_depth0/test_recursive_depth,
+  // ground-truthed via E:\Python and combined into one render here.
+  AssertEquals('[0:1:1<[1:2:2][1:2:3]>][0:1:4<[1:2:5][1:2:6]>]', RenderOf(
+    '{% set seq = [{"a":1,"b":[{"a":2,"b":[]},{"a":3,"b":[]}]},' +
+    '{"a":4,"b":[{"a":5,"b":[]},{"a":6,"b":[]}]}] %}' +
+    '{% for item in seq recursive %}[{{ loop.depth0 }}:{{ loop.depth }}:{{ item.a }}' +
+    '{% if item.b %}<{{ loop(item.b) }}>{% endif %}]{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestCallingLoopOnNonRecursiveForRaisesUpstreamsMessage;
+begin
+  // Ground-truthed via E:\Python: TypeError, "The loop must have the
+  // 'recursive' marker to be called recursively." -- not Ginger's
+  // generic "function calls are not supported yet".
+  try
+    RenderOf('{% for x in [1,2] %}{{ loop(x) }}{% endfor %}');
+    Fail('expected loop(x) on a non-recursive for to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      AssertEquals('Ginger: The loop must have the ''recursive'' marker to be called recursively.',
+        E.Message);
+  end;
+end;
+
+procedure TTestGingerRender.TestRecursiveForEmptyChildRendersElseAtThatLevel;
+begin
+  // Ground-truthed via E:\Python: '[AE]' -- upstream shares the SAME
+  // buffer/else-handling between a recursive loop() call and the
+  // top-level for (else_frame.buffer IS loop_frame.buffer), so
+  // loop(x.c) with x.c=[] renders the ELSE text at that leaf, not "".
+  AssertEquals('[AE]', RenderOf(
+    '{% set tree = [{"t":"A","c":[]}] %}' +
+    '{% for x in tree recursive %}[{{ x.t }}{{ loop(x.c) }}]{% else %}E{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestRecursiveForAutoescapeFollowsForTagNotCallSite;
+begin
+  // Ground-truthed via E:\Python with the for-tag's own site = true (the
+  // outer Ctx.Autoescape here) and a nested, literal "{% autoescape
+  // false %}" wrapping *only* the loop(x.c) call: result is
+  // 'A&lt;li&gt;', not 'A<li>' -- the deeper level's own "{{ x.t }}"
+  // still escapes per the for-tag's own (true) site, immune to the call
+  // site's false wrapping; only the *returned text* crossing back
+  // through "{{ loop(x.c) }}" at the call site would be affected, and
+  // here it's already empty by the time that matters.
+  Ctx.Autoescape := True;
+  AssertEquals('A&lt;li&gt;', RenderOf(
+    '{% set tree = [{"t":"A","c":[{"t":"<li>","c":[]}]}] %}' +
+    '{% for x in tree recursive %}{{ x.t }}' +
+    '{% autoescape false %}{{ loop(x.c) }}{% endautoescape %}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestRecursiveForBeyondDepthCapRaisesCleanly;
+begin
+  // Same depth cap (ADR-0011/0014) macro recursion already relies on --
+  // ground-truthed against real Jinja that unbounded recursive-for
+  // recursion is a real possibility (a RecursionError there), so Ginger
+  // must raise cleanly here too rather than overflowing the native stack.
+  try
+    // loop(...) fed the same never-shrinking argument every time, same
+    // as the real, unbounded recursion a careless "{% set outer = loop %}"
+    // template can produce upstream (confirmed: a genuine RecursionError
+    // there, not a clean error -- Ginger's depth cap exists precisely so
+    // this doesn't become an uncatchable native stack overflow here).
+    RenderOf('{% for x in [{"t":"A"}] recursive %}{{ x.t }}{{ loop([{"t":"A"}]) }}{% endfor %}');
+    Fail('expected a clean error for recursive-for recursion past the depth cap');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
 end;
 
 procedure TTestGingerRender.TestIfSimple;

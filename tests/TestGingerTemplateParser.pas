@@ -37,10 +37,22 @@ type
     // ADR-0032: a parenthesized ternary is unambiguous and still works as
     // the iterable, since it recurses into a fresh, unrestricted parse.
     procedure TestForIterableAllowsAParenthesizedTernary;
-    // ADR-0032: "recursive" is rejected with a clear error, not silently
-    // misparsed or ignored -- it's deferred to a later ADR (recursive loops
-    // need their own design: see ADR-0033 in the project memory).
-    procedure TestForRecursiveIsRejectedWithAClearError;
+    // ADR-0033: "{% for ... recursive %}" sets TGingerTplFor.Recursive and
+    // parses Body/ElseBody exactly like a non-recursive for.
+    procedure TestForRecursiveSetsRecursiveFlagAndParsesBody;
+    // ADR-0033: "if"/"recursive" compose in the one order upstream allows --
+    // iterable, then an optional "if test", then an optional "recursive".
+    procedure TestForRecursiveWithInlineFilterParsesBoth;
+    // ADR-0033: upstream's extra_end_rules=("name:recursive",) is checked
+    // only right after a comma -- "{% for x in 1, 2, recursive %}" stops the
+    // tuple at (1, 2) and reads "recursive" as the structural flag, not a
+    // third (undefined-name) tuple item.
+    procedure TestForRecursiveTrailingCommaStopsTupleAtRecursive;
+    // ADR-0033 Consequences: "if" is deliberately NOT in extra_end_rules --
+    // ground-truthed against real Jinja, "{% for x in 1, 2, if x %}" is a
+    // genuine TemplateSyntaxError upstream, not "iter=(1,2), test=x". Ginger
+    // must raise here too, not treat the trailing comma as ending the tuple.
+    procedure TestForIfTrailingCommaIsAParseErrorNotATupleStop;
     // TestSet.test_normal
     procedure TestInlineSet;
     // TestSet.test_block
@@ -199,20 +211,62 @@ begin
   end;
 end;
 
-procedure TTestGingerTemplateParser.TestForRecursiveIsRejectedWithAClearError;
+procedure TTestGingerTemplateParser.TestForRecursiveSetsRecursiveFlagAndParsesBody;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  Nodes := GingerParseTemplate('{% for x in seq recursive %}{{ x }}{% endfor %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(for x (name seq) recursive ((output (name x))) ())', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestForRecursiveWithInlineFilterParsesBoth;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  Nodes := GingerParseTemplate(
+    '{% for x in seq if x > 1 recursive %}{{ x }}{% endfor %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(for x (name seq) (if (compare (name x) (gt (int 1)))) recursive ' +
+      '((output (name x))) ())', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestForRecursiveTrailingCommaStopsTupleAtRecursive;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  Nodes := GingerParseTemplate('{% for x in 1, 2, recursive %}{{ x }}{% endfor %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(for x (tuple (int 1) (int 2)) recursive ((output (name x))) ())',
+      Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestForIfTrailingCommaIsAParseErrorNotATupleStop;
 var
   Raised: Boolean;
   Nodes: TGingerTplNodeArray;
 begin
   Raised := False;
   try
-    Nodes := GingerParseTemplate('{% for x in seq recursive %}{{ x }}{% endfor %}');
+    Nodes := GingerParseTemplate('{% for x in 1, 2, if x %}{{ x }}{% endfor %}');
     FreeTplNodes(Nodes);
   except
     on E: EGingerTemplateParseError do Raised := True;
   end;
   if not Raised then
-    Fail('expected a parse error for "{% for ... recursive %}"');
+    Fail('expected a parse error for a trailing comma right before "if"');
 end;
 
 procedure TTestGingerTemplateParser.TestInlineSet;

@@ -177,7 +177,12 @@ reads yet.
   directly), so a trailing comma immediately before the bare word
   `recursive` stops the tuple there instead of parsing `recursive` as
   one more tuple item — e.g. `{% for x in 1, 2, recursive %}` is
-  `iter=(1, 2), recursive=True` upstream. `GingerParseIterableTokens`
+  `iter=(1, 2), recursive=True` upstream. **`if` is not part of this
+  rule at all** — ground-truthed directly: `{% for x in 1, 2, if x %}`
+  raises a real upstream `TemplateSyntaxError` (not accepted as
+  `iter=(1, 2), test=x`), because `extra_end_rules` only ever contains
+  `"name:recursive"` — `if` is never a tuple-stopping keyword here,
+  comma or no comma. `GingerParseIterableTokens`
   has no equivalent check (`AtTupleEnd` only recognizes end-of-tokens),
   so today this exact shape parses `recursive` as a third tuple item
   (an ordinary, undefined name) instead of hitting this ADR's
@@ -186,5 +191,5 @@ reads yet.
   outright either way, and the distinction only matters once ADR-0033
   makes `recursive` do something real; ADR-0033 should add the same
   comma-aware check (stop the tuple when the token right after a comma
-  is `if` or `recursive`) as part of implementing `recursive` properly,
-  not patch this ADR after the fact.
+  is exactly `recursive` — not `if`) as part of implementing `recursive`
+  properly, not patch this ADR after the fact.

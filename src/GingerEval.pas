@@ -515,6 +515,18 @@ begin
       GingerEvalArgs(TGingerCall(Node).Args, Ctx, Positional, KwNames, KwValues);
       Exit(TGingerCallableFunc(V.CallableVal)(Positional, KwNames, KwValues));
     end;
+    // ADR-0033: "loop" is a dict (index/first/last/... keys) that is
+    // *also* callable, matching upstream's LoopContext (a plain class
+    // with both @property accessors and __call__, not a dict at all --
+    // but TGingerValue is a flat record, so the existing CallableVal
+    // field already exists on a gvDict value; every dict-constructing
+    // site in this codebase starts from Default(TGingerValue)/
+    // GingerEmptyDict, so CallableVal.Code is never garbage here).
+    if (V.Kind = gvDict) and Assigned(TMethod(V.CallableVal).Code) then
+    begin
+      GingerEvalArgs(TGingerCall(Node).Args, Ctx, Positional, KwNames, KwValues);
+      Exit(TGingerCallableFunc(V.CallableVal)(Positional, KwNames, KwValues));
+    end;
     raise EGingerEvalError.Create('Ginger: function calls are not supported yet');
   end;
 

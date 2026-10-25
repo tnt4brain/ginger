@@ -70,6 +70,14 @@ type
     // project at all), so referencing "loop" in Test evaluates to Undefined
     // rather than upstream's UndefinedError; documented deviation, not a bug.
     Test: TGingerNode;
+    // ADR-0033: "{% for ... recursive %}" -- when True, "loop" is itself
+    // callable (loop(iterable) re-enters this same for-tag one level
+    // deeper) and Body/ElseBody are rendered through the same Safe-wrap/
+    // output-escaping path as any other {{ }} expression, not appended
+    // to the surrounding text directly (matches upstream: even the
+    // outermost invocation of a recursive for compiles to a loop(...)
+    // call fed through the normal write/escape machinery).
+    Recursive: Boolean;
     Body: TGingerTplNodeArray;
     ElseBody: TGingerTplNodeArray;
     destructor Destroy; override;
@@ -322,6 +330,8 @@ begin
     TestStr := ' (if ' + DumpNode(Test) + ')'
   else
     TestStr := '';
+  if Recursive then
+    TestStr := TestStr + ' recursive';
   Result := '(for ' + Names + ' ' + DumpNode(Iterable) + TestStr + ' (' +
     DumpTplNodes(Body) + ') (' + DumpTplNodes(ElseBody) + '))';
 end;

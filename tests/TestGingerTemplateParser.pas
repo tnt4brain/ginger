@@ -31,6 +31,7 @@ type
     // TestWith.test_with
     procedure TestSimpleWith;
     procedure TestSimpleBlock;
+    procedure TestScopedBlockParsesSameAsPlainBlock;
     procedure TestSimpleInclude;
     procedure TestExtendsCollectsBlocksAndDropsOther;
     procedure TestSimpleMacro;
@@ -174,6 +175,21 @@ var
 begin
   // {% block body %}...{% endblock %}
   Nodes := GingerParseTemplate('{% block body %}...{% endblock %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(block body ((text ...)))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestScopedBlockParsesSameAsPlainBlock;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% block body scoped %}...{% endblock %} -- "scoped" is accepted
+  // and ignored (ADR-0012): same AST as the plain form.
+  Nodes := GingerParseTemplate('{% block body scoped %}...{% endblock %}');
   try
     AssertEquals(1, Length(Nodes));
     AssertEquals('(block body ((text ...)))', Nodes[0].ToSExpr);

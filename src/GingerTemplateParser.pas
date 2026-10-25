@@ -470,8 +470,18 @@ var
   StopKW: string;
 begin
   HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
-  if (HeaderTokens[0].Kind <> etkName) or (HeaderTokens[1].Kind <> etkEOF) then
-    Fail('expected a single name after "block" (block modifiers like "scoped" are not supported yet)');
+  if HeaderTokens[0].Kind <> etkName then
+    Fail('expected a name after "block"');
+  // "scoped" is accepted and ignored: a Ginger block already sees
+  // whatever's in scope at its render site unconditionally (ADR-0007),
+  // so there is no restricted-scope case for "scoped" to lift (ADR-0012).
+  if (HeaderTokens[1].Kind = etkName) and (HeaderTokens[1].Text = 'scoped') then
+  begin
+    if HeaderTokens[2].Kind <> etkEOF then
+      Fail('unexpected tokens after "scoped" in "block"');
+  end
+  else if HeaderTokens[1].Kind <> etkEOF then
+    Fail('expected a single name after "block" (optionally followed by "scoped")');
 
   Node := TGingerTplBlock.Create;
   try
@@ -764,8 +774,17 @@ begin
         SetLength(Ext.BlockBodies, Length(Ext.BlockBodies) + 1);
         Ext.BlockNames[High(Ext.BlockNames)] := Blk.BlockName;
         Ext.BlockBodies[High(Ext.BlockBodies)] := Blk.Body;
+        // A block nested inside this one (block-inside-block, ADR-0012)
+        // still needs its own chance to be collected under *its* name --
+        // Ext.BlockBodies[...] is the same array Blk.Body already is
+        // (dynamic array assignment shares the reference), so this
+        // walks the body Ext now owns, before Blk's own reference to it
+        // is cleared below.
+        CollectBlocks(Ext.BlockBodies[High(Ext.BlockBodies)], Ext);
         Blk.Body := nil; // ownership moved into Ext; avoid a double free
-      end;
+      end
+      else
+        CollectBlocks(Blk.Body, Ext);
     end
     else if Nodes[I] is TGingerTplIf then
     begin

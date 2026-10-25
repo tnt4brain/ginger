@@ -89,6 +89,9 @@ type
     procedure TestExtendsCycleRaisesCleanly;
     procedure TestImportCycleRaisesCleanly;
     procedure TestRepeatedIncludeInLoopIsNotMistakenForACycle;
+    // ADR-0012: nested blocks and the "scoped" modifier.
+    procedure TestNestedBlockOverriddenThroughThreeLevelExtendsChain;
+    procedure TestScopedBlockRendersSameAsPlainBlock;
   end;
 
 implementation
@@ -631,6 +634,28 @@ begin
   Dict.SetTemplate('greeting.txt', 'Hi ');
   Dict.SetTemplate('main.txt', '{% for i in [1, 2, 3] %}{% include "greeting.txt" %}{% endfor %}');
   AssertEquals('Hi Hi Hi ', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestNestedBlockOverriddenThroughThreeLevelExtendsChain;
+begin
+  // root.txt defines "outer" with "inner" nested inside it; mid.txt
+  // extends root.txt and overrides "outer" (itself with a nested
+  // "inner"); child.txt extends mid.txt and overrides only the nested
+  // "inner" -- which must reach all the way through mid's own "outer"
+  // override, not get lost because mid is a non-final link in the
+  // chain (ADR-0012).
+  Dict.SetTemplate('root.txt',
+    '{% block outer %}[root-outer-start{% block inner %}root-inner{% endblock %}root-outer-end]{% endblock %}');
+  Dict.SetTemplate('mid.txt',
+    '{% extends "root.txt" %}{% block outer %}[mid-outer-start{% block inner %}mid-inner{% endblock %}mid-outer-end]{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "mid.txt" %}{% block inner %}CHILD{% endblock %}');
+  AssertEquals('[mid-outer-startCHILDmid-outer-end]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestScopedBlockRendersSameAsPlainBlock;
+begin
+  AssertEquals('...', RenderOf('{% block body scoped %}...{% endblock %}'));
 end;
 
 initialization

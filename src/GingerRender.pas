@@ -145,6 +145,8 @@ begin
     end
     else if Nodes[I] is TGingerTplWith then
       RegisterOwnBlocks(TGingerTplWith(Nodes[I]).Body, Overrides, Registered)
+    else if Nodes[I] is TGingerTplAutoescape then
+      RegisterOwnBlocks(TGingerTplAutoescape(Nodes[I]).Body, Overrides, Registered)
     else if Nodes[I] is TGingerTplSet then
       RegisterOwnBlocks(TGingerTplSet(Nodes[I]).Body, Overrides, Registered);
   end;
@@ -636,6 +638,7 @@ var
   CallerObj: TGingerCallerCallable;
   Positional, KwValues: TGingerValueArray;
   KwNames: TGingerStringArray;
+  SavedAutoescape: Boolean;
 begin
   Result := '';
   for I := 0 to High(Nodes) do
@@ -765,6 +768,24 @@ begin
             GingerEvalExpr(TGingerTplWith(Node).Exprs[J], Ctx));
         Result := Result + RenderBody(TGingerTplWith(Node).Body, Ctx, Lookup, Overrides);
       finally
+        Ctx.PopFrame;
+      end;
+    end
+    else if Node is TGingerTplAutoescape then
+    begin
+      // ADR-0023: scoped like {% with %} (matches upstream's
+      // parse_autoescape wrapping its body in nodes.Scope) -- a
+      // {% set %} inside doesn't leak out, and if the body raises,
+      // the try/finally still restores Ctx.Autoescape before the
+      // exception propagates (same ADR-0016 bug class as every other
+      // scoped construct touching a Ctx that may be reused).
+      Ctx.PushFrame;
+      SavedAutoescape := Ctx.Autoescape;
+      try
+        Ctx.Autoescape := GingerIsTruthy(GingerEvalExpr(TGingerTplAutoescape(Node).Expr, Ctx));
+        Result := Result + RenderBody(TGingerTplAutoescape(Node).Body, Ctx, Lookup, Overrides);
+      finally
+        Ctx.Autoescape := SavedAutoescape;
         Ctx.PopFrame;
       end;
     end

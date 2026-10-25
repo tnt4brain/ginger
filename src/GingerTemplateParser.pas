@@ -107,6 +107,7 @@ type
     function ParseFor: TGingerTplNode;
     function ParseSet: TGingerTplNode;
     function ParseWith: TGingerTplNode;
+    function ParseAutoescape: TGingerTplNode;
     function ParseBlock: TGingerTplNode;
     function ParseInclude: TGingerTplNode;
     function ParseExtends: TGingerTplNode;
@@ -248,6 +249,8 @@ begin
               Append(ParseSet)
             else if Keyword = 'with' then
               Append(ParseWith)
+            else if Keyword = 'autoescape' then
+              Append(ParseAutoescape)
             else if Keyword = 'block' then
               Append(ParseBlock)
             else if Keyword = 'include' then
@@ -262,7 +265,7 @@ begin
               Append(ParseCallBlock)
             else if Keyword = 'extends' then
               Fail('{% extends %} must be the first tag in the template')
-            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith', 'endblock', 'endmacro', 'endcall']) then
+            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith', 'endautoescape', 'endblock', 'endmacro', 'endcall']) then
               Fail('unexpected {% ' + Keyword + ' %}, no matching opening tag')
             else
               Fail('unknown tag {% ' + Keyword + ' %}');
@@ -471,6 +474,24 @@ begin
 
     Node.Body := ParseBody(['endwith'], StopKW);
     Advance; // consume "endwith"
+  except
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
+function TTplParser.ParseAutoescape: TGingerTplNode;
+var
+  Node: TGingerTplAutoescape;
+  StopKW: string;
+begin
+  Node := TGingerTplAutoescape.Create;
+  try
+    Node.Expr := GingerParseExpr(RestAfterFirstWord(Cur.Value));
+    Advance;
+    Node.Body := ParseBody(['endautoescape'], StopKW);
+    Advance; // consume "endautoescape"
   except
     Node.Free;
     raise;
@@ -807,6 +828,8 @@ var
       end
       else if Ns[I] is TGingerTplWith then
         Walk(TGingerTplWith(Ns[I]).Body)
+      else if Ns[I] is TGingerTplAutoescape then
+        Walk(TGingerTplAutoescape(Ns[I]).Body)
       else if Ns[I] is TGingerTplSet then
         Walk(TGingerTplSet(Ns[I]).Body);
     end;
@@ -910,6 +933,8 @@ begin
     end
     else if Nodes[I] is TGingerTplWith then
       CollectBlocks(TGingerTplWith(Nodes[I]).Body, Ext)
+    else if Nodes[I] is TGingerTplAutoescape then
+      CollectBlocks(TGingerTplAutoescape(Nodes[I]).Body, Ext)
     else if Nodes[I] is TGingerTplSet then
       // Only the block form ({% set x %}...{% endset %}) has a Body;
       // the inline form's Body is always empty (ADR-0013).

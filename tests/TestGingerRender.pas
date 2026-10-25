@@ -7,7 +7,7 @@ interface
 uses
   Classes, SysUtils, fpcunit, testregistry,
   GingerValue, GingerContext, GingerTemplateAst, GingerTemplateParser,
-  GingerFilters, GingerRender, GingerLoader;
+  GingerFilters, GingerEval, GingerRender, GingerLoader;
 
 type
   TTestGingerRender = class(TTestCase)
@@ -177,6 +177,26 @@ type
     procedure TestAutoescapeUpperPreservesSafety;
     procedure TestAutoescapeLowerPreservesSafety;
     procedure TestAutoescapeJoinEscapesSeparatorAndItems;
+    procedure TestAutoescapeTagVolatile;
+    procedure TestAutoescapeTagRestoresFlagWhenBodyRaises;
+    procedure TestNestedBlockInsideAutoescapeOverriddenThroughExtendsCallsSuper;
+    procedure TestAutoescapeWrappingAChildsOverrideIsCollectedByExtends;
+    procedure TestDuplicateBlockNameInsideAutoescapeRaises;
+    procedure TestMacroInsideAutoescapeDoesNotSeeAmbientLoop;
+    procedure TestIncludeInsideAutoescapeEscapes;
+    procedure TestCallerInsideAutoescapeStillSeesLeakGuard;
+    procedure TestAutoescapeTagDefinedOutsideCalledInsideEscapesUnlikeUpstream;
+    procedure TestAutoescapeTagFailsOpenForMacroDefinedOutsideCalledInsideFalseRegion;
+    procedure TestAutoescapeTagFailsOpenForChildBlockOverrideInsideFalseRegion;
+    procedure TestAutoescapeTagFailsOpenForCallerBodyInsideFalseRegion;
+    procedure TestAutoescapeTagFailsOpenForIncludeInsideFalseRegion;
+    procedure TestEnvironmentDefaultAutoescapeAppliesPerRender;
+    // Ported from Jinja's tests/test_ext.py::TestAutoEscape. Skips
+    // test_nonvolatile/test_volatile, which both depend on the |xmlattr
+    // filter Ginger doesn't have; TestAutoescapeTagVolatile above covers
+    // the same "expression, not a literal" case without it.
+    procedure TestUpstreamAutoescapeScopedSetting;
+    procedure TestUpstreamAutoescapeScoping;
     procedure TestAutoescapeExactEntities;
     // Ported from Jinja's tests/test_filters.py.
     procedure TestUpstreamFilterEscape;
@@ -1568,6 +1588,286 @@ begin
   Ctx.Autoescape := True;
   AssertEquals('&lt;foo&gt;<span>foo</span>',
     RenderOf('{{ ["<foo>", "<span>foo</span>"|safe]|join }}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeTagVolatile;
+begin
+  // The tag's argument is an ordinary expression, not limited to a
+  // literal -- evaluated fresh at render time (upstream's "volatile"
+  // case, free in a tree-walking interpreter that never bakes escaping
+  // into a compiled form).
+  Ctx.SetVar('foo', GingerBool(False));
+  AssertEquals('<b>', RenderOf('{% autoescape foo %}{{ "<b>" }}{% endautoescape %}'));
+  Ctx.SetVar('foo', GingerBool(True));
+  AssertEquals('&lt;b&gt;', RenderOf('{% autoescape foo %}{{ "<b>" }}{% endautoescape %}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeTagRestoresFlagWhenBodyRaises;
+var
+  DepthBefore: Integer;
+begin
+  // Same ADR-0016 bug class as every other scoped construct touching a
+  // Ctx that may be reused: a raising body must not leave Ctx.Autoescape
+  // stuck at whatever the tag set it to, nor leave an extra frame on
+  // the stack (the PopFrame half of the same finally).
+  Ctx.Autoescape := False;
+  DepthBefore := Ctx.FrameDepth;
+  try
+    RenderOf('{% autoescape true %}{% macro m(x) %}{{ x }}{% endmacro %}{{ m() }}{% endautoescape %}');
+    Fail('expected EGingerEvalError for a missing required macro argument');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: EGingerEvalError do ; // expected
+  end;
+  AssertEquals(False, Ctx.Autoescape);
+  AssertEquals(DepthBefore, Ctx.FrameDepth);
+end;
+
+procedure TTestGingerRender.TestNestedBlockInsideAutoescapeOverriddenThroughExtendsCallsSuper;
+begin
+  // Confirms RegisterOwnBlocks/CollectBlocks/CheckNoDuplicateBlockNames
+  // all walk into {% autoescape %}'s Body -- a block nested inside one,
+  // overridden through extends, calling super() -- the exact
+  // tree-walker-omission bug class that bit ADR-0012/ADR-0014. The
+  // base's own autoescape wrapper stays live for the whole render,
+  // since the base's top-level tree (not the child's) is what actually
+  // gets walked; super()'s content renders under the same active
+  // Ctx.Autoescape as the overriding block. Ginger-specific: upstream
+  // compiles each block as an independent top-level function and would
+  // render "Child+Base: <b>" here (see ADR-0023 Consequences) -- this
+  // pins the current, safe-direction output; expected to flip under
+  // ADR-0024's fix, not a regression if it does.
+  Dict.SetTemplate('base.txt',
+    '{% autoescape true %}{% block body %}Base: {{ "<b>" }}{% endblock %}{% endautoescape %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block body %}Child+{{ super() }}{% endblock %}');
+  AssertEquals('Child+Base: &lt;b&gt;', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestAutoescapeWrappingAChildsOverrideIsCollectedByExtends;
+begin
+  // Discriminates CollectBlocks specifically (the previous test's
+  // wrapper sits in base.txt, which never reaches CollectBlocks --
+  // only the extending child's own tree does). Without the
+  // TGingerTplAutoescape branch there, the block nested inside the
+  // child's {% autoescape %} wrapper would never be found at all, and
+  // the base's own default body would render instead of the override.
+  // Deliberately not asserting anything about escaping -- just that
+  // the override is found.
+  Dict.SetTemplate('base.txt', '{% block body %}Base{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}' +
+    '{% autoescape true %}{% block body %}Child{% endblock %}{% endautoescape %}');
+  AssertEquals('Child', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestDuplicateBlockNameInsideAutoescapeRaises;
+begin
+  // Discriminates CheckNoDuplicateBlockNames's own Walk: one of the two
+  // same-named blocks sits inside {% autoescape %}. Mirrors
+  // TestDuplicateBlockNameInIfElseRaises's shape and exception check.
+  try
+    RenderOf('{% autoescape true %}{% block x %}A{% endblock %}{% endautoescape %}' +
+      '{% block x %}B{% endblock %}');
+    Fail('expected a "block defined twice" error');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: EGingerTemplateParseError do ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestMacroInsideAutoescapeDoesNotSeeAmbientLoop;
+begin
+  // Discriminates TplNodesReferenceName specifically: under dynamic
+  // scoping, whether the macro's own frame rebinds "loop" to Undefined
+  // depends entirely on TplNodesReferenceName having found the "loop"
+  // reference buried inside {% autoescape %} at definition time -- the
+  // call site itself doesn't care where inside the macro body the
+  // reference sits. Same shape as
+  // TestMacroCalledFromForBodyDoesNotSeeAmbientLoop, with the only
+  // "loop" reference moved inside the tag.
+  AssertEquals('[][]', RenderOf(
+    '{% macro m() %}{% autoescape true %}[{{ loop.index }}]{% endautoescape %}{% endmacro %}' +
+    '{% for x in [1, 2] %}{{ m() }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestIncludeInsideAutoescapeEscapes;
+begin
+  // {% include %} shares Ctx directly (ADR-0021), so turning
+  // escaping ON via {% autoescape true %} reaches the included
+  // template for free, no special-casing needed. This is the SAFE
+  // direction of the same deviation TestAutoescapeTagFailsOpenForIncludeInsideFalseRegion
+  // pins the dangerous direction of: upstream compiles an included
+  // template independently, under its own per-name eval_ctx, so
+  // wrapping the {% include %} tag in {% autoescape true %} would do
+  // nothing there if that included template's own environment default
+  // is off -- Ginger escapes here where upstream, in that case, would
+  // not. Ginger escapes MORE than upstream, never less.
+  Dict.SetTemplate('main.txt', '{% autoescape true %}{% include "p.txt" %}{% endautoescape %}');
+  Dict.SetTemplate('p.txt', '{{ "<b>" }}');
+  Ctx.Autoescape := False;
+  AssertEquals('&lt;b&gt;', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestCallerInsideAutoescapeStillSeesLeakGuard;
+begin
+  // The macro's only caller() reference sits inside {% autoescape %} --
+  // if TplNodesReferenceName didn't walk into TGingerTplAutoescape's
+  // Body, UsesCaller would come back False and caller() would render
+  // as Undefined's empty string instead of the call site's body.
+  AssertEquals('[X]',
+    RenderOf('{% macro m() %}{% autoescape true %}[{{ caller() }}]{% endautoescape %}{% endmacro %}' +
+      '{% call m() %}X{% endcall %}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeTagDefinedOutsideCalledInsideEscapesUnlikeUpstream;
+begin
+  // Documented deviation (ADR-0023 Consequences), safe direction: a
+  // macro defined outside any {% autoescape %} tag but called inside
+  // one escapes in Ginger (body renders under the live Ctx.Autoescape
+  // at the call site) where upstream renders unescaped (body compiled
+  // once, outside the tag, with escaping fixed off at that definition
+  // site). Ginger escapes MORE than upstream here, never less.
+  Ctx.Autoescape := False;
+  AssertEquals('&lt;b&gt;', RenderOf(
+    '{% macro m() %}{{ "<b>" }}{% endmacro %}' +
+    '{% autoescape true %}{{ m() }}{% endautoescape %}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeTagFailsOpenForMacroDefinedOutsideCalledInsideFalseRegion;
+begin
+  // Documented deviation (ADR-0023 Consequences), DANGEROUS direction,
+  // a real gap not just a difference: with an escaping-on baseline (the
+  // realistic case for a page that defaults to autoescape), a macro
+  // defined outside any {% autoescape %} tag renders UNESCAPED when
+  // called inside {% autoescape false %} -- Ginger's body reads
+  // whatever Ctx.Autoescape is live right now, while upstream's
+  // compiled body would still escape (fixed at the definition site's
+  // escaping-on baseline, unaffected by a {% autoescape false %}
+  // region it's merely called from inside). Fixing this is ADR-0024;
+  // this test pins the CURRENT (unsafe) behavior so the fix has a
+  // concrete regression check to flip.
+  Ctx.Autoescape := True;
+  AssertEquals('<b>', RenderOf(
+    '{% macro m(x) %}{{ x }}{% endmacro %}' +
+    '{% autoescape false %}{{ m("<b>") }}{% endautoescape %}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeTagFailsOpenForChildBlockOverrideInsideFalseRegion;
+begin
+  // Documented deviation (ADR-0023 Consequences), same dangerous
+  // direction as the macro case, for {% block %}: with an escaping-on
+  // Environment default, a child's block override renders UNESCAPED
+  // because it executes while the base template's
+  // {% autoescape false %} wrapper is still active on Ctx -- upstream
+  // would still escape, since the child's block function compiles
+  // under its own module-level (escaping-on) eval context, unaffected
+  // by anything in the base template's source. Also ADR-0024's to fix.
+  Env.DefaultAutoescape := True;
+  Dict.SetTemplate('base.txt',
+    '{% autoescape false %}{% block body %}{% endblock %}{% endautoescape %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block body %}{{ "<b>" }}{% endblock %}');
+  AssertEquals('<b>', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestAutoescapeTagFailsOpenForCallerBodyInsideFalseRegion;
+begin
+  // Same dangerous direction, for caller(): upstream compiles a
+  // {% call %} site's caller body via the same frame.inner()-shares-
+  // eval_ctx mechanism as a macro body, so its escaping is fixed where
+  // the {% call %} tag itself is written -- here, outside any
+  // {% autoescape %} tag, at the escaping-on baseline. Ginger reads
+  // whatever Ctx.Autoescape is live when caller() actually runs, which
+  // is False inside the macro's own {% autoescape false %} region.
+  // Also ADR-0024's to fix (TGingerCallerCallable.Call needs the
+  // {% call %} site's captured mode, not the live one -- super()
+  // instead needs the render-entry baseline, a separate fix covering
+  // RenderSuperHook and the block-chain rendering path).
+  Ctx.Autoescape := True;
+  AssertEquals('<b>', RenderOf(
+    '{% macro m() %}{% autoescape false %}{{ caller() }}{% endautoescape %}{% endmacro %}' +
+    '{% call m() %}{{ "<b>" }}{% endcall %}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeTagFailsOpenForIncludeInsideFalseRegion;
+begin
+  // Same dangerous direction, for {% include %}: upstream renders an
+  // included template via its OWN compiled root function
+  // (template.root_render_func), using that template's own per-name
+  // eval_ctx -- entirely independent of whatever {% autoescape %}
+  // region the {% include %} tag sits inside in the including
+  // template. Ginger's "share Ctx directly" design (ADR-0021) means
+  // the included template reads the same live, just-changed
+  // Ctx.Autoescape instead. Arguably the most realistic case of the
+  // four: a trusted-HTML region that includes a partial rendering user
+  // data.
+  Env.DefaultAutoescape := True;
+  Dict.SetTemplate('main.txt', '{% autoescape false %}{% include "p.txt" %}{% endautoescape %}');
+  Dict.SetTemplate('p.txt', '{{ "<b>" }}');
+  AssertEquals('<b>', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestEnvironmentDefaultAutoescapeAppliesPerRender;
+begin
+  Dict.SetTemplate('main.txt', '{{ "<b>" }}');
+  Env.DefaultAutoescape := True;
+  AssertEquals('&lt;b&gt;', Env.RenderTemplate('main.txt', Ctx));
+  Env.DefaultAutoescape := False;
+  AssertEquals('<b>', Env.RenderTemplate('main.txt', Ctx));
+  // The environment's default can only turn escaping ON, never off: a
+  // caller who already set Ctx.Autoescape := True (ADR-0021's own
+  // documented recipe) keeps getting escaped output even through a
+  // default-constructed (DefaultAutoescape = False) environment, and
+  // the flag is restored afterwards rather than left stuck on a Ctx
+  // that may be reused for the next render.
+  Ctx.Autoescape := True;
+  Env.DefaultAutoescape := False;
+  AssertEquals('&lt;b&gt;', Env.RenderTemplate('main.txt', Ctx));
+  AssertEquals(True, Ctx.Autoescape);
+end;
+
+procedure TTestGingerRender.TestUpstreamAutoescapeScopedSetting;
+var
+  Words: TTestStringArray;
+begin
+  // test_ext.py::TestAutoEscape.test_scoped_setting, verbatim --
+  // compared word-by-word (SplitOnWhitespace) matching the upstream
+  // assertion's own ".split() == [...]", since Ginger has no
+  // trim_blocks/lstrip_blocks equivalent to the test's own indentation.
+  Ctx.Autoescape := True;
+  Words := SplitOnWhitespace(RenderOf(
+    #10 + '        {{ "<HelloWorld>" }}' + #10 +
+    '        {% autoescape false %}' + #10 +
+    '            {{ "<HelloWorld>" }}' + #10 +
+    '        {% endautoescape %}' + #10 +
+    '        {{ "<HelloWorld>" }}' + #10 + '    '));
+  AssertEquals(3, Length(Words));
+  AssertEquals('&lt;HelloWorld&gt;', Words[0]);
+  AssertEquals('<HelloWorld>', Words[1]);
+  AssertEquals('&lt;HelloWorld&gt;', Words[2]);
+
+  Ctx.Autoescape := False;
+  Words := SplitOnWhitespace(RenderOf(
+    #10 + '        {{ "<HelloWorld>" }}' + #10 +
+    '        {% autoescape true %}' + #10 +
+    '            {{ "<HelloWorld>" }}' + #10 +
+    '        {% endautoescape %}' + #10 +
+    '        {{ "<HelloWorld>" }}' + #10 + '    '));
+  AssertEquals(3, Length(Words));
+  AssertEquals('<HelloWorld>', Words[0]);
+  AssertEquals('&lt;HelloWorld&gt;', Words[1]);
+  AssertEquals('<HelloWorld>', Words[2]);
+end;
+
+procedure TTestGingerRender.TestUpstreamAutoescapeScoping;
+begin
+  // test_ext.py::TestAutoEscape.test_scoping, verbatim (the upstream
+  // source itself has no whitespace between these tags).
+  Ctx.Autoescape := False;
+  Ctx.SetVar('x', GingerInt(1));
+  AssertEquals('&lt;x&gt;1<y>',
+    RenderOf('{% autoescape true %}{% set x = "<x>" %}{{ x }}{% endautoescape %}{{ x }}{{ "<y>" }}'));
 end;
 
 initialization

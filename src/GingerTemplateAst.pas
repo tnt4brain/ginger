@@ -87,6 +87,21 @@ type
     function ToSExpr: string; override;
   end;
 
+  // {% autoescape Expr %} Body {% endautoescape %} (ADR-0023). Expr need
+  // not be a literal -- it's evaluated fresh at render time, same as any
+  // other expression ({% autoescape foo %} is upstream's "volatile" case,
+  // free in a tree-walking interpreter that never bakes escaping into a
+  // compiled form). Scoped like {% with %}: a {% set %} inside doesn't
+  // leak out, matching upstream's parse_autoescape wrapping its body in
+  // nodes.Scope.
+  TGingerTplAutoescape = class(TGingerTplNode)
+  public
+    Expr: TGingerNode;
+    Body: TGingerTplNodeArray;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
   // {% block BlockName %} Body {% endblock %}
   // Body is this template's own content for the block: the default, when
   // this template is the one actually rendered, or the fallback a child
@@ -336,6 +351,20 @@ begin
   Result := '(with (' + S + ') (' + DumpTplNodes(Body) + '))';
 end;
 
+{ TGingerTplAutoescape }
+
+destructor TGingerTplAutoescape.Destroy;
+begin
+  Expr.Free;
+  FreeTplNodes(Body);
+  inherited Destroy;
+end;
+
+function TGingerTplAutoescape.ToSExpr: string;
+begin
+  Result := '(autoescape ' + DumpNode(Expr) + ' (' + DumpTplNodes(Body) + '))';
+end;
+
 { TGingerTplBlock }
 
 destructor TGingerTplBlock.Destroy;
@@ -515,6 +544,11 @@ begin
       for J := 0 to High(TGingerTplWith(Node).Exprs) do
         if ExprReferencesName(TGingerTplWith(Node).Exprs[J], Name) then Exit(True);
       if TplNodesReferenceName(TGingerTplWith(Node).Body, Name) then Exit(True);
+    end
+    else if Node is TGingerTplAutoescape then
+    begin
+      if ExprReferencesName(TGingerTplAutoescape(Node).Expr, Name) or
+         TplNodesReferenceName(TGingerTplAutoescape(Node).Body, Name) then Exit(True);
     end
     else if Node is TGingerTplBlock then
     begin

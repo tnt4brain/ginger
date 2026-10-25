@@ -46,6 +46,15 @@ type
     CacheNodes: array of TGingerTplNodeArray;
     function FindCached(const Name: string; out Nodes: TGingerTplNodeArray): Boolean;
   public
+    // Applied to Ctx.Autoescape for the duration of every RenderTemplate
+    // call through this environment (ADR-0023), restored to whatever it
+    // was before the call afterwards -- the environment's setting always
+    // wins for a render it drives directly, matching the Flask-style
+    // "set it once on the environment" story real Jinja's own
+    // Environment(autoescape=...) supports. A caller wanting a *nested*
+    // render to differ uses {% autoescape %} inside the template, or
+    // calls GingerRenderTemplate directly instead of going through here.
+    DefaultAutoescape: Boolean;
     destructor Destroy; override;
     property Loader: TGingerLoaderFunc read FLoader write FLoader;
     // Raises EGingerTemplateNotFound if Loader is unassigned or returns False.
@@ -160,6 +169,8 @@ begin
 end;
 
 function TGingerEnvironment.RenderTemplate(const Name: string; Ctx: TGingerContext): string;
+var
+  SavedAutoescape: Boolean;
 begin
   // A render-scoped frame, popped (and anything it owns, e.g. a
   // top-level macro, freed) when this call returns -- without it,
@@ -175,10 +186,18 @@ begin
   // recursively, and import's ModuleCtx.DumpFrame(0)/
   // TakeOwnedObjects(0) specifically depend on a module's top-level
   // bindings landing in *that* frame, not one more level in.
+  SavedAutoescape := Ctx.Autoescape;
   Ctx.PushFrame;
   try
+    // The environment's default can only turn escaping ON for this
+    // render, never off -- an unset (False) DefaultAutoescape must
+    // never undo a caller's own Ctx.Autoescape := True (ADR-0021's own
+    // documented recipe), or a zero-valued Boolean would silently
+    // defeat an XSS-defense switch.
+    Ctx.Autoescape := Ctx.Autoescape or DefaultAutoescape;
     Result := GingerRenderTemplate(GetTemplate(Name), Ctx, @GetTemplate);
   finally
+    Ctx.Autoescape := SavedAutoescape;
     Ctx.PopFrame;
   end;
 end;

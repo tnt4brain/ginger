@@ -3,6 +3,8 @@
 ## Status
 Accepted (2026-10-25). Amended by ADR-0022 (2026-10-25): `upper`/`lower`
 now keep `Safe`, and `join` is escaping-aware under autoescape.
+Amended by ADR-0023 (2026-10-25): the `{% autoescape %}` tag and an
+`Environment`-level default, both deferred here, are now implemented.
 
 ## Context
 Real Jinja escapes HTML special characters (`&`, `<`, `>`, `'`, `"`) in
@@ -144,16 +146,9 @@ there was never anything to preserve, so it was never a real
 discriminator for the gap this ADR originally described.)
 
 ## Consequences
-Autoescape is opt-in (`Ctx.Autoescape := True`), not yet exposed as an
-`Environment`-level setting or a `{% autoescape %}` block tag - a
-caller wanting it on for every render sets the flag on their shared
-`Ctx` once. Both remain natural, small follow-ups, deferred to
-ADR-0023: the `{% autoescape %}` tag is one node plus a
-push/pop-in-try/finally of `Ctx.Autoescape` around its body (the same
-shape ADR-0016 already established for every other scoped-flag), and
-an `Environment`-level default is a one-line default to apply when
-constructing a render's `Ctx`. Neither was needed to prove the core
-mechanism correct, which is what this ADR actually had to settle.
+Autoescape was opt-in (`Ctx.Autoescape := True`) at the time this ADR
+shipped, with neither an `Environment`-level setting nor a
+`{% autoescape %}` block tag - both landed in ADR-0023.
 `upper`/`lower`/`join` dropping Safe was closed by ADR-0022; the
 single-character-string path of `first`/`last` is the one remaining
 spot a filter still drops Safe.

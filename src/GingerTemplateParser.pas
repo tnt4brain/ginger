@@ -464,41 +464,76 @@ begin
   Result := Node;
 end;
 
+// Recursively finds every {% block %} in Nodes -- including ones nested
+// inside {% if %}/{% for %} -- and moves each one's Body into Ext's
+// (BlockNames, BlockBodies), consuming it (Body set to nil) so Nodes can
+// still be freed safely afterwards. If the same name is found more than
+// once at this level (e.g. one in each branch of an if/else), only the
+// first is kept: the child's control flow around block tags is never
+// evaluated, so which textual occurrence "wins" is a parse-time, not a
+// render-time, decision (ADR-0008) -- matching how Jinja itself resolves
+// block names statically. Does not descend into a block's own body
+// (no block-inside-block) or into {% set %}'s block form; neither has a
+// use case yet.
+procedure CollectBlocks(const Nodes: TGingerTplNodeArray; Ext: TGingerTplExtends);
+var
+  I, J: Integer;
+  Blk: TGingerTplBlock;
+  AlreadyHave: Boolean;
+begin
+  for I := 0 to High(Nodes) do
+  begin
+    if Nodes[I] is TGingerTplBlock then
+    begin
+      Blk := TGingerTplBlock(Nodes[I]);
+      AlreadyHave := False;
+      for J := 0 to High(Ext.BlockNames) do
+        if Ext.BlockNames[J] = Blk.BlockName then
+        begin
+          AlreadyHave := True;
+          Break;
+        end;
+      if not AlreadyHave then
+      begin
+        SetLength(Ext.BlockNames, Length(Ext.BlockNames) + 1);
+        SetLength(Ext.BlockBodies, Length(Ext.BlockBodies) + 1);
+        Ext.BlockNames[High(Ext.BlockNames)] := Blk.BlockName;
+        Ext.BlockBodies[High(Ext.BlockBodies)] := Blk.Body;
+        Blk.Body := nil; // ownership moved into Ext; avoid a double free
+      end;
+    end
+    else if Nodes[I] is TGingerTplIf then
+    begin
+      for J := 0 to High(TGingerTplIf(Nodes[I]).Branches) do
+        CollectBlocks(TGingerTplIf(Nodes[I]).Branches[J].Body, Ext);
+    end
+    else if Nodes[I] is TGingerTplFor then
+    begin
+      CollectBlocks(TGingerTplFor(Nodes[I]).Body, Ext);
+      CollectBlocks(TGingerTplFor(Nodes[I]).ElseBody, Ext);
+    end
+    else if Nodes[I] is TGingerTplWith then
+      CollectBlocks(TGingerTplWith(Nodes[I]).Body, Ext);
+  end;
+end;
+
 function TTplParser.ParseExtends: TGingerTplNode;
 var
   Node: TGingerTplExtends;
   Rest: TGingerTplNodeArray;
   StopKW: string;
-  I: Integer;
-  Blk: TGingerTplBlock;
 begin
   Node := TGingerTplExtends.Create;
   try
     Node.ParentExpr := GingerParseExpr(RestAfterFirstWord(Cur.Value));
     Advance;
     Rest := ParseBody([], StopKW);
-    try
-      // Sort the child's remaining body: a top-level block becomes a
-      // named override; anything else produces no output once a template
-      // extends something (ADR-0007), so it is simply freed here.
-      for I := 0 to High(Rest) do
-      begin
-        if Rest[I] is TGingerTplBlock then
-        begin
-          Blk := TGingerTplBlock(Rest[I]);
-          SetLength(Node.BlockNames, Length(Node.BlockNames) + 1);
-          SetLength(Node.BlockBodies, Length(Node.BlockBodies) + 1);
-          Node.BlockNames[High(Node.BlockNames)] := Blk.BlockName;
-          Node.BlockBodies[High(Node.BlockBodies)] := Blk.Body;
-          Blk.Body := nil; // ownership moved into Node; avoid a double free
-          Blk.Free;
-        end
-        else
-          Rest[I].Free;
-      end;
-    finally
-      Rest := nil; // every element was freed or ownership-moved above
-    end;
+    // Anything other than a {% block %} -- found anywhere, including
+    // nested inside if/for -- produces no output once a template extends
+    // something (ADR-0007/0008), so the whole tree is freed once every
+    // block body has been moved out of it.
+    CollectBlocks(Rest, Node);
+    FreeTplNodes(Rest);
   except
     Node.Free;
     raise;

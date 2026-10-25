@@ -9,7 +9,15 @@ uses
 
 type
   TGingerValueKind = (gvUndefined, gvNone, gvBool, gvInt, gvFloat, gvString,
-    gvList, gvDict);
+    gvList, gvDict, gvCallable);
+
+  // Returns a string rather than a TGingerValue -- a method-pointer type
+  // cannot return the very record type it is itself declared a field of
+  // (TGingerValue would still be incomplete). A rendered string is exactly
+  // what the one caller (super(), see GingerRender's ADR-0008) needs, so
+  // this is narrow by design, not a stopgap: it exists to make a handful
+  // of builtins real values, not to open up general user-defined callables.
+  TGingerCallableFunc = function: string of object;
 
   TGingerValue = record
     Kind: TGingerValueKind;
@@ -23,6 +31,7 @@ type
     // would mutually reference TGingerValue before either is complete.
     DictKeys: array of string;
     DictVals: array of TGingerValue;
+    CallableVal: TGingerCallableFunc;
   end;
 
   TGingerValueArray = array of TGingerValue;
@@ -37,6 +46,7 @@ function GingerFloat(V: Double): TGingerValue;
 function GingerStr(const V: string): TGingerValue;
 function GingerList(const Items: TGingerValueArray): TGingerValue;
 function GingerEmptyDict: TGingerValue;
+function GingerCallable(V: TGingerCallableFunc): TGingerValue;
 
 function GingerIsTruthy(const V: TGingerValue): Boolean;
 // Python str()-style rendering, used both for {{ output }} and for the
@@ -103,6 +113,13 @@ function GingerEmptyDict: TGingerValue;
 begin
   Result := Default(TGingerValue);
   Result.Kind := gvDict;
+end;
+
+function GingerCallable(V: TGingerCallableFunc): TGingerValue;
+begin
+  Result := Default(TGingerValue);
+  Result.Kind := gvCallable;
+  Result.CallableVal := V;
 end;
 
 function GingerIsTruthy(const V: TGingerValue): Boolean;

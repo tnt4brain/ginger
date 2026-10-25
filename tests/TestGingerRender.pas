@@ -54,6 +54,13 @@ type
     procedure TestExtendsMultiLevelChainNearestOverrideWins;
     procedure TestExtendsMustBeFirstTagIsAnError;
     procedure TestExtendsWithoutEnvironmentRaises;
+    // ADR-0008: super() and nested block overrides.
+    procedure TestExtendsBlockNestedInsideIf;
+    procedure TestExtendsDuplicateBlockNameInIfElseFirstWins;
+    procedure TestSuperCallsParentBlock;
+    procedure TestSuperInMultiLevelChainResolvesToNextLink;
+    procedure TestSuperComposesWithFilter;
+    procedure TestSuperRaisesWithNoParentBlock;
   end;
 
 implementation
@@ -292,6 +299,70 @@ begin
     end;
   finally
     FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerRender.TestExtendsBlockNestedInsideIf;
+begin
+  Dict.SetTemplate('base.txt', '[{% block body %}Default{% endblock %}]');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% if true %}{% block body %}Nested{% endblock %}{% endif %}');
+  AssertEquals('[Nested]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestExtendsDuplicateBlockNameInIfElseFirstWins;
+begin
+  Dict.SetTemplate('base.txt', '[{% block body %}Default{% endblock %}]');
+  // The child's own if/else is never evaluated for picking a block
+  // override -- the first occurrence found by the parser's tree walk
+  // (the "if" branch, before "else") wins (ADR-0008).
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}' +
+    '{% if false %}{% block body %}FromIf{% endblock %}' +
+    '{% else %}{% block body %}FromElse{% endblock %}{% endif %}');
+  AssertEquals('[FromIf]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSuperCallsParentBlock;
+begin
+  Dict.SetTemplate('base.txt', '{% block body %}Base{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block body %}Child+{{ super() }}{% endblock %}');
+  AssertEquals('Child+Base', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSuperInMultiLevelChainResolvesToNextLink;
+begin
+  Dict.SetTemplate('base.txt', '{% block body %}Base{% endblock %}');
+  Dict.SetTemplate('mid.txt',
+    '{% extends "base.txt" %}{% block body %}Mid+{{ super() }}{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "mid.txt" %}{% block body %}Child+{{ super() }}{% endblock %}');
+  // Each super() resolves to the *next* link in the chain, not straight
+  // to the base: child's super() reaches mid's override, whose own
+  // super() then reaches base's own content.
+  AssertEquals('Child+Mid+Base', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSuperComposesWithFilter;
+begin
+  Dict.SetTemplate('base.txt', '{% block body %}base{% endblock %}');
+  Dict.SetTemplate('child.txt',
+    '{% extends "base.txt" %}{% block body %}{{ super()|upper }}{% endblock %}');
+  // super() is a real value flowing through normal evaluation, not a
+  // text-substitution special case -- it composes with filters.
+  AssertEquals('BASE', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSuperRaisesWithNoParentBlock;
+begin
+  Dict.SetTemplate('base.txt', '{% block body %}{{ super() }}{% endblock %}');
+  try
+    Env.RenderTemplate('base.txt', Ctx);
+    Fail('expected an error calling super() with no parent block');
+  except
+    on E: Exception do
+      ; // expected
   end;
 end;
 

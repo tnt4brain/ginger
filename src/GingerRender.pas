@@ -29,24 +29,86 @@ function GingerRenderTemplate(const Nodes: TGingerTplNodeArray; Ctx: TGingerCont
 implementation
 
 type
+  TGingerTplNodeArrayArray = array of TGingerTplNodeArray;
+
+  // Bodies holds every level's override for this name, nearest-first --
+  // not just the nearest winner -- so super() (ADR-0008) can walk from a
+  // block's override to whatever it is overriding.
   TGingerBlockOverride = record
     Name: string;
-    Body: TGingerTplNodeArray;
+    Bodies: TGingerTplNodeArrayArray;
   end;
   TGingerBlockOverrideArray = array of TGingerBlockOverride;
 
-function FindBlockOverride(const Overrides: TGingerBlockOverrideArray;
-  const Name: string; out Body: TGingerTplNodeArray): Boolean;
+function OverrideIndex(const Overrides: TGingerBlockOverrideArray; const Name: string): Integer;
 var
   I: Integer;
 begin
   for I := 0 to High(Overrides) do
-    if Overrides[I].Name = Name then
-    begin
-      Body := Overrides[I].Body;
-      Exit(True);
-    end;
-  Result := False;
+    if Overrides[I].Name = Name then Exit(I);
+  Result := -1;
+end;
+
+function FindBlockOverride(const Overrides: TGingerBlockOverrideArray;
+  const Name: string; out Bodies: TGingerTplNodeArrayArray): Boolean;
+var
+  Idx: Integer;
+begin
+  Idx := OverrideIndex(Overrides, Name);
+  if Idx < 0 then Exit(False);
+  Bodies := Overrides[Idx].Bodies;
+  Result := True;
+end;
+
+function RenderBody(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
+  Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray): string; forward;
+
+// Renders one link of a block's override chain (Chain[Index]), making
+// "super" available inside it as a callable that renders Chain[Index+1]
+// -- an ordinary frame-scoped template variable for the duration of this
+// one render, exactly like a {% with %} binding. Calling super() past
+// the chain's last link raises, matching Jinja's "no parent block".
+type
+  TGingerSuperChain = class
+  private
+    Chain: TGingerTplNodeArrayArray;
+    Index: Integer;
+    Ctx: TGingerContext;
+    Lookup: TGingerTemplateLookup;
+    Overrides: TGingerBlockOverrideArray;
+    function RenderSuperHook: string;
+  public
+    function RenderCurrent: string;
+  end;
+
+function TGingerSuperChain.RenderSuperHook: string;
+var
+  Next: TGingerSuperChain;
+begin
+  if Index + 1 > High(Chain) then
+    raise EGingerEvalError.Create('Ginger: super() called with no parent block to call');
+  Next := TGingerSuperChain.Create;
+  try
+    Next.Chain := Chain;
+    Next.Index := Index + 1;
+    Next.Ctx := Ctx;
+    Next.Lookup := Lookup;
+    Next.Overrides := Overrides;
+    Result := Next.RenderCurrent;
+  finally
+    Next.Free;
+  end;
+end;
+
+function TGingerSuperChain.RenderCurrent: string;
+begin
+  Ctx.PushFrame;
+  try
+    Ctx.SetVar('super', GingerCallable(@RenderSuperHook));
+    Result := RenderBody(Chain[Index], Ctx, Lookup, Overrides);
+  finally
+    Ctx.PopFrame;
+  end;
 end;
 
 // Walks from Nodes upward through however many {% extends %} links are
@@ -59,20 +121,24 @@ function ResolveExtendsChain(const Nodes: TGingerTplNodeArray; Ctx: TGingerConte
 var
   Ext: TGingerTplExtends;
   ParentName: TGingerValue;
-  I: Integer;
-  Existing: TGingerTplNodeArray;
+  I, Idx: Integer;
 begin
   if (Length(Nodes) <> 1) or not (Nodes[0] is TGingerTplExtends) then
     Exit(Nodes);
 
   Ext := TGingerTplExtends(Nodes[0]);
   for I := 0 to High(Ext.BlockNames) do
-    if not FindBlockOverride(Overrides, Ext.BlockNames[I], Existing) then
+  begin
+    Idx := OverrideIndex(Overrides, Ext.BlockNames[I]);
+    if Idx < 0 then
     begin
       SetLength(Overrides, Length(Overrides) + 1);
-      Overrides[High(Overrides)].Name := Ext.BlockNames[I];
-      Overrides[High(Overrides)].Body := Ext.BlockBodies[I];
+      Idx := High(Overrides);
+      Overrides[Idx].Name := Ext.BlockNames[I];
     end;
+    SetLength(Overrides[Idx].Bodies, Length(Overrides[Idx].Bodies) + 1);
+    Overrides[Idx].Bodies[High(Overrides[Idx].Bodies)] := Ext.BlockBodies[I];
+  end;
 
   if not Assigned(Lookup) then
     raise EGingerEvalError.Create(
@@ -92,7 +158,8 @@ var
   Node: TGingerTplNode;
   Items: TGingerValueArray;
   IterVal, NameVal: TGingerValue;
-  OverrideBody: TGingerTplNodeArray;
+  OverrideBodies, FullChain: TGingerTplNodeArrayArray;
+  SuperChain: TGingerSuperChain;
 begin
   Result := '';
   for I := 0 to High(Nodes) do
@@ -168,10 +235,26 @@ begin
     end
     else if Node is TGingerTplBlock then
     begin
-      if FindBlockOverride(Overrides, TGingerTplBlock(Node).BlockName, OverrideBody) then
-        Result := Result + RenderBody(OverrideBody, Ctx, Lookup, Overrides)
+      // The full super() chain: every override, nearest-first, with this
+      // template's own body as the implicit last link (see ADR-0008).
+      if FindBlockOverride(Overrides, TGingerTplBlock(Node).BlockName, OverrideBodies) then
+        FullChain := OverrideBodies
       else
-        Result := Result + RenderBody(TGingerTplBlock(Node).Body, Ctx, Lookup, Overrides);
+        FullChain := nil;
+      SetLength(FullChain, Length(FullChain) + 1);
+      FullChain[High(FullChain)] := TGingerTplBlock(Node).Body;
+
+      SuperChain := TGingerSuperChain.Create;
+      try
+        SuperChain.Chain := FullChain;
+        SuperChain.Index := 0;
+        SuperChain.Ctx := Ctx;
+        SuperChain.Lookup := Lookup;
+        SuperChain.Overrides := Overrides;
+        Result := Result + SuperChain.RenderCurrent;
+      finally
+        SuperChain.Free;
+      end;
     end
     else if Node is TGingerTplInclude then
     begin

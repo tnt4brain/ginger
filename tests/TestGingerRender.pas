@@ -109,6 +109,9 @@ type
     procedure TestUpstreamThreeLevelSuperChain;
     procedure TestUpstreamCallerUndefinedWithoutCallBlock;
     procedure TestUpstreamCallBlockInsideFor;
+    // ADR-0015: whitespace control threads through parsing/rendering
+    // with no changes needed above the lexer.
+    procedure TestWhitespaceControlInForLoopProducesNoStrayNewlines;
   end;
 
 implementation
@@ -800,6 +803,19 @@ begin
   AssertEquals('[1][2][3]', RenderOf(
     '{% macro dump(x) %}[{{ caller() }}]{% endmacro %}' +
     '{% for item in [1, 2, 3] %}{% call dump(item) %}{{ item }}{% endcall %}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestWhitespaceControlInForLoopProducesNoStrayNewlines;
+begin
+  // Written the way a real, readable template would be -- the tag's
+  // own line's indentation and newline must not leak into the output
+  // on every iteration, even though the lexer only ever sees this
+  // source once (ADR-0015).
+  Ctx.SetVar('seq', GingerList([GingerInt(1), GingerInt(2), GingerInt(3)]));
+  AssertEquals('123', RenderOf(
+    '{% for i in seq -%}' + #10 +
+    '  {{ i }}' + #10 +
+    '{%- endfor %}'));
 end;
 
 initialization

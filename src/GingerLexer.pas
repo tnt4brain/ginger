@@ -27,9 +27,22 @@ type
 // consumed and produce no token, matching Jinja's behaviour. Does not
 // parse expression/statement contents yet - tkOutput/tkStatement carry
 // their raw inner text for a later parsing stage.
+//
+// Whitespace control: a "-" immediately after an opening delimiter
+// ("{{-"/"{%-"/"{#-", no space) strips all trailing whitespace --
+// including newlines -- from the text immediately before the tag; a
+// "-" immediately before a closing delimiter ("-}}"/"-%}"/"-#}")
+// strips all leading whitespace from the text immediately after it.
+// Manual "-" control always strips *all* adjacent whitespace, more
+// aggressively than Jinja's separate (and still unimplemented)
+// trim_blocks/lstrip_blocks environment options, which only ever
+// remove a single newline automatically.
 function GingerLex(const Source: string): TGingerTokenArray;
 
 implementation
+
+const
+  WhitespaceChars = [' ', #9, #10, #13];
 
 function GingerLex(const Source: string): TGingerTokenArray;
 var
@@ -57,16 +70,35 @@ var
         Inc(Line);
   end;
 
-  procedure FlushText(UpTo: Integer);
+  // Always counts lines over the untouched source range, even when the
+  // emitted text itself is trimmed -- line numbers stay accurate
+  // regardless of whitespace control stripping whitespace that
+  // happened to contain newlines.
+  procedure FlushText(UpTo: Integer; StripTrailing: Boolean);
   var
     S: string;
+    TrimLen: Integer;
   begin
-    if UpTo > TextStart then
+    if UpTo <= TextStart then Exit;
+    S := Copy(Source, TextStart, UpTo - TextStart);
+    CountLines(S);
+    if StripTrailing then
     begin
-      S := Copy(Source, TextStart, UpTo - TextStart);
-      Emit(tkText, S);
-      CountLines(S);
+      TrimLen := Length(S);
+      while (TrimLen > 0) and (S[TrimLen] in WhitespaceChars) do Dec(TrimLen);
+      S := Copy(S, 1, TrimLen);
     end;
+    if S <> '' then
+      Emit(tkText, S);
+  end;
+
+  procedure SkipLeadingWhitespace;
+  var
+    WsStart: Integer;
+  begin
+    WsStart := CurPos;
+    while (CurPos <= Len) and (Source[CurPos] in WhitespaceChars) do Inc(CurPos);
+    CountLines(Copy(Source, WsStart, CurPos - WsStart));
   end;
 
   function MatchesAt(P: Integer; const Needle: string): Boolean;
@@ -80,9 +112,34 @@ var
     Result := Pos(Closer, Source, FromPos);
   end;
 
+  // CurPos is at the tag's opening delimiter. Computes whether "-"
+  // whitespace control is present on either side and the resulting
+  // content span, without consuming anything. False if the closing
+  // delimiter is never found.
+  function ParseTag(const OpenDelim, CloseDelim: string;
+    out StripBefore, StripAfter: Boolean;
+    out ContentStart, ContentEnd, AfterCloser: Integer): Boolean;
+  var
+    FoundPos: Integer;
+  begin
+    StripBefore := MatchesAt(CurPos + Length(OpenDelim), '-');
+    ContentStart := CurPos + Length(OpenDelim);
+    if StripBefore then Inc(ContentStart);
+    FoundPos := FindCloser(ContentStart, CloseDelim);
+    if FoundPos = 0 then Exit(False);
+    StripAfter := (FoundPos > ContentStart) and (Source[FoundPos - 1] = '-');
+    if StripAfter then
+      ContentEnd := FoundPos - 1
+    else
+      ContentEnd := FoundPos;
+    AfterCloser := FoundPos + Length(CloseDelim);
+    Result := True;
+  end;
+
 var
-  CloserPos: Integer;
   Inner: string;
+  StripBefore, StripAfter: Boolean;
+  ContentStart, ContentEnd, AfterCloser: Integer;
 begin
   TokenCount := 0;
   SetLength(Tokens, 16);
@@ -95,43 +152,43 @@ begin
   begin
     if MatchesAt(CurPos, '{{') then
     begin
-      FlushText(CurPos);
-      CloserPos := FindCloser(CurPos + 2, '}}');
-      if CloserPos = 0 then
+      if not ParseTag('{{', '}}', StripBefore, StripAfter, ContentStart, ContentEnd, AfterCloser) then
         raise Exception.CreateFmt('Ginger: unterminated "{{" at line %d', [Line]);
-      Inner := Copy(Source, CurPos + 2, CloserPos - (CurPos + 2));
+      FlushText(CurPos, StripBefore);
+      Inner := Copy(Source, ContentStart, ContentEnd - ContentStart);
       Emit(tkOutput, Trim(Inner));
       CountLines(Inner);
-      CurPos := CloserPos + 2;
+      CurPos := AfterCloser;
+      if StripAfter then SkipLeadingWhitespace;
       TextStart := CurPos;
     end
     else if MatchesAt(CurPos, '{%') then
     begin
-      FlushText(CurPos);
-      CloserPos := FindCloser(CurPos + 2, '%}');
-      if CloserPos = 0 then
+      if not ParseTag('{%', '%}', StripBefore, StripAfter, ContentStart, ContentEnd, AfterCloser) then
         raise Exception.CreateFmt('Ginger: unterminated "{%%" at line %d', [Line]);
-      Inner := Copy(Source, CurPos + 2, CloserPos - (CurPos + 2));
+      FlushText(CurPos, StripBefore);
+      Inner := Copy(Source, ContentStart, ContentEnd - ContentStart);
       Emit(tkStatement, Trim(Inner));
       CountLines(Inner);
-      CurPos := CloserPos + 2;
+      CurPos := AfterCloser;
+      if StripAfter then SkipLeadingWhitespace;
       TextStart := CurPos;
     end
     else if MatchesAt(CurPos, '{#') then
     begin
-      FlushText(CurPos);
-      CloserPos := FindCloser(CurPos + 2, '#}');
-      if CloserPos = 0 then
+      if not ParseTag('{#', '#}', StripBefore, StripAfter, ContentStart, ContentEnd, AfterCloser) then
         raise Exception.CreateFmt('Ginger: unterminated "{#" at line %d', [Line]);
-      CountLines(Copy(Source, CurPos + 2, CloserPos - (CurPos + 2)));
-      CurPos := CloserPos + 2;
+      FlushText(CurPos, StripBefore);
+      CountLines(Copy(Source, ContentStart, ContentEnd - ContentStart));
+      CurPos := AfterCloser;
+      if StripAfter then SkipLeadingWhitespace;
       TextStart := CurPos;
     end
     else
       Inc(CurPos);
   end;
 
-  FlushText(Len + 1);
+  FlushText(Len + 1, False);
   Emit(tkEOF, '');
 
   SetLength(Tokens, TokenCount);

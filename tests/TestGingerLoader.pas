@@ -34,6 +34,12 @@ type
     procedure TestUnknownTemplateRaises;
     procedure TestUnassignedLoaderRaises;
     procedure TestRenderTemplateByName;
+    // ADR-0037: TrimBlocks/LstripBlocks are environment-level, applied at
+    // GetTemplate's own parse time -- this must reach an included
+    // template too, since {% include %} re-enters GetTemplate rather
+    // than parsing its child directly.
+    procedure TestEnvironmentTrimBlocksAppliesToIncludedTemplateToo;
+    procedure TestEnvironmentTrimBlocksViaIncludeMatchesSourceLevelStrip;
     procedure TestFileSystemLoaderRoundTrip;
     procedure TestFileSystemLoaderRejectsTraversal;
     procedure TestFileSystemLoaderUnknownFile;
@@ -153,6 +159,59 @@ begin
     Env.Loader := @Dict.Load;
     Ctx.SetVar('name', GingerStr('World'));
     AssertEquals('Hello, World!', Env.RenderTemplate('greeting.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestEnvironmentTrimBlocksAppliesToIncludedTemplateToo;
+var
+  Env: TGingerEnvironment;
+begin
+  // Jinja (trim_blocks=True, lstrip_blocks=True):
+  // "    {% if true %}\n    X\n    {% endif %}Y" -> "    X" + LF + "Y".
+  // The trailing "Y" keeps this purely a flags-threading test: it is
+  // not testing the trailing-newline strip at all (that has its own
+  // dedicated tests in TestGingerRender.pas), just that TrimBlocks and
+  // LstripBlocks, set on the environment, actually reach child.txt's
+  // own GetTemplate call via {% include %}, not only a top-level one.
+  Dict.SetTemplate('main.txt', '{% include "child.txt" %}');
+  Dict.SetTemplate('child.txt', '    {% if true %}' + #10 + '    X' + #10 +
+    '    {% endif %}Y');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.TrimBlocks := True;
+    Env.LstripBlocks := True;
+    // Would render "    " + LF + "    X" + LF + "    Y" (both tags' own
+    // indentation and the newline right after "if true %}" all kept) if
+    // these flags never reached child.txt's own GetTemplate call.
+    AssertEquals('    X' + #10 + 'Y', Env.RenderTemplate('main.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestEnvironmentTrimBlocksViaIncludeMatchesSourceLevelStrip;
+var
+  Env: TGingerEnvironment;
+begin
+  // The exact shape that originally exposed the bug this ADR's own
+  // trailing-newline-strip fix closes: ground-truthed directly
+  // (jinja2.Environment(trim_blocks=True), DictLoader with this same
+  // main.txt/child.txt pair) and rendered through Ginger with TrimBlocks
+  // -- both give "X\n". Before that fix, the old per-render strip ran
+  // again on child.txt's own already-stripped "X\n" result once more
+  // when main.txt's own GingerRenderTemplate call embedded it, losing
+  // the newline a second time and yielding "X" instead.
+  Dict.SetTemplate('main.txt', '{% include "child.txt" %}');
+  Dict.SetTemplate('child.txt', '{% if true %}' + #10 + 'X' + #10 +
+    '{% endif %}' + #10);
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.TrimBlocks := True;
+    AssertEquals('X' + #10, Env.RenderTemplate('main.txt', Ctx));
   finally
     Env.Free;
   end;

@@ -16,7 +16,10 @@ type
 // {% set name = expr %} / {% set name %}...{% endset %},
 // and {% with name=expr, ... %}...{% endwith %} are recognized; any other
 // {% ... %} keyword is a parse error (not yet implemented).
-function GingerParseTemplate(const Source: string): TGingerTplNodeArray;
+// TrimBlocks/LstripBlocks (ADR-0037) thread straight through to
+// GingerLex; both default False, matching every pre-existing call site.
+function GingerParseTemplate(const Source: string; TrimBlocks: Boolean = False;
+  LstripBlocks: Boolean = False): TGingerTplNodeArray;
 
 implementation
 
@@ -1014,12 +1017,39 @@ begin
   Result := Node;
 end;
 
-function GingerParseTemplate(const Source: string): TGingerTplNodeArray;
+// Real Jinja's keep_trailing_newline=False (the only mode Ginger supports)
+// strips exactly one trailing newline from the *source*, before lexing --
+// not one from the rendered output afterwards. The distinction matters as
+// soon as TrimBlocks is in play: TrimBlocks consumes a source newline
+// during lexing, so a newline that's merely the last character of some
+// mid-template line (e.g. right before a closing "{% endfor %}") can end
+// up last in the rendered text even though it was never the template's
+// own trailing line. Stripping here, before GingerLex ever sees Source,
+// is what keeps that newline distinct from "{% endfor %}"'s own trailing
+// line and matches Jinja exactly (ground-truthed: trim_blocks=True on
+// "{% for x in items %}\n{{ x }}\n{% endfor %}\n" with items=['a','b']
+// renders 'a\nb\n', not 'a\nb' -- the middle newlines are content, only
+// the source's own final one is ever eligible to be stripped).
+function StripOneTrailingNewline(const Source: string): string;
+var
+  L: Integer;
+begin
+  L := Length(Source);
+  if (L >= 2) and (Source[L] = #10) and (Source[L - 1] = #13) then
+    Result := Copy(Source, 1, L - 2)
+  else if (L >= 1) and (Source[L] = #10) then
+    Result := Copy(Source, 1, L - 1)
+  else
+    Result := Source;
+end;
+
+function GingerParseTemplate(const Source: string; TrimBlocks: Boolean = False;
+  LstripBlocks: Boolean = False): TGingerTplNodeArray;
 var
   P: TTplParser;
   StopKW: string;
 begin
-  P := TTplParser.Create(GingerLex(Source));
+  P := TTplParser.Create(GingerLex(StripOneTrailingNewline(Source), TrimBlocks, LstripBlocks));
   try
     // Real Jinja allows whitespace-only text before {% extends %} (common
     // when the tag sits on its own line); only non-whitespace content

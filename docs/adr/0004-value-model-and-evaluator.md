@@ -81,6 +81,14 @@ must never need a manual `Free`, or double-frees and leaks follow.
 6. **`keep_trailing_newline` defaults to False** (Jinja's own default): a
    template's single final `\n`, if present, is stripped from rendered
    output. Not configurable yet - there is no environment/config object.
+   **Amended by ADR-0037**: the strip moved from the rendered *output* of
+   `GingerRenderTemplate` to the template *source*, in `GingerParseTemplate`,
+   before lexing - matching where real Jinja does it. The original
+   per-render-call placement was wrong whenever a trailing block tag (e.g.
+   `{% endfor %}`) left nothing else after it in the output: it then
+   stripped a newline that was merely the last character of some
+   mid-template line, not the template's own trailing one. See ADR-0037 for
+   the full writeup and the TrimBlocks interaction that exposed it.
 
 7. **Known, deliberate gaps** (deferred, candidates for future ADRs):
    - No macros, `set`, `with`, `block`/`extends`/`include` evaluation yet

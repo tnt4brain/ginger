@@ -94,6 +94,12 @@ type
     procedure TestIfComplete;             // TestIfCondition.test_complete
     procedure TestMixedTextAndOutput;
     procedure TestTrailingNewlineStripped;
+    // ADR-0037: the trailing-newline strip moved from the rendered
+    // output to the template source, so it no longer eats a newline
+    // that only *looks* trailing because TrimBlocks consumed the
+    // source's own last line break during lexing.
+    procedure TestTrailingNewlineStripIsSourceLevelNotOutputLevel;
+    procedure TestTrailingNewlineStripDoesNotEatANewlineProducedByExpression;
     // TestSet.test_normal
     procedure TestSetNormal;
     // TestSet.test_block
@@ -741,6 +747,44 @@ procedure TTestGingerRender.TestTrailingNewlineStripped;
 begin
   // Jinja's default keep_trailing_newline=False.
   AssertEquals('x', RenderOf('x' + #10));
+end;
+
+procedure TTestGingerRender.TestTrailingNewlineStripIsSourceLevelNotOutputLevel;
+var
+  Nodes: TGingerTplNodeArray;
+  Result2: string;
+begin
+  // Jinja (trim_blocks=True): "{% for x in items %}\n{{ x }}\n{% endfor %}\n"
+  // with items=['a', 'b'] renders 'a\nb\n' -- the newline right after
+  // "{{ x }}" on each iteration is ordinary content, not the template's
+  // own trailing line (TrimBlocks already consumed that one, right
+  // after "{% for %}" and "{% endfor %}"'s own closers, during lexing).
+  // Stripping the *rendered output's* trailing newline instead of the
+  // *source's* would wrongly eat the last iteration's "\n" here, since
+  // nothing but "{% endfor %}" (which produces no text of its own)
+  // follows it.
+  Ctx.SetVar('items', GingerList([GingerStr('a'), GingerStr('b')]));
+  Nodes := GingerParseTemplate('{% for x in items %}' + #10 + '{{ x }}' + #10 +
+    '{% endfor %}' + #10, True, False);
+  try
+    Ctx.PushFrame;
+    try
+      Result2 := GingerRenderTemplate(Nodes, Ctx);
+    finally
+      Ctx.PopFrame;
+    end;
+  finally
+    FreeTplNodes(Nodes);
+  end;
+  AssertEquals('a' + #10 + 'b' + #10, Result2);
+end;
+
+procedure TTestGingerRender.TestTrailingNewlineStripDoesNotEatANewlineProducedByExpression;
+begin
+  // Jinja: "X{{ \"\n\" }}" renders 'X\n' -- a newline that an expression
+  // itself produces is never eligible for the trailing-newline strip,
+  // which only ever looks at the template *source's* own last line.
+  AssertEquals('X' + #10, RenderOf('X{{ "\n" }}'));
 end;
 
 procedure TTestGingerRender.TestSetNormal;

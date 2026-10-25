@@ -16,9 +16,14 @@ uses
 type
   TGingerTemplateLookup = function(const Name: string): TGingerTplNodeArray of object;
 
-// Renders a parsed template body against Ctx. Mirrors Jinja's default
-// keep_trailing_newline=False: a single trailing newline on the whole
-// rendered output is stripped (see ADR-0004).
+// Renders a parsed template body against Ctx. Jinja's default
+// keep_trailing_newline=False (ADR-0004) is handled upstream of this
+// function, by GingerParseTemplate stripping one trailing newline from
+// the *source* before lexing (ADR-0037) -- not here, and not by
+// trimming the rendered Result, since doing it post-render instead
+// would strip a newline that's merely the last character of some
+// mid-template line (not the template's own trailing one) whenever a
+// trailing block tag leaves nothing else after it in the output.
 //
 // Lookup resolves {% include %}/{% extends %} by name (see ADR-0007); pass
 // nil when the template is known not to use either (every existing caller
@@ -1556,13 +1561,6 @@ begin
     // {% import %} itself.
     RenderBody(Preambles, Ctx, Lookup, Overrides);
     Result := RenderBody(ResolvedNodes, Ctx, Lookup, Overrides);
-    if (Result <> '') and (Result[Length(Result)] = #10) then
-    begin
-      if (Length(Result) >= 2) and (Result[Length(Result) - 1] = #13) then
-        Delete(Result, Length(Result) - 1, 2)
-      else
-        Delete(Result, Length(Result), 1);
-    end;
   finally
     Ctx.SetVar('self', SavedSelf);
     Ctx.Autoescape := SavedAutoescapeEntry;

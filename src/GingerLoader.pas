@@ -55,6 +55,17 @@ type
     // render to differ uses {% autoescape %} inside the template, or
     // calls GingerRenderTemplate directly instead of going through here.
     DefaultAutoescape: Boolean;
+    // ADR-0037: real Jinja's trim_blocks/lstrip_blocks, applied at
+    // *parse* time (GetTemplate's own GingerParseTemplate call) rather
+    // than per-render like DefaultAutoescape above -- matching
+    // upstream, where these are also construction-time-only Environment
+    // options. Since a template's parsed Nodes are cached by name on
+    // first GetTemplate, set these before the first render of any given
+    // template name; changing them afterwards has no effect on an
+    // already-cached template (same caveat real Jinja has for changing
+    // Environment options after templates have already been compiled).
+    TrimBlocks: Boolean;
+    LstripBlocks: Boolean;
     destructor Destroy; override;
     property Loader: TGingerLoaderFunc read FLoader write FLoader;
     // Raises EGingerTemplateNotFound if Loader is unassigned or returns False.
@@ -160,7 +171,7 @@ begin
   if not Assigned(FLoader) or not FLoader(Name, Source) then
     raise EGingerTemplateNotFound.CreateFmt('Ginger: template not found: %s', [Name]);
 
-  Nodes := GingerParseTemplate(Source);
+  Nodes := GingerParseTemplate(Source, TrimBlocks, LstripBlocks);
   SetLength(CacheNames, Length(CacheNames) + 1);
   SetLength(CacheNodes, Length(CacheNodes) + 1);
   CacheNames[High(CacheNames)] := Name;

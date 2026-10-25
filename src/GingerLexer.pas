@@ -34,17 +34,55 @@ type
 // "-" immediately before a closing delimiter ("-}}"/"-%}"/"-#}")
 // strips all leading whitespace from the text immediately after it.
 // Manual "-" control always strips *all* adjacent whitespace, more
-// aggressively than Jinja's separate (and still unimplemented)
-// trim_blocks/lstrip_blocks environment options, which only ever
-// remove a single newline automatically.
-function GingerLex(const Source: string): TGingerTokenArray;
+// aggressively than TrimBlocks/LstripBlocks below, which only ever
+// touch a single line's worth.
+//
+// ADR-0037: TrimBlocks/LstripBlocks are real Jinja's environment-level
+// trim_blocks/lstrip_blocks, ground-truthed directly against a real
+// jinja2.Environment(). Both apply ONLY to "{%"/"{#" tags, never to
+// "{{" output tags.
+// - TrimBlocks removes exactly one newline (a lone "\n", never more)
+//   immediately after a "%}"/"#}" closer -- NOT after "}}". A "+"
+//   immediately before that closer ("+%}"/"+#}") opts this specific
+//   tag out, keeping its trailing newline. (A lone "\r", as opposed to
+//   "\r\n", is a known gap -- see ADR-0037's Consequences.)
+// - LstripBlocks removes the run of spaces/tabs (never newlines)
+//   immediately before a "{%"/"{#" opener, but ONLY when that whole
+//   run, scanned backward in the raw source, reaches a newline or the
+//   very start of the source without hitting anything else -- so
+//   "{{ 1 }}    {% if %}" is NOT stripped (the scan hits "}}" first),
+//   while "    {% if %}" at true line-start is. A "+" immediately
+//   after that opener ("{%+"/"{#+") opts this specific tag out,
+//   keeping its leading whitespace.
+// - "+" as a delimiter marker is recognized and consumed from tag
+//   content UNCONDITIONALLY -- exactly like manual "-" control --
+//   regardless of TrimBlocks/LstripBlocks, and regardless of tag kind
+//   on the *open* side: "{{+"/"{%+"/"{#+" all swallow it (ground-
+//   truthed: "{{+ \"a\" }}" renders 'a', not a TypeError from unary-
+//   plus on a string, so it is never unary-plus/addition syntax, even
+//   for an output tag). It has no further effect on "{{" beyond being
+//   removed from the expression text, since lstrip never applies to
+//   output tags. On the *close* side it is recognized only for
+//   "+%}"/"+#}", never "+}}" (ground-truthed: "{{ 1 +}}" is a parse
+//   error -- the parser expects an operand after "+", not a closing
+//   delimiter).
+// TrimBlocks/LstripBlocks themselves default to False, matching every
+// existing call site exactly, but the "+" consumption above is NOT
+// gated by either default -- a bare "{%+ if true %}X{% endif %}" with
+// no flags set at all already renders "X", not "+if true" as the
+// statement's own content (ground-truthed against a plain
+// jinja2.Environment() too). Manual "-" control is unaffected either
+// way.
+function GingerLex(const Source: string; TrimBlocks: Boolean = False;
+  LstripBlocks: Boolean = False): TGingerTokenArray;
 
 implementation
 
 const
   WhitespaceChars = [' ', #9, #10, #13];
 
-function GingerLex(const Source: string): TGingerTokenArray;
+function GingerLex(const Source: string; TrimBlocks: Boolean = False;
+  LstripBlocks: Boolean = False): TGingerTokenArray;
 var
   Tokens: TGingerTokenArray;
   TokenCount: Integer;
@@ -112,23 +150,79 @@ var
     Result := Pos(Closer, Source, FromPos);
   end;
 
+  // ADR-0037 TrimBlocks: CurPos sits right after a "%}"/"#}" closer.
+  // Consumes exactly one newline there -- a lone "\n" or a "\r\n"
+  // pair, counted as a single unit either way -- and nothing more;
+  // consecutive blank lines after the tag are deliberately left
+  // alone (ground-truthed: real Jinja's trim_blocks removes only the
+  // *first* newline, never a whole run of blank lines).
+  procedure SkipOneTrimBlocksNewline;
+  begin
+    if MatchesAt(CurPos, #13#10) then
+    begin
+      Inc(CurPos, 2);
+      Inc(Line);
+    end
+    else if MatchesAt(CurPos, #10) then
+    begin
+      Inc(CurPos);
+      Inc(Line);
+    end;
+  end;
+
+  // ADR-0037 LstripBlocks: CurPos sits at a "{%"/"{#" opener. Returns
+  // True when the run of spaces/tabs immediately before it, scanned
+  // backward in the raw source, reaches a newline or the start of the
+  // source without hitting anything else -- i.e. the tag is the only
+  // non-whitespace thing since the start of its line -- and WsFrom is
+  // then the position that run starts at (1-based, so the caller's
+  // FlushText should stop there instead of at CurPos). Scanning the
+  // raw source directly, not whatever has or hasn't been flushed yet,
+  // is what correctly makes "{{ 1 }}    {% if %}" NOT qualify (the
+  // scan meets the output tag's own "}}" before any newline) while
+  // "    {% if %}" at true line-start does -- ground-truthed both
+  // ways against a real jinja2.Environment().
+  function FindLstripBlocksSpan(out WsFrom: Integer): Boolean;
+  var
+    P: Integer;
+  begin
+    P := CurPos - 1;
+    while (P >= 1) and (Source[P] in [' ', #9]) do Dec(P);
+    Result := (P = 0) or (Source[P] = #10);
+    WsFrom := P + 1;
+  end;
+
   // CurPos is at the tag's opening delimiter. Computes whether "-"
   // whitespace control is present on either side and the resulting
   // content span, without consuming anything. False if the closing
-  // delimiter is never found.
+  // delimiter is never found. RecognizePlusBefore/RecognizePlusAfter
+  // are each True only where real Jinja's own lexer recognizes a "+"
+  // as a delimiter marker (always consumed, unconditionally of
+  // TrimBlocks/LstripBlocks, exactly like "-"): "{{+"/"{%+"/"{#+" on
+  // the open side (ground-truthed: "{{+ \"a\" }}" renders 'a', not a
+  // TypeError from unary-plus on a string, so "{{+" swallows the "+"
+  // the same way "{%+"/"{#+" do -- it is never unary-plus/addition
+  // syntax), but only "+%}"/"+#}" on the close side, never "+}}"
+  // (ground-truthed: "{{ 1 +}}" is a parse error -- the parser expects
+  // an operand after "+", not a closing delimiter, so the close side
+  // never even looks for it there).
   function ParseTag(const OpenDelim, CloseDelim: string;
-    out StripBefore, StripAfter: Boolean;
+    RecognizePlusBefore, RecognizePlusAfter: Boolean;
+    out StripBefore, StripAfter, PlusBefore, PlusAfter: Boolean;
     out ContentStart, ContentEnd, AfterCloser: Integer): Boolean;
   var
     FoundPos: Integer;
   begin
-    StripBefore := MatchesAt(CurPos + Length(OpenDelim), '-');
     ContentStart := CurPos + Length(OpenDelim);
-    if StripBefore then Inc(ContentStart);
+    StripBefore := MatchesAt(ContentStart, '-');
+    PlusBefore := RecognizePlusBefore and not StripBefore and MatchesAt(ContentStart, '+');
+    if StripBefore or PlusBefore then Inc(ContentStart);
     FoundPos := FindCloser(ContentStart, CloseDelim);
     if FoundPos = 0 then Exit(False);
     StripAfter := (FoundPos > ContentStart) and (Source[FoundPos - 1] = '-');
-    if StripAfter then
+    PlusAfter := RecognizePlusAfter and not StripAfter and
+      (FoundPos > ContentStart) and (Source[FoundPos - 1] = '+');
+    if StripAfter or PlusAfter then
       ContentEnd := FoundPos - 1
     else
       ContentEnd := FoundPos;
@@ -138,8 +232,8 @@ var
 
 var
   Inner: string;
-  StripBefore, StripAfter: Boolean;
-  ContentStart, ContentEnd, AfterCloser: Integer;
+  StripBefore, StripAfter, PlusBefore, PlusAfter: Boolean;
+  ContentStart, ContentEnd, AfterCloser, WsFrom: Integer;
 begin
   TokenCount := 0;
   SetLength(Tokens, 16);
@@ -152,7 +246,8 @@ begin
   begin
     if MatchesAt(CurPos, '{{') then
     begin
-      if not ParseTag('{{', '}}', StripBefore, StripAfter, ContentStart, ContentEnd, AfterCloser) then
+      if not ParseTag('{{', '}}', True, False, StripBefore, StripAfter, PlusBefore, PlusAfter,
+        ContentStart, ContentEnd, AfterCloser) then
         raise Exception.CreateFmt('Ginger: unterminated "{{" at line %d', [Line]);
       FlushText(CurPos, StripBefore);
       Inner := Copy(Source, ContentStart, ContentEnd - ContentStart);
@@ -164,24 +259,40 @@ begin
     end
     else if MatchesAt(CurPos, '{%') then
     begin
-      if not ParseTag('{%', '%}', StripBefore, StripAfter, ContentStart, ContentEnd, AfterCloser) then
+      if not ParseTag('{%', '%}', True, True, StripBefore, StripAfter, PlusBefore, PlusAfter,
+        ContentStart, ContentEnd, AfterCloser) then
         raise Exception.CreateFmt('Ginger: unterminated "{%%" at line %d', [Line]);
-      FlushText(CurPos, StripBefore);
+      if (not StripBefore) and LstripBlocks and not PlusBefore and
+        FindLstripBlocksSpan(WsFrom) then
+        FlushText(WsFrom, False)
+      else
+        FlushText(CurPos, StripBefore);
       Inner := Copy(Source, ContentStart, ContentEnd - ContentStart);
       Emit(tkStatement, Trim(Inner));
       CountLines(Inner);
       CurPos := AfterCloser;
-      if StripAfter then SkipLeadingWhitespace;
+      if StripAfter then
+        SkipLeadingWhitespace
+      else if TrimBlocks and not PlusAfter then
+        SkipOneTrimBlocksNewline;
       TextStart := CurPos;
     end
     else if MatchesAt(CurPos, '{#') then
     begin
-      if not ParseTag('{#', '#}', StripBefore, StripAfter, ContentStart, ContentEnd, AfterCloser) then
+      if not ParseTag('{#', '#}', True, True, StripBefore, StripAfter, PlusBefore, PlusAfter,
+        ContentStart, ContentEnd, AfterCloser) then
         raise Exception.CreateFmt('Ginger: unterminated "{#" at line %d', [Line]);
-      FlushText(CurPos, StripBefore);
+      if (not StripBefore) and LstripBlocks and not PlusBefore and
+        FindLstripBlocksSpan(WsFrom) then
+        FlushText(WsFrom, False)
+      else
+        FlushText(CurPos, StripBefore);
       CountLines(Copy(Source, ContentStart, ContentEnd - ContentStart));
       CurPos := AfterCloser;
-      if StripAfter then SkipLeadingWhitespace;
+      if StripAfter then
+        SkipLeadingWhitespace
+      else if TrimBlocks and not PlusAfter then
+        SkipOneTrimBlocksNewline;
       TextStart := CurPos;
     end
     else

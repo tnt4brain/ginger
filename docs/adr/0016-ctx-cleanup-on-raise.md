@@ -1,0 +1,77 @@
+# ADR-0016: raising paths must leave `Ctx` exactly as they found it
+
+## Status
+Accepted (2026-10-25)
+
+## Context
+Every render-level test creates a fresh `TGingerContext`, so none of
+them could have caught this: three places along the include/extends/
+import/macro/`caller()` machinery pushed mutable state onto `Ctx`
+*before* opening the `try` that was supposed to guarantee it got
+popped again. `Destroy` unwinds every frame unconditionally, so
+heaptrc never saw anything wrong either - the bug only shows up when
+the same `Ctx` survives a caught error and renders again, which is
+exactly the shape of a long-lived "globals" context shared across
+requests in a Flask-style host application (the stated goal for this
+project). One request's failed render would otherwise strand loop
+variables, macro parameters, or depth-budget entries for the next
+request to inherit.
+
+## The three spots
+
+1. **`TGingerContext.PushLoad`** appended `Name` to `LoadChain`
+   *before* checking the depth cap, so a caught "chain too deep"
+   error left one extra, permanent entry on `LoadChain`. A `Ctx` that
+   survives `MaxLoadDepth` cycle errors loses that much of its budget
+   forever, and later error messages print names left over from
+   long-finished renders.
+2. **`{% include %}`** called `Ctx.PushFrame` and `Ctx.PushLoad` back
+   to back, before either was inside a `try`. If `PushLoad` raised
+   (depth cap), the frame `PushFrame` had just pushed was never
+   popped.
+3. **`for` and `with` in `RenderBody`** had no `try`/`finally` around
+   their `PushFrame`/`PopFrame` pair at all - predating all of this
+   session's work. Any exception raised while rendering a loop or
+   `with` body left that frame on the stack. Through `caller()`,
+   `UnhideFrames` would then stack the macro's own frames back on top
+   of that stranded one, so `SetVar` started writing into a frame
+   that should have been gone.
+
+## Fixes
+
+- `PushLoad` now checks `Length(LoadChain) >= MaxLoadDepth` *before*
+  appending anything, and is the only mutation in the procedure - on
+  a raise, `LoadChain` is untouched, so no caller needs its own
+  cleanup for this case.
+- `{% include %}`'s `PushLoad`/`PushFrame` are now each inside their
+  own nested `try`/`finally`, `PushLoad` outermost: if it raises,
+  `PushFrame` never runs, so there is nothing to strand.
+- `for` and `with` in `RenderBody` now wrap their loop/body rendering
+  in `try`/`finally` around `PushFrame`/`PopFrame`, matching every
+  other scope-introducing construct in the file.
+- The macro-call and `caller()`-call sites already had the right
+  `PushLoad` (outermost) / `PushFrame` (innermost) / `UnhideFrames`
+  nesting from ADR-0010/0011/0014 - no change needed there beyond the
+  `PushLoad` fix above, which they also benefit from.
+- Added `TGingerContext.LoadDepth`, a read-only accessor paralleling
+  the existing `FrameDepth`, purely so a test can assert both are
+  restored after a caught error.
+
+## Test strategy
+One test (`TestRaisingPathsLeaveCtxCleanForReuse` in
+`tests/TestGingerRender.pas`) renders four different templates on the
+*same* `Ctx`, each engineered to raise partway through: an include
+cycle, macro recursion past the depth cap, a raise from inside a
+`for` body, and a raise from inside a `caller()` body. After each
+caught exception it asserts `Ctx.FrameDepth`/`Ctx.LoadDepth` are back
+to the values recorded before the test began. A final render of
+`{{ i }}` on that same `Ctx` asserts empty output - this is the
+actual leak the bookkeeping assertions stand in for: had the `for`
+case's frame stayed stranded, `i` would still resolve to `1`.
+
+## Consequences
+A `TGingerContext` can now be reused across multiple renders,
+including ones that raise, without accumulating stale frames or a
+shrinking `LoadChain` budget - a prerequisite for sharing one globals
+context across requests in a host application, which real Jinja
+supports and this project aims to support too.

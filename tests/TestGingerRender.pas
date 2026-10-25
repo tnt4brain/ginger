@@ -112,6 +112,12 @@ type
     // ADR-0015: whitespace control threads through parsing/rendering
     // with no changes needed above the lexer.
     procedure TestWhitespaceControlInForLoopProducesNoStrayNewlines;
+    // ADR-0016: a raising include/extends/import/macro/caller() path
+    // must leave the shared Ctx exactly as it found it, so a reused
+    // Ctx (e.g. one globals Ctx shared across requests) never carries
+    // one failed render's stranded frames or loop/macro variables into
+    // the next one.
+    procedure TestRaisingPathsLeaveCtxCleanForReuse;
   end;
 
 implementation
@@ -816,6 +822,70 @@ begin
     '{% for i in seq -%}' + #10 +
     '  {{ i }}' + #10 +
     '{%- endfor %}'));
+end;
+
+procedure TTestGingerRender.TestRaisingPathsLeaveCtxCleanForReuse;
+var
+  StartFrameDepth, StartLoadDepth: Integer;
+
+  procedure AssertCtxClean(const Msg: string);
+  begin
+    AssertEquals(Msg + ': frame depth', StartFrameDepth, Ctx.FrameDepth);
+    AssertEquals(Msg + ': load depth', StartLoadDepth, Ctx.LoadDepth);
+  end;
+
+begin
+  // A top-level {% macro %} binds its name via Ctx.SetVar, which -- on
+  // a brand-new Ctx with zero frames -- auto-pushes a frame-0 to hold
+  // it (by design: that's what lets the binding survive for a later
+  // render on the same, reused Ctx). That frame is permanent and has
+  // nothing to do with the raising paths this test is about, so it is
+  // established once, successfully, before recording the baseline.
+  RenderOf('{% macro warmup() %}{% endmacro %}');
+  StartFrameDepth := Ctx.FrameDepth;
+  StartLoadDepth := Ctx.LoadDepth;
+
+  Dict.SetTemplate('a.txt', '{% include "b.txt" %}');
+  Dict.SetTemplate('b.txt', '{% include "a.txt" %}');
+  try
+    Env.RenderTemplate('a.txt', Ctx);
+    Fail('expected an include cycle error');
+  except
+    on E: Exception do ; // expected
+  end;
+  AssertCtxClean('after include cycle');
+
+  try
+    RenderOf(
+      '{% macro f(n) %}{% if n > 0 %}{{ f(n - 1) }}{% endif %}{% endmacro %}{{ f(200) }}');
+    Fail('expected a macro recursion depth error');
+  except
+    on E: Exception do ; // expected
+  end;
+  AssertCtxClean('after macro recursion past depth cap');
+
+  try
+    RenderOf('{% for i in [1] %}{{ nope() }}{% endfor %}');
+    Fail('expected an error for calling an undefined name');
+  except
+    on E: Exception do ; // expected
+  end;
+  AssertCtxClean('after a raise inside a for body');
+
+  try
+    RenderOf(
+      '{% macro f() %}{{ caller() }}{% endmacro %}' +
+      '{% call f() %}{{ nope() }}{% endcall %}');
+    Fail('expected an error for calling an undefined name inside caller()');
+  except
+    on E: Exception do ; // expected
+  end;
+  AssertCtxClean('after a raise inside a caller() body');
+
+  // Confirms the underlying leak this guards against, not just the
+  // bookkeeping: the stranded "for" frame from the third case, if it
+  // had not been popped, would make "i" still resolve to 1 here.
+  AssertEquals('', RenderOf('{{ i }}'));
 end;
 
 initialization

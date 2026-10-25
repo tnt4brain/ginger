@@ -63,6 +63,10 @@ type
     // macro pushes its own frame, so it can later tell which frames on
     // top are the macro's own and not the call site's.
     function FrameDepth: Integer;
+    // How deep LoadChain currently is -- used by tests to confirm a
+    // raising include/extends/import/macro/caller() path leaves no
+    // stale entry behind (ADR-0016).
+    function LoadDepth: Integer;
     // Temporarily removes every frame above Depth (without freeing their
     // owned objects, unlike PopFrame) and hands them back so a caller()
     // callable can render its Body against the call site's scope even
@@ -203,24 +207,31 @@ var
   Chain: string;
   I: Integer;
 begin
-  SetLength(LoadChain, Length(LoadChain) + 1);
-  LoadChain[High(LoadChain)] := Name;
-  if Length(LoadChain) > MaxLoadDepth then
+  // Checked *before* appending, and this is the only mutation in the
+  // procedure: on a raise, LoadChain is left exactly as it was, so a
+  // caught cycle/depth error never leaves a stale entry behind for a
+  // reused Ctx to inherit (ADR-0016).
+  if Length(LoadChain) >= MaxLoadDepth then
   begin
     Chain := '';
     for I := 0 to High(LoadChain) do
-    begin
-      if I > 0 then Chain := Chain + ' -> ';
-      Chain := Chain + LoadChain[I];
-    end;
+      Chain := Chain + LoadChain[I] + ' -> ';
+    Chain := Chain + Name;
     raise EGingerEvalError.Create(
       'Ginger: include/extends/import chain too deep (possible cycle): ' + Chain);
   end;
+  SetLength(LoadChain, Length(LoadChain) + 1);
+  LoadChain[High(LoadChain)] := Name;
 end;
 
 procedure TGingerContext.PopLoad;
 begin
   SetLength(LoadChain, Length(LoadChain) - 1);
+end;
+
+function TGingerContext.LoadDepth: Integer;
+begin
+  Result := Length(LoadChain);
 end;
 
 procedure TGingerContext.CopyLoadChainFrom(Src: TGingerContext);

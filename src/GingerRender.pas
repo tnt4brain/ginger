@@ -561,12 +561,15 @@ begin
       else
       begin
         Ctx.PushFrame;
-        for J := 0 to High(Items) do
-        begin
-          Ctx.SetVar(TGingerTplFor(Node).VarName, Items[J]);
-          Result := Result + RenderBody(TGingerTplFor(Node).Body, Ctx, Lookup, Overrides);
+        try
+          for J := 0 to High(Items) do
+          begin
+            Ctx.SetVar(TGingerTplFor(Node).VarName, Items[J]);
+            Result := Result + RenderBody(TGingerTplFor(Node).Body, Ctx, Lookup, Overrides);
+          end;
+        finally
+          Ctx.PopFrame;
         end;
-        Ctx.PopFrame;
       end;
     end
     else if Node is TGingerTplSet then
@@ -581,11 +584,14 @@ begin
     else if Node is TGingerTplWith then
     begin
       Ctx.PushFrame;
-      for J := 0 to High(TGingerTplWith(Node).Names) do
-        Ctx.SetVar(TGingerTplWith(Node).Names[J],
-          GingerEvalExpr(TGingerTplWith(Node).Exprs[J], Ctx));
-      Result := Result + RenderBody(TGingerTplWith(Node).Body, Ctx, Lookup, Overrides);
-      Ctx.PopFrame;
+      try
+        for J := 0 to High(TGingerTplWith(Node).Names) do
+          Ctx.SetVar(TGingerTplWith(Node).Names[J],
+            GingerEvalExpr(TGingerTplWith(Node).Exprs[J], Ctx));
+        Result := Result + RenderBody(TGingerTplWith(Node).Body, Ctx, Lookup, Overrides);
+      finally
+        Ctx.PopFrame;
+      end;
     end
     else if Node is TGingerTplBlock then
     begin
@@ -630,13 +636,20 @@ begin
       // variables, the Jinja default), but a set/loop-var inside it does
       // not leak back once the include returns -- same scoping "for" and
       // "with" already give themselves.
-      Ctx.PushFrame;
+      // PushLoad before PushFrame, each inside its own try/finally: if
+      // PushLoad raises (depth cap), no frame was ever pushed to strand
+      // (ADR-0016 -- PushFrame used to run first and unconditionally,
+      // so a caught depth-cap error left one frame on Ctx forever).
       Ctx.PushLoad(NameVal.StrVal);
       try
-        Result := Result + GingerRenderTemplate(Lookup(NameVal.StrVal), Ctx, Lookup);
+        Ctx.PushFrame;
+        try
+          Result := Result + GingerRenderTemplate(Lookup(NameVal.StrVal), Ctx, Lookup);
+        finally
+          Ctx.PopFrame;
+        end;
       finally
         Ctx.PopLoad;
-        Ctx.PopFrame;
       end;
     end
     else if Node is TGingerTplMacro then

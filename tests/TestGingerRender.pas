@@ -174,11 +174,14 @@ type
     procedure TestAutoescapeConcatenationEscapesTheUnsafeSide;
     procedure TestConcatIgnoresSafetyWithAutoescapeOff;
     procedure TestAddAlwaysPropagatesSafetyRegardlessOfAutoescape;
-    procedure TestAutoescapeTransformFilterDropsSafety;
+    procedure TestAutoescapeUpperPreservesSafety;
+    procedure TestAutoescapeLowerPreservesSafety;
+    procedure TestAutoescapeJoinEscapesSeparatorAndItems;
     procedure TestAutoescapeExactEntities;
     // Ported from Jinja's tests/test_filters.py.
     procedure TestUpstreamFilterEscape;
     procedure TestUpstreamFilterSafeUnderAutoescape;
+    procedure TestUpstreamFilterJoin;
   end;
 
 implementation
@@ -1492,14 +1495,43 @@ begin
   AssertEquals('<b>&lt;i&gt;', RenderOf('{{ "<b>"|safe + "<i>" }}'));
 end;
 
-procedure TTestGingerRender.TestAutoescapeTransformFilterDropsSafety;
+procedure TTestGingerRender.TestAutoescapeUpperPreservesSafety;
 begin
-  // |upper builds new content from Value's display text rather than
-  // returning Value itself, so it drops any Safe flag -- the result
-  // still gets escaped at {{ output }} (ADR-0021's documented
-  // simplification: unlike real Markup.upper(), which stays Markup).
+  // A plain (not Safe) operand still gets escaped after |upper, same
+  // as before this filter existed -- |upper doesn't launder anything.
   Ctx.Autoescape := True;
   AssertEquals('&lt;B&gt;', RenderOf('{{ "<b>"|upper }}'));
+  // But a |safe operand stays Safe through |upper (ADR-0022): matches
+  // real Jinja, where soft_str(s).upper() on a Markup value returns
+  // another Markup via Markup.upper(). Without the fix this rendered
+  // "&lt;B&gt;" instead of the literal "<B>".
+  AssertEquals('<B>', RenderOf('{{ "<b>"|safe|upper }}'));
+  // Discriminator independent of {{ output }} escaping: "+" always
+  // propagates Safe (ADR-0021), so this only comes out right if
+  // |upper actually preserved Safe through to the "+".
+  Ctx.Autoescape := False;
+  AssertEquals('<B>&lt;i&gt;', RenderOf('{{ "<b>"|safe|upper + "<i>" }}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeLowerPreservesSafety;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('<b>', RenderOf('{{ "<B>"|safe|lower }}'));
+end;
+
+procedure TTestGingerRender.TestAutoescapeJoinEscapesSeparatorAndItems;
+begin
+  Ctx.Autoescape := True;
+  // A Safe separator reaches Markup.join's own escape-every-item step,
+  // which escapes the plain (non-Safe) items -- not exercised by the
+  // default-separator upstream port, where escaping an empty string is
+  // invisible either way.
+  AssertEquals('&lt;a&gt;<br>&lt;b&gt;',
+    RenderOf('{{ ["<a>", "<b>"]|join("<br>"|safe) }}'));
+  // A Safe item triggers `d = escape(d)` on the separator even though
+  // the separator itself was never marked Safe.
+  AssertEquals('<a>&lt;hr&gt;<b>',
+    RenderOf('{{ ["<a>"|safe, "<b>"|safe]|join("<hr>") }}'));
 end;
 
 procedure TTestGingerRender.TestAutoescapeExactEntities;
@@ -1525,6 +1557,17 @@ begin
   Ctx.Autoescape := True;
   AssertEquals('<div>foo</div>', RenderOf('{{ "<div>foo</div>"|safe }}'));
   AssertEquals('&lt;div&gt;foo&lt;/div&gt;', RenderOf('{{ "<div>foo</div>" }}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamFilterJoin;
+begin
+  // test_filters.py::TestFilter.test_join, verbatim.
+  Ctx.Autoescape := False;
+  AssertEquals('1|2|3', RenderOf('{{ [1, 2, 3]|join("|") }}'));
+
+  Ctx.Autoescape := True;
+  AssertEquals('&lt;foo&gt;<span>foo</span>',
+    RenderOf('{{ ["<foo>", "<span>foo</span>"|safe]|join }}'));
 end;
 
 initialization

@@ -1,7 +1,8 @@
 # ADR-0021: autoescape
 
 ## Status
-Accepted (2026-10-25)
+Accepted (2026-10-25). Amended by ADR-0022 (2026-10-25): `upper`/`lower`
+now keep `Safe`, and `join` is escaping-aware under autoescape.
 
 ## Context
 Real Jinja escapes HTML special characters (`&`, `<`, `>`, `'`, `"`) in
@@ -43,9 +44,10 @@ Nowhere else driven by the autoescape switch - not `{% call %}`, not
 because all of those already append text that was itself produced by
 rendering (text that passed through `{{ output }}`, literal template
 source, or another text producer already marked Safe), never a raw,
-not-yet-escaped value. (Separately, `GingerConcatStrings` and the
-`escape`/`e` filter call `GingerEscapeHtml` directly, independent of
-`Ctx.Autoescape` - see below.)
+not-yet-escaped value. (Separately, `GingerConcatStrings`, the
+`escape`/`e` filter, and - as of ADR-0022 - the `join` filter under
+autoescape all call `GingerEscapeHtml` directly; `join`'s is the one
+other site actually driven by `Ctx.Autoescape` - see below.)
 
 Four kinds of "text producer" - a macro call, a `{% call %}`'s
 `caller()`, `super()`, and the block *form* of `{% set %}`
@@ -74,24 +76,17 @@ so `{{ x|e|e }}` never double-escapes). Most other existing filters
 are unaffected - `default` returns one of its own arguments unchanged
 (Safe or not, same as upstream), list `first`/`last` return a list
 item unchanged, and `length` returns an int, so none of those "drop"
-anything. The ones that actually do build fresh text - `upper`,
-`lower`, `join`, and the single-character-string path of `first`/`last`
-- return a brand-new `GingerStr(...)`, dropping any `Safe` flag on
-their input. This is a known, deliberate gap, not a harmless one: real
-Jinja's `Markup.upper()`/`.join()`/etc. return another `Markup`
-(staying Safe), so `{{ m()|upper }}` on a macro that emits `<b>x</b>`
-renders the literal text `&lt;B&gt;X&lt;/B&gt;` instead of `<B>X</B>` -
-visible breakage a template author would notice immediately, not a
-redundant-but-harmless re-escape. `TestAutoescapeTransformFilterDropsSafety`
-pins this down so it stays a documented, visible gap instead of a
-silent one. `join` is the filter most likely to matter in practice
-(joining macro outputs) and the most expensive to fix properly:
-upstream's `sync_do_join` needs `eval_ctx.autoescape` to decide whether
-to escape at all, and `TGingerFilterFunc` has no `Ctx` parameter to
-give it that. Revisit filter-by-filter - `upper`/`lower` are cheap
-(just keep `Value.Safe`), `join` needs a signature change - if a real
-template needs `{{ caller()|upper }}` or `{{ [m1(), m2()]|join }}` to
-stay unescaped.
+anything. At the time this ADR shipped, `upper`, `lower`, `join`, and
+the single-character-string path of `first`/`last` built fresh text
+via a brand-new `GingerStr(...)`, dropping any `Safe` flag on their
+input - a known, deliberate gap, not a harmless one: real Jinja's
+`Markup.upper()`/`.join()`/etc. return another `Markup` (staying Safe),
+so `{{ m()|upper }}` on a macro that emits `<b>x</b>` would render the
+literal text `&lt;B&gt;X&lt;/B&gt;` instead of `<B>X</B>` - visible
+breakage a template author would notice immediately, not a
+redundant-but-harmless re-escape. **ADR-0022 closed `upper`/`lower` and
+`join`**; the single-character-string path of `first`/`last` is still
+open (see ADR-0022's Consequences for why it wasn't just folded in).
 
 ## Implementation
 - `GingerValue.pas`: `Safe: Boolean` field; `GingerSafeStr(V)`
@@ -107,7 +102,9 @@ stay unescaped.
   `TGingerMacroCallable.Call`, `TGingerCallerCallable.Call`,
   `TGingerSuperChain.RenderSuperHook`, and the block-form `{% set %}`
   case in `RenderBody`. The `{{ output }}` case in `RenderBody` is the
-  sole escape site.
+  sole escape site driven directly by `Ctx.Autoescape` on a raw,
+  not-yet-escaped value (the `join` filter, added by ADR-0022, is a
+  second one).
 - `GingerEval.pas`: `GingerConcatStrings(LStr, RStr, LSafe, RSafe)`
   implements the `Markup.__add__`/`__radd__` rule above; the string-`add`
   (`+`) branch of `EvalBinary` always calls it, the `concat` (`~`)
@@ -134,22 +131,29 @@ escapes only the non-Safe side, both operand orders
 off, `~` ignores Safe entirely rather than triggering escaping of
 either side (`TestConcatIgnoresSafetyWithAutoescapeOff`), while `+`
 propagates Safe regardless of autoescape
-(`TestAddAlwaysPropagatesSafetyRegardlessOfAutoescape`); a transform filter
-drops Safe, so its result still gets escaped
-(`TestAutoescapeTransformFilterDropsSafety`); the exact entity set and
-order (`TestAutoescapeExactEntities`). Two verbatim upstream ports from
-`tests/test_filters.py`: `test_escape` (`TestUpstreamFilterEscape` -
-`|escape` works with autoescape off, since it's an explicit filter
-call) and `test_safe` (`TestUpstreamFilterSafeUnderAutoescape`).
+(`TestAddAlwaysPropagatesSafetyRegardlessOfAutoescape`); the exact
+entity set and order (`TestAutoescapeExactEntities`). Two verbatim
+upstream ports from `tests/test_filters.py`: `test_escape`
+(`TestUpstreamFilterEscape` - `|escape` works with autoescape off,
+since it's an explicit filter call) and `test_safe`
+(`TestUpstreamFilterSafeUnderAutoescape`). (`upper`/`join`'s own
+Safe-preservation tests moved to ADR-0022, which is where that
+behavior landed; a test on a plain, non-Safe literal piped through
+`|upper` can't distinguish "drops Safe" from "preserves Safe" since
+there was never anything to preserve, so it was never a real
+discriminator for the gap this ADR originally described.)
 
 ## Consequences
 Autoescape is opt-in (`Ctx.Autoescape := True`), not yet exposed as an
 `Environment`-level setting or a `{% autoescape %}` block tag - a
 caller wanting it on for every render sets the flag on their shared
-`Ctx` once. Both of those remain natural, small follow-ups rather than
-blockers: the `{% autoescape %}` tag is one node plus a
+`Ctx` once. Both remain natural, small follow-ups, deferred to
+ADR-0023: the `{% autoescape %}` tag is one node plus a
 push/pop-in-try/finally of `Ctx.Autoescape` around its body (the same
 shape ADR-0016 already established for every other scoped-flag), and
 an `Environment`-level default is a one-line default to apply when
 constructing a render's `Ctx`. Neither was needed to prove the core
 mechanism correct, which is what this ADR actually had to settle.
+`upper`/`lower`/`join` dropping Safe was closed by ADR-0022; the
+single-character-string path of `first`/`last` is the one remaining
+spot a filter still drops Safe.

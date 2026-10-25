@@ -11,11 +11,23 @@ type
   TGingerFilterFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray; const KwNames: array of string;
     const KwValues: TGingerValueArray): TGingerValue;
+  // Opt-in second filter signature (ADR-0022), mirroring upstream's
+  // @pass_eval_context decorator: a filter whose result depends on
+  // whether autoescape is on (e.g. "join", which must decide whether to
+  // HTML-escape at all) registers here instead of as a plain
+  // TGingerFilterFunc, rather than widening that public signature and
+  // breaking every already-registered user filter.
+  TGingerEvalCtxFilterFunc = function(const Value: TGingerValue;
+    const Args: TGingerValueArray; const KwNames: array of string;
+    const KwValues: TGingerValueArray; Autoescape: Boolean): TGingerValue;
   TGingerTestFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray): Boolean;
 
 procedure GingerRegisterFilter(const Name: string; Func: TGingerFilterFunc);
 function GingerLookupFilter(const Name: string; out Func: TGingerFilterFunc): Boolean;
+
+procedure GingerRegisterEvalCtxFilter(const Name: string; Func: TGingerEvalCtxFilterFunc);
+function GingerLookupEvalCtxFilter(const Name: string; out Func: TGingerEvalCtxFilterFunc): Boolean;
 
 procedure GingerRegisterTest(const Name: string; Func: TGingerTestFunc);
 function GingerLookupTest(const Name: string; out Func: TGingerTestFunc): Boolean;
@@ -29,6 +41,10 @@ type
     Name: string;
     Func: TGingerFilterFunc;
   end;
+  TEvalCtxFilterEntry = record
+    Name: string;
+    Func: TGingerEvalCtxFilterFunc;
+  end;
   TTestEntry = record
     Name: string;
     Func: TGingerTestFunc;
@@ -36,6 +52,7 @@ type
 
 var
   Filters: array of TFilterEntry;
+  EvalCtxFilters: array of TEvalCtxFilterEntry;
   Tests: array of TTestEntry;
 
 procedure GingerRegisterFilter(const Name: string; Func: TGingerFilterFunc);
@@ -53,6 +70,26 @@ begin
     if Filters[I].Name = Name then
     begin
       Func := Filters[I].Func;
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+procedure GingerRegisterEvalCtxFilter(const Name: string; Func: TGingerEvalCtxFilterFunc);
+begin
+  SetLength(EvalCtxFilters, Length(EvalCtxFilters) + 1);
+  EvalCtxFilters[High(EvalCtxFilters)].Name := Name;
+  EvalCtxFilters[High(EvalCtxFilters)].Func := Func;
+end;
+
+function GingerLookupEvalCtxFilter(const Name: string; out Func: TGingerEvalCtxFilterFunc): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to High(EvalCtxFilters) do
+    if EvalCtxFilters[I].Name = Name then
+    begin
+      Func := EvalCtxFilters[I].Func;
       Exit(True);
     end;
   Result := False;
@@ -80,16 +117,25 @@ end;
 
 { Builtin filters }
 
+// ADR-0022: keeps Safe unconditionally, autoescape or not -- matches
+// real Jinja, where `soft_str(s).upper()` on a Markup value returns
+// another Markup via Markup.upper(), regardless of context.
 function FilterUpper(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
-  Result := GingerStr(UpperCase(GingerToDisplayString(Value)));
+  if (Value.Kind = gvString) and Value.Safe then
+    Result := GingerSafeStr(UpperCase(Value.StrVal))
+  else
+    Result := GingerStr(UpperCase(GingerToDisplayString(Value)));
 end;
 
 function FilterLower(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
-  Result := GingerStr(LowerCase(GingerToDisplayString(Value)));
+  if (Value.Kind = gvString) and Value.Safe then
+    Result := GingerSafeStr(LowerCase(Value.StrVal))
+  else
+    Result := GingerStr(LowerCase(GingerToDisplayString(Value)));
 end;
 
 function FilterDefault(const Value: TGingerValue; const Args: TGingerValueArray;
@@ -169,24 +215,86 @@ begin
     Result := GingerUndefined;
 end;
 
+// ADR-0022: registered as an eval-ctx filter (needs Autoescape) rather
+// than a plain one, matching upstream's sync_do_join:
+//   - autoescape off: plain join, never Safe (unchanged from before
+//     this ADR).
+//   - autoescape on, nothing Safe (not the separator, no item): still
+//     a plain join, not Safe -- {{ output }} escapes it anyway.
+//   - autoescape on, separator or any item Safe: every non-Safe part
+//     (separator included) gets HTML-escaped, the rest join as-is,
+//     result is Safe. Mirrors markupsafe's own Markup.join(), which
+//     maps Markup.escape (idempotent on an already-Safe part) over
+//     every item once the join is known to involve Markup at all.
 function FilterJoin(const Value: TGingerValue; const Args: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean): TGingerValue;
 var
   Sep, S: string;
+  SepSafe, AnySafe: Boolean;
+  Parts: array of string;
+  PartSafe: array of Boolean;
   I: Integer;
 begin
-  if Length(Args) > 0 then
-    Sep := GingerToDisplayString(Args[0])
+  if (Length(Args) > 0) and (Args[0].Kind = gvString) then
+  begin
+    Sep := Args[0].StrVal;
+    SepSafe := Args[0].Safe;
+  end
+  else if Length(Args) > 0 then
+  begin
+    Sep := GingerToDisplayString(Args[0]);
+    SepSafe := False;
+  end
   else
+  begin
     Sep := '';
-  S := '';
-  if Value.Kind = gvList then
-    for I := 0 to High(Value.ListVal) do
+    SepSafe := False;
+  end;
+
+  if Value.Kind <> gvList then
+    Exit(GingerStr(''));
+
+  SetLength(Parts, Length(Value.ListVal));
+  SetLength(PartSafe, Length(Value.ListVal));
+  AnySafe := Autoescape and SepSafe;
+  for I := 0 to High(Value.ListVal) do
+  begin
+    if Value.ListVal[I].Kind = gvString then
+    begin
+      Parts[I] := Value.ListVal[I].StrVal;
+      PartSafe[I] := Value.ListVal[I].Safe;
+    end
+    else
+    begin
+      Parts[I] := GingerToDisplayString(Value.ListVal[I]);
+      PartSafe[I] := False;
+    end;
+    if Autoescape and PartSafe[I] then AnySafe := True;
+  end;
+
+  if not AnySafe then
+  begin
+    S := '';
+    for I := 0 to High(Parts) do
     begin
       if I > 0 then S := S + Sep;
-      S := S + GingerToDisplayString(Value.ListVal[I]);
+      S := S + Parts[I];
     end;
-  Result := GingerStr(S);
+    Exit(GingerStr(S));
+  end;
+
+  if not SepSafe then Sep := GingerEscapeHtml(Sep).StrVal;
+  S := '';
+  for I := 0 to High(Parts) do
+  begin
+    if I > 0 then S := S + Sep;
+    if PartSafe[I] then
+      S := S + Parts[I]
+    else
+      S := S + GingerEscapeHtml(Parts[I]).StrVal;
+  end;
+  Result := GingerSafeStr(S);
 end;
 
 { Builtin tests }
@@ -231,7 +339,7 @@ begin
   GingerRegisterFilter('count', @FilterLength);
   GingerRegisterFilter('first', @FilterFirst);
   GingerRegisterFilter('last', @FilterLast);
-  GingerRegisterFilter('join', @FilterJoin);
+  GingerRegisterEvalCtxFilter('join', @FilterJoin);
   GingerRegisterFilter('safe', @FilterSafe);
   GingerRegisterFilter('escape', @FilterEscape);
   GingerRegisterFilter('e', @FilterEscape);

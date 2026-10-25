@@ -56,7 +56,9 @@ type
   // ElseBody runs when Iterable is empty, same as Jinja's for/else.
   TGingerTplFor = class(TGingerTplNode)
   public
-    VarName: string;
+    // One entry for "for item in ...", several for tuple unpacking
+    // ("for k, v in ..."), ADR-0019.
+    VarNames: array of string;
     Iterable: TGingerNode;
     Body: TGingerTplNodeArray;
     ElseBody: TGingerTplNodeArray;
@@ -280,8 +282,17 @@ begin
 end;
 
 function TGingerTplFor.ToSExpr: string;
+var
+  I: Integer;
+  Names: string;
 begin
-  Result := '(for ' + VarName + ' ' + DumpNode(Iterable) + ' (' +
+  Names := '';
+  for I := 0 to High(VarNames) do
+  begin
+    if I > 0 then Names := Names + ',';
+    Names := Names + VarNames[I];
+  end;
+  Result := '(for ' + Names + ' ' + DumpNode(Iterable) + ' (' +
     DumpTplNodes(Body) + ') (' + DumpTplNodes(ElseBody) + '))';
 end;
 

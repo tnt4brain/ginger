@@ -132,6 +132,29 @@ type
     procedure TestUpstreamSetAfterExtendsVisibleToAnIncludedTemplate;
     // Ported from Jinja's tests/test_inheritance.py::TestBugFix.
     procedure TestUpstreamFixedMacroScopingBug;
+    // ADR-0019: loop.*, tuple unpacking, per-iteration scoping, dict
+    // method calls. Ported from Jinja's tests/test_core_tags.py.
+    procedure TestUpstreamForContextVars;
+    procedure TestUpstreamForCycling;
+    procedure TestUpstreamForLookaround;
+    procedure TestUpstreamForScopedSpecialVar;
+    procedure TestUpstreamForLoopElseHasNoLoopVar;
+    procedure TestUpstreamForUnpacking;
+    procedure TestUpstreamForIntendedScopingWithSet;
+    procedure TestUpstreamForLoopVarNamedLoopIsUnassignable;
+    // ADR-0019: a macro called from inside a "for" body must not see
+    // the loop's ambient "loop" leak through (dynamic scoping, same
+    // risk ADR-0014 fixed for caller/varargs/kwargs), *unless* it is
+    // itself the caller()-body of a {% call %} made from inside that
+    // same loop -- HideFramesAbove only hides up to the call site, so
+    // the loop's own frame (below the call site) stays visible.
+    procedure TestMacroCalledFromForBodyDoesNotSeeAmbientLoop;
+    procedure TestCallerBodyFromInsideForBodyStillSeesLoop;
+    // Ginger-specific: dict "method calls" (not in real Jinja, which
+    // checks attributes before dict keys -- ADR-0019 documents this
+    // key-first deviation).
+    procedure TestDictItemsKeysValuesGet;
+    procedure TestImportedMacroNamedItemsWinsOverDictItemsMethod;
   end;
 
 implementation
@@ -965,6 +988,7 @@ begin
     Env.RenderTemplate('a.txt', Ctx);
     Fail('expected an include cycle error');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do ; // expected
   end;
   AssertCtxClean('after include cycle');
@@ -974,6 +998,7 @@ begin
       '{% macro f(n) %}{% if n > 0 %}{{ f(n - 1) }}{% endif %}{% endmacro %}{{ f(200) }}');
     Fail('expected a macro recursion depth error');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do ; // expected
   end;
   AssertCtxClean('after macro recursion past depth cap');
@@ -982,6 +1007,7 @@ begin
     RenderOf('{% for i in [1] %}{{ nope() }}{% endfor %}');
     Fail('expected an error for calling an undefined name');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do ; // expected
   end;
   AssertCtxClean('after a raise inside a for body');
@@ -992,9 +1018,24 @@ begin
       '{% call f() %}{{ nope() }}{% endcall %}');
     Fail('expected an error for calling an undefined name inside caller()');
   except
+    on E: EAssertionFailedError do raise;
     on E: Exception do ; // expected
   end;
   AssertCtxClean('after a raise inside a caller() body');
+
+  // ADR-0019: a tuple-unpacking arity mismatch raises from inside the
+  // "for" case's own nested try/finally (outer per-loop frame, inner
+  // per-iteration frame) -- exactly the two-level frame structure
+  // ADR-0016 is about; a leak here would be new, not a stranded frame
+  // some earlier ADR already guarded against.
+  try
+    RenderOf('{% for a, b in [[1]] %}{% endfor %}');
+    Fail('expected an arity-mismatch error for tuple unpacking');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do ; // expected
+  end;
+  AssertCtxClean('after an unpack arity-mismatch raise inside a for body');
 
   // Confirms the underlying leak this guards against, not just the
   // bookkeeping: the stranded "for" frame from the third case, if it
@@ -1139,6 +1180,157 @@ begin
     '{% extends "mid.txt" %}{% macro btn() %}CHILD{% endmacro %}' +
     '{% block body %}{{ btn() }}{% endblock %}');
   AssertEquals('[CHILD]', Env.RenderTemplate('child.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestUpstreamForContextVars;
+var
+  Items: TGingerValueArray;
+begin
+  // test_context_vars, simplified to a single plain Ginger list (no
+  // Python iterator/generator equivalent to loop over). "###" (as
+  // upstream itself uses) separates the two records unambiguously --
+  // no whitespace-trim subtleties to get right.
+  SetLength(Items, 2);
+  Items[0] := GingerInt(42);
+  Items[1] := GingerInt(24);
+  Ctx.SetVar('seq', GingerList(Items));
+  AssertEquals('1|0|2|1|True|False|2###2|1|1|0|False|True|2###', RenderOf(
+    '{% for item in seq %}{{ loop.index }}|{{ loop.index0 }}|{{ loop.revindex }}|' +
+    '{{ loop.revindex0 }}|{{ loop.first }}|{{ loop.last }}|{{ loop.length }}###{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamForCycling;
+var
+  Items: TGingerValueArray;
+  I: Integer;
+begin
+  SetLength(Items, 4);
+  for I := 0 to 3 do Items[I] := GingerInt(I);
+  Ctx.SetVar('seq', GingerList(Items));
+  // Upstream's own test runs this same loop twice (once with literal
+  // args, once with loop.cycle(*through)) and concatenates both halves
+  // -- Ginger has no *args-splat syntax, so this keeps just the first
+  // half: one loop.cycle() call per iteration across 4 items.
+  AssertEquals('<1><2><1><2>', RenderOf(
+    '{% for item in seq %}{{ loop.cycle(''<1>'', ''<2>'') }}{% endfor %}'));
+  // Keyed off loop.index0, not a count of calls: two calls in the same
+  // iteration must give the same value (real Jinja's own
+  // LoopContext.cycle picks "args[index0 % len(args)]").
+  AssertEquals('<1><1><2><2><1><1><2><2>', RenderOf(
+    '{% for item in seq %}{{ loop.cycle(''<1>'', ''<2>'') }}{{ loop.cycle(''<1>'', ''<2>'') }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamForLookaround;
+var
+  Items: TGingerValueArray;
+  I: Integer;
+begin
+  SetLength(Items, 4);
+  for I := 0 to 3 do Items[I] := GingerInt(I);
+  Ctx.SetVar('seq', GingerList(Items));
+  AssertEquals('x-0-1|0-1-2|1-2-3|2-3-x|', RenderOf(
+    '{% for item in seq -%}' +
+    '{{ loop.previtem|default(''x'') }}-{{ item }}-{{ loop.nextitem|default(''x'') }}|' +
+    '{%- endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamForScopedSpecialVar;
+begin
+  // A nested "for" must get its own "loop" -- the outer loop's
+  // loop.first must not be shadowed by, or leak into, the inner one's.
+  Ctx.SetVar('seq', GingerList([GingerStr('ab'), GingerStr('cd')]));
+  AssertEquals('[True|True|False][False|True|False]', RenderOf(
+    '{% for s in seq %}[{{ loop.first }}{% for c in s %}' +
+    '|{{ loop.first }}{% endfor %}]{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamForLoopElseHasNoLoopVar;
+begin
+  // {% for %}...{% else %}{{ loop }}{% endfor %}: the else branch never
+  // enters the "with items" path, so "loop" is simply undefined there
+  // -- renders as empty, same as upstream.
+  AssertEquals('', RenderOf('{% for item in [] %}...{% else %}{{ loop }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamForUnpacking;
+begin
+  AssertEquals('1|2|3', RenderOf(
+    '{% for a, b, c in [[1, 2, 3]] %}{{ a }}|{{ b }}|{{ c }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamForIntendedScopingWithSet;
+begin
+  // A {% set %} inside a "for" body must not leak into the next
+  // iteration -- each iteration needs its own frame, nested inside the
+  // per-loop frame "loop.cycle()" lives in.
+  Ctx.SetVar('x', GingerInt(0));
+  Ctx.SetVar('seq', GingerList([GingerInt(1), GingerInt(2), GingerInt(3)]));
+  AssertEquals('010203', RenderOf(
+    '{% for item in seq %}{{ x }}{% set x = item %}{{ x }}{% endfor %}'));
+
+  Ctx.SetVar('x', GingerInt(0));
+  AssertEquals('919293', RenderOf(
+    '{% set x = 9 %}{% for item in seq %}{{ x }}{% set x = item %}{{ x }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestUpstreamForLoopVarNamedLoopIsUnassignable;
+var
+  Raised: Boolean;
+begin
+  Raised := False;
+  try
+    RenderOf('{% for loop in seq %}...{% endfor %}');
+  except
+    on E: EGingerTemplateParseError do Raised := True;
+  end;
+  if not Raised then
+    Fail('expected a parse error for "for loop in ..."');
+end;
+
+procedure TTestGingerRender.TestMacroCalledFromForBodyDoesNotSeeAmbientLoop;
+begin
+  AssertEquals('[][]', RenderOf(
+    '{% macro m() %}[{{ loop.index }}]{% endmacro %}' +
+    '{% for x in [1, 2] %}{{ m() }}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestCallerBodyFromInsideForBodyStillSeesLoop;
+begin
+  // A caller()-body's own frame chain goes back to the {% call %}'s
+  // call site, not a macro's -- HideFramesAbove only hides frames
+  // *above* that call site, so the "for" iteration frame the call sits
+  // inside of (and "loop" bound in it) stays visible.
+  AssertEquals('12', RenderOf(
+    '{% macro m() %}{{ caller() }}{% endmacro %}' +
+    '{% for x in [1, 2] %}{% call m() %}{{ loop.index }}{% endcall %}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestDictItemsKeysValuesGet;
+var
+  D: TGingerValue;
+begin
+  D := GingerEmptyDict;
+  D := GingerDictSet(D, 'a', GingerInt(1));
+  D := GingerDictSet(D, 'b', GingerInt(2));
+  Ctx.SetVar('d', D);
+  AssertEquals('a=1,b=2', RenderOf(
+    '{% for k, v in d.items() %}{{ k }}={{ v }}{% if not loop.last %},{% endif %}{% endfor %}'));
+  AssertEquals('a,b', RenderOf(
+    '{% for k in d.keys() %}{{ k }}{% if not loop.last %},{% endif %}{% endfor %}'));
+  AssertEquals('1,2', RenderOf(
+    '{% for v in d.values() %}{{ v }}{% if not loop.last %},{% endif %}{% endfor %}'));
+  AssertEquals('1', RenderOf('{{ d.get(''a'') }}'));
+  AssertEquals('missing', RenderOf('{{ d.get(''z'', ''missing'') }}'));
+end;
+
+procedure TTestGingerRender.TestImportedMacroNamedItemsWinsOverDictItemsMethod;
+begin
+  // The key-first deviation from real Jinja (ADR-0019): a dict's own
+  // "items" key, if it has one, wins over the builtin .items() method
+  // -- a module namespace's own macro must be reachable the same way.
+  Dict.SetTemplate('mod.txt', '{% macro items() %}custom-items{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% import "mod.txt" as ns %}{{ ns.items() }}');
+  AssertEquals('custom-items', Env.RenderTemplate('main.txt', Ctx));
 end;
 
 initialization

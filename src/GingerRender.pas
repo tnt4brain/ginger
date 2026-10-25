@@ -213,6 +213,13 @@ type
     // specific macro accepts an excess-positional/-keyword catch-all or a
     // {% call %}-supplied caller (ADR-0010).
     UsesVarargs, UsesKwargs, UsesCaller: Boolean;
+    // Dynamic scoping (ADR-0009) means a macro called from inside a
+    // {% for %} body would otherwise see that loop's ambient "loop"
+    // binding leak through, same risk as caller/varargs/kwargs (ADR-
+    // 0014) -- except there is no way to pass a macro its own real
+    // "loop", so whenever the macro's body references it at all, it is
+    // always rebound to Undefined in the macro's own frame (ADR-0019).
+    UsesLoop: Boolean;
     function Call(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): string;
   end;
@@ -305,6 +312,8 @@ begin
     // too -- ADR-0014 bugfix).
     if UsesCaller then
       Ctx.SetVar('caller', CallerVal);
+    if UsesLoop then
+      Ctx.SetVar('loop', GingerUndefined);
 
     for I := 0 to High(ParamNames) do
       if not Bound[I] then
@@ -320,6 +329,31 @@ begin
   finally
     Ctx.PopLoad;
   end;
+end;
+
+// loop.cycle(...) (ADR-0019): real Jinja's own LoopContext.cycle picks
+// "args[index0 % len(args)]" -- keyed off the loop's current position,
+// not a count of how many times cycle() itself has been called (so two
+// cycle() calls in the same iteration give the same value, and a
+// cycle() guarded by {% if %} still tracks the row it's on). Index0 is
+// set fresh each iteration (see the "for" case below); this object
+// still needs to survive the whole loop rather than being recreated
+// per-iteration only because it is the one thing loop.cycle's callable
+// closes over -- it carries no state of its own across iterations.
+type
+  TGingerLoopCallable = class
+  private
+    Index0: Integer;
+    function Call(const Positional: TGingerValueArray;
+      const KwNames: array of string; const KwValues: TGingerValueArray): string;
+  end;
+
+function TGingerLoopCallable.Call(const Positional: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): string;
+begin
+  if Length(Positional) = 0 then
+    raise EGingerEvalError.Create('Ginger: loop.cycle() needs at least one argument');
+  Result := GingerToDisplayString(Positional[Index0 mod Length(Positional)]);
 end;
 
 // {% call(params) macro_call_expr %} Body {% endcall %} (ADR-0010): Body
@@ -548,6 +582,9 @@ var
   OverrideBodies, FullChain: TGingerTplNodeArrayArray;
   SuperChain: TGingerSuperChain;
   Macro: TGingerMacroCallable;
+  LoopState: TGingerLoopCallable;
+  LoopDict: TGingerValue;
+  K: Integer;
   BindName: string;
   Found: Boolean;
   CallBlk: TGingerTplCallBlock;
@@ -602,12 +639,55 @@ begin
         Result := Result + RenderBody(TGingerTplFor(Node).ElseBody, Ctx, Lookup, Overrides)
       else
       begin
+        // Outer, per-loop frame: owns LoopState so loop.cycle()'s bound
+        // index survives across iterations (freed with this frame, not
+        // recreated each pass). Each iteration then gets its own nested
+        // frame -- ADR-0019 -- so a {% set %} inside the body does not
+        // leak into the next iteration (test_intended_scoping_with_set).
         Ctx.PushFrame;
         try
+          LoopState := TGingerLoopCallable.Create;
+          Ctx.OwnObject(LoopState);
           for J := 0 to High(Items) do
           begin
-            Ctx.SetVar(TGingerTplFor(Node).VarName, Items[J]);
-            Result := Result + RenderBody(TGingerTplFor(Node).Body, Ctx, Lookup, Overrides);
+            Ctx.PushFrame;
+            try
+              LoopState.Index0 := J;
+              if Length(TGingerTplFor(Node).VarNames) = 1 then
+                Ctx.SetVar(TGingerTplFor(Node).VarNames[0], Items[J])
+              else
+              begin
+                if (Items[J].Kind <> gvList) or
+                   (Length(Items[J].ListVal) <> Length(TGingerTplFor(Node).VarNames)) then
+                  raise EGingerEvalError.Create('Ginger: cannot unpack this loop item into ' +
+                    IntToStr(Length(TGingerTplFor(Node).VarNames)) + ' names');
+                for K := 0 to High(TGingerTplFor(Node).VarNames) do
+                  Ctx.SetVar(TGingerTplFor(Node).VarNames[K], Items[J].ListVal[K]);
+              end;
+
+              LoopDict := GingerEmptyDict;
+              LoopDict := GingerDictSet(LoopDict, 'index', GingerInt(J + 1));
+              LoopDict := GingerDictSet(LoopDict, 'index0', GingerInt(J));
+              LoopDict := GingerDictSet(LoopDict, 'revindex', GingerInt(Length(Items) - J));
+              LoopDict := GingerDictSet(LoopDict, 'revindex0', GingerInt(Length(Items) - J - 1));
+              LoopDict := GingerDictSet(LoopDict, 'first', GingerBool(J = 0));
+              LoopDict := GingerDictSet(LoopDict, 'last', GingerBool(J = High(Items)));
+              LoopDict := GingerDictSet(LoopDict, 'length', GingerInt(Length(Items)));
+              if J > 0 then
+                LoopDict := GingerDictSet(LoopDict, 'previtem', Items[J - 1])
+              else
+                LoopDict := GingerDictSet(LoopDict, 'previtem', GingerUndefined);
+              if J < High(Items) then
+                LoopDict := GingerDictSet(LoopDict, 'nextitem', Items[J + 1])
+              else
+                LoopDict := GingerDictSet(LoopDict, 'nextitem', GingerUndefined);
+              LoopDict := GingerDictSet(LoopDict, 'cycle', GingerCallable(@LoopState.Call));
+              Ctx.SetVar('loop', LoopDict);
+
+              Result := Result + RenderBody(TGingerTplFor(Node).Body, Ctx, Lookup, Overrides);
+            finally
+              Ctx.PopFrame;
+            end;
           end;
         finally
           Ctx.PopFrame;
@@ -708,6 +788,7 @@ begin
       Macro.UsesVarargs := TplNodesReferenceName(Macro.Body, 'varargs');
       Macro.UsesKwargs := TplNodesReferenceName(Macro.Body, 'kwargs');
       Macro.UsesCaller := TplNodesReferenceName(Macro.Body, 'caller');
+      Macro.UsesLoop := TplNodesReferenceName(Macro.Body, 'loop');
       Ctx.SetVar(TGingerTplMacro(Node).Name, GingerCallable(@Macro.Call));
     end
     else if Node is TGingerTplImport then

@@ -202,6 +202,66 @@ begin
   raise EGingerEvalError.Create('Ginger: unsupported comparison operator "' + Op + '"');
 end;
 
+// A dict's built-in "methods" (ADR-0019) -- items/keys/values/get.
+// Dispatched only when GetAttr on the dict found no key by that name
+// (key-first, documented as a deliberate deviation from real Jinja,
+// which checks the attribute before the key): a dict genuinely holding
+// its own "items" binding -- an {% import %} namespace exposing a
+// macro literally named `items`, say -- is never shadowed by this.
+// Returns False (ResultVal untouched) for any other method name, so
+// the caller falls through to the usual "not callable" error.
+function GingerCallDictMethod(const D: TGingerValue; const MethodName: string;
+  const Positional: TGingerValueArray; out ResultVal: TGingerValue): Boolean;
+var
+  I: Integer;
+  Pair: TGingerValueArray;
+  Items: TGingerValueArray;
+  Key: string;
+  Found: Boolean;
+begin
+  Result := True;
+  if MethodName = 'items' then
+  begin
+    SetLength(Items, Length(D.DictKeys));
+    for I := 0 to High(D.DictKeys) do
+    begin
+      SetLength(Pair, 2);
+      Pair[0] := GingerStr(D.DictKeys[I]);
+      Pair[1] := D.DictVals[I];
+      Items[I] := GingerList(Pair);
+    end;
+    ResultVal := GingerList(Items);
+  end
+  else if MethodName = 'keys' then
+  begin
+    SetLength(Items, Length(D.DictKeys));
+    for I := 0 to High(D.DictKeys) do
+      Items[I] := GingerStr(D.DictKeys[I]);
+    ResultVal := GingerList(Items);
+  end
+  else if MethodName = 'values' then
+    ResultVal := GingerList(Copy(D.DictVals, 0, Length(D.DictVals)))
+  else if MethodName = 'get' then
+  begin
+    if Length(Positional) = 0 then
+      raise EGingerEvalError.Create('Ginger: dict.get() needs a key argument');
+    if Positional[0].Kind = gvString then
+      Key := Positional[0].StrVal
+    else
+      Key := GingerToDisplayString(Positional[0]);
+    ResultVal := GingerDictGet(D, Key, Found);
+    if not Found then
+    begin
+      if Length(Positional) > 1 then
+        ResultVal := Positional[1]
+      else
+        ResultVal := GingerUndefined;
+    end;
+  end
+  else
+    Result := False;
+end;
+
 function GingerEvalExpr(Node: TGingerNode; Ctx: TGingerContext): TGingerValue;
 var
   I: Integer;
@@ -214,6 +274,7 @@ var
   Positional, KwValues: TGingerValueArray;
   KwNames: TGingerStringArray;
   IdxI: Int64;
+  BaseVal, MethodResult: TGingerValue;
 begin
   if Node = nil then
     Exit(GingerUndefined);
@@ -373,6 +434,30 @@ begin
 
   if Node is TGingerCall then
   begin
+    // Method-call dispatch (ADR-0019): only when the callee is itself
+    // an attribute access and the base value is a dict with no key by
+    // that name -- key-first, so a dict's own binding always wins over
+    // a built-in method of the same name. Returns an actual value
+    // (e.g. a list for .items()), bypassing the gvCallable/
+    // TGingerCallableFunc machinery entirely, since that path always
+    // returns rendered *text* (it exists for macros/super/caller,
+    // which produce template output, not data).
+    if TGingerCall(Node).Callee is TGingerGetAttr then
+    begin
+      BaseVal := GingerEvalExpr(TGingerGetAttr(TGingerCall(Node).Callee).Obj, Ctx);
+      if BaseVal.Kind = gvDict then
+      begin
+        GingerDictGet(BaseVal, TGingerGetAttr(TGingerCall(Node).Callee).AttrName, OK);
+        if not OK then
+        begin
+          GingerEvalArgs(TGingerCall(Node).Args, Ctx, Positional, KwNames, KwValues);
+          if GingerCallDictMethod(BaseVal, TGingerGetAttr(TGingerCall(Node).Callee).AttrName,
+            Positional, MethodResult) then
+            Exit(MethodResult);
+        end;
+      end;
+    end;
+
     V := GingerEvalExpr(TGingerCall(Node).Callee, Ctx);
     if V.Kind = gvCallable then
     begin

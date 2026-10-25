@@ -340,7 +340,10 @@ var
   HeaderTokens: TGingerExprTokenArray;
   InIdx: Integer;
   IterableTokens: TGingerExprTokenArray;
-  VarName: string;
+  VarTokens: TGingerExprTokenArray;
+  VarSegments: TGingerExprTokenArrayArray;
+  VarNames: array of string;
+  I: Integer;
   Body, ElseBody: TGingerTplNodeArray;
   StopKW: string;
 begin
@@ -349,19 +352,31 @@ begin
 
   if (Length(HeaderTokens) < 2) or (HeaderTokens[0].Kind <> etkName) then
     Fail('expected a loop variable name after "for"');
-  VarName := HeaderTokens[0].Text;
 
   InIdx := FindTopLevelIn(HeaderTokens, 1);
   if InIdx < 0 then
     Fail('expected "in" in a "for" loop header');
-  // Multiple loop variables ("for a, b in pairs") are not supported yet.
-  if InIdx <> 1 then
-    Fail('multiple loop variables ("for a, b in ...") are not supported yet');
+
+  // One or more comma-separated names ("for a, b, c in ...", ADR-0019
+  // tuple unpacking) -- each must be a single bare name.
+  VarTokens := Copy(HeaderTokens, 0, InIdx);
+  SetLength(VarTokens, Length(VarTokens) + 1);
+  VarTokens[High(VarTokens)] := HeaderTokens[High(HeaderTokens)]; // etkEOF, for SplitTopLevelCommas
+  VarSegments := SplitTopLevelCommas(VarTokens);
+  SetLength(VarNames, Length(VarSegments));
+  for I := 0 to High(VarSegments) do
+  begin
+    if (High(VarSegments[I]) <> 1) or (VarSegments[I][0].Kind <> etkName) then
+      Fail('expected a loop variable name after "for"');
+    if VarSegments[I][0].Text = 'loop' then
+      Fail('"loop" is a reserved name and cannot be used as a loop variable');
+    VarNames[I] := VarSegments[I][0].Text;
+  end;
 
   IterableTokens := Copy(HeaderTokens, InIdx + 1, Length(HeaderTokens) - (InIdx + 1));
   Node := TGingerTplFor.Create;
   try
-    Node.VarName := VarName;
+    Node.VarNames := VarNames;
     Node.Iterable := GingerParseExprTokens(IterableTokens);
 
     Body := ParseBody(['else', 'endfor'], StopKW);

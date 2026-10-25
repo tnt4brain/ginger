@@ -437,11 +437,10 @@ begin
     // Method-call dispatch (ADR-0019): only when the callee is itself
     // an attribute access and the base value is a dict with no key by
     // that name -- key-first, so a dict's own binding always wins over
-    // a built-in method of the same name. Returns an actual value
-    // (e.g. a list for .items()), bypassing the gvCallable/
-    // TGingerCallableFunc machinery entirely, since that path always
-    // returns rendered *text* (it exists for macros/super/caller,
-    // which produce template output, not data).
+    // a built-in method of the same name. Bypasses the gvCallable/
+    // TGingerCallableFunc machinery entirely -- a dict has no single
+    // bound callable per method name the way a macro/super()/caller()
+    // binding does, so dispatch has to happen here by name instead.
     if TGingerCall(Node).Callee is TGingerGetAttr then
     begin
       BaseVal := GingerEvalExpr(TGingerGetAttr(TGingerCall(Node).Callee).Obj, Ctx);
@@ -462,7 +461,7 @@ begin
     if V.Kind = gvCallable then
     begin
       GingerEvalArgs(TGingerCall(Node).Args, Ctx, Positional, KwNames, KwValues);
-      Exit(GingerStr(TGingerCallableFunc(V.CallableVal)(Positional, KwNames, KwValues)));
+      Exit(TGingerCallableFunc(V.CallableVal)(Positional, KwNames, KwValues));
     end;
     raise EGingerEvalError.Create('Ginger: function calls are not supported yet');
   end;

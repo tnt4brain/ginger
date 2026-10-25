@@ -142,6 +142,14 @@ type
     procedure TestUpstreamForUnpacking;
     procedure TestUpstreamForIntendedScopingWithSet;
     procedure TestUpstreamForLoopVarNamedLoopIsUnassignable;
+    // ADR-0020: TGingerCallableFunc returns a real TGingerValue, not
+    // rendered text -- loop.cycle() hands back the original value
+    // (provable only by doing further arithmetic on it, which a string
+    // couldn't do), and loop.changed() needs an actual boolean, not the
+    // string "False" (always truthy).
+    procedure TestUpstreamForLoopChanged;
+    procedure TestLoopChangedDiscriminatesFromAlwaysTruthyTextReturn;
+    procedure TestLoopCycleReturnsOriginalValueNotText;
     // ADR-0019: a macro called from inside a "for" body must not see
     // the loop's ambient "loop" leak through (dynamic scoping, same
     // risk ADR-0014 fixed for caller/varargs/kwargs), *unless* it is
@@ -1301,6 +1309,46 @@ begin
   end;
   if not Raised then
     Fail('expected a parse error for "for loop in ..."');
+end;
+
+procedure TTestGingerRender.TestUpstreamForLoopChanged;
+var
+  Items: TGingerValueArray;
+begin
+  SetLength(Items, 9);
+  Items[0] := GingerNone; Items[1] := GingerNone;
+  Items[2] := GingerInt(1); Items[3] := GingerInt(2); Items[4] := GingerInt(2);
+  Items[5] := GingerInt(3); Items[6] := GingerInt(4); Items[7] := GingerInt(4);
+  Items[8] := GingerInt(4);
+  Ctx.SetVar('seq', GingerList(Items));
+  // Verbatim upstream source (whitespace included), relying on
+  // ADR-0015's manual whitespace control to strip exactly what
+  // upstream's own -%}/{%- do, so this doubles as a whitespace-control
+  // regression check, not just a loop.changed() one.
+  AssertEquals('True,False,True,True,False,True,True,False,False,', RenderOf(
+    '{% for item in seq -%}' + #10 +
+    '            {{ loop.changed(item) }},' + #10 +
+    '        {%- endfor %}'));
+end;
+
+procedure TTestGingerRender.TestLoopChangedDiscriminatesFromAlwaysTruthyTextReturn;
+begin
+  // If the gvCallable eval branch ever goes back to wrapping every
+  // callable's result in GingerStr(...), "False" is a non-empty string
+  // and therefore truthy -- {% if loop.changed(x) %} would then be
+  // "True" on every iteration, giving CCC instead of CSC.
+  Ctx.SetVar('seq', GingerList([GingerInt(1), GingerInt(1), GingerInt(2)]));
+  AssertEquals('CSC', RenderOf(
+    '{% for x in seq %}{% if loop.changed(x) %}C{% else %}S{% endif %}{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestLoopCycleReturnsOriginalValueNotText;
+begin
+  // loop.cycle(10, 20) must hand back the actual int 10/20, not the
+  // rendered text "10"/"20" -- only provable by doing further
+  // arithmetic on the result, which a string couldn't support.
+  Ctx.SetVar('seq', GingerList([GingerInt(0), GingerInt(1)]));
+  AssertEquals('1121', RenderOf('{% for i in seq %}{{ loop.cycle(10, 20) + 1 }}{% endfor %}'));
 end;
 
 procedure TTestGingerRender.TestMacroCalledFromForBodyDoesNotSeeAmbientLoop;

@@ -38,8 +38,11 @@ type
   // Positional/KwNames/KwValues mirror EvalArgs's own output shape, so a
   // TGingerCall site (GingerEval.pas) can hand them through unchanged to a
   // builtin (super(), ADR-0008) or a template-defined macro (ADR-0009).
+  // Returns a real TGingerValue (ADR-0020), not rendered text -- a macro/
+  // super()/caller() wraps its rendered body in GingerStr, but a callable
+  // like loop.cycle() can hand back the original, un-stringified value.
   TGingerCallableFunc = function(const Positional: TGingerValueArray;
-    const KwNames: array of string; const KwValues: TGingerValueArray): string of object;
+    const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue of object;
 
   EGingerEvalError = class(Exception);
 

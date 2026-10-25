@@ -1,7 +1,7 @@
 # ADR-0019: `loop.*`, tuple unpacking, per-iteration scoping, dict methods
 
 ## Status
-Accepted (2026-10-25)
+Accepted (2026-10-25). Amended by ADR-0020 (2026-10-25).
 
 ## Context
 `{% for %}` only ever bound a single loop variable, gave the loop body
@@ -50,9 +50,12 @@ reset. Real Jinja templates lean on all three of these constantly:
   `index0` the "for" case writes into it each pass, and is owned by
   the loop's *outer* frame, freed when the whole loop finishes.
   Because `cycle` is bound through the same `TGingerCallableFunc`
-  mechanism as macros/`super()`/`caller()`, it returns rendered
-  *text*, not the original value - `{{ loop.cycle(1, 2) }}` always
-  prints a string even when the cycled values are ints.
+  mechanism as macros/`super()`/`caller()`, at the time this ADR was
+  written it returned rendered *text*, not the original value -
+  `{{ loop.cycle(1, 2) }}` printed a string even when the cycled
+  values were ints. **Amended by ADR-0020:** `TGingerCallableFunc` now
+  returns a real `TGingerValue`, so `cycle` hands back the original
+  value unchanged.
 - `loop` is **not** bound at all in `{% else %}` - that branch never
   enters the per-iteration path, so `{{ loop }}` there is simply
   undefined (renders as nothing), matching upstream's
@@ -86,9 +89,14 @@ reset. Real Jinja templates lean on all three of these constantly:
   builtin. `items()`/`keys()`/`values()` return real `TGingerValue`
   data (lists, `items()` of 2-element pairs), not rendered text, so
   this dispatch sits in `GingerEvalExpr`'s `TGingerCall` handling
-  directly, ahead of the existing `gvCallable` path - `TGingerCallableFunc`
-  (the mechanism behind macros/`super()`/`caller()`) always returns
-  rendered text by design, which is wrong for these.
+  directly, ahead of the existing `gvCallable` path - at the time this
+  ADR was written, `TGingerCallableFunc` (the mechanism behind macros/
+  `super()`/`caller()`) always returned rendered text by design, which
+  was wrong for these. (**Amended by ADR-0020:** that's no longer true
+  in general - `TGingerCallableFunc` now returns a real `TGingerValue` -
+  but the key-first dict-method dispatch still has to sit outside
+  `gvCallable` regardless, since a dict's methods aren't a single bound
+  callable value the way a macro/`super()`/`caller()` binding is.)
 
 ## Implementation
 - `TGingerTplFor.VarNames: array of string` (`GingerTemplateAst.pas`),
@@ -140,8 +148,12 @@ the builtin).
 ## Consequences
 Deferred, explicitly out of scope for this ADR: recursive loops
 (`{% for ... recursive %}` / `loop(...)`), the inline `for ... if ...`
-filter clause, `loop.depth`/`loop.depth0`, and `loop.changed(...)`.
-None of these are needed for the Flask-style templating this project
-targets as urgently as plain iteration numbering, tuple-unpacked
-`.items()` loops, and alternating-row `loop.cycle()` were; any of them
-can follow as its own small ADR without disturbing this one's shape.
+filter clause, and `loop.depth`/`loop.depth0`. (`loop.changed(...)` was
+deferred here too, but landed immediately afterward as part of
+ADR-0020 - it needed that ADR's value-returning callables to behave
+correctly, so it made more sense to ship alongside the fix than to sit
+deferred a second time.) None of these are needed for the Flask-style
+templating this project targets as urgently as plain iteration
+numbering, tuple-unpacked `.items()` loops, and alternating-row
+`loop.cycle()` were; any of them can follow as its own small ADR
+without disturbing this one's shape.

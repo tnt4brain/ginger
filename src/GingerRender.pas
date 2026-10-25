@@ -152,13 +152,13 @@ type
     Lookup: TGingerTemplateLookup;
     Overrides: TGingerBlockOverrideArray;
     function RenderSuperHook(const Positional: TGingerValueArray;
-      const KwNames: array of string; const KwValues: TGingerValueArray): string;
+      const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
   public
     function RenderCurrent: string;
   end;
 
 function TGingerSuperChain.RenderSuperHook(const Positional: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): string;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
   Next: TGingerSuperChain;
 begin
@@ -173,7 +173,7 @@ begin
     Next.Ctx := Ctx;
     Next.Lookup := Lookup;
     Next.Overrides := Overrides;
-    Result := Next.RenderCurrent;
+    Result := GingerStr(Next.RenderCurrent);
   finally
     Next.Free;
   end;
@@ -221,11 +221,11 @@ type
     // always rebound to Undefined in the macro's own frame (ADR-0019).
     UsesLoop: Boolean;
     function Call(const Positional: TGingerValueArray;
-      const KwNames: array of string; const KwValues: TGingerValueArray): string;
+      const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
   end;
 
 function TGingerMacroCallable.Call(const Positional: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): string;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
   Bound: array of Boolean;
   I, J: Integer;
@@ -322,7 +322,7 @@ begin
           raise EGingerEvalError.Create('Ginger: missing required argument "' + ParamNames[I] + '"');
         Ctx.SetVar(ParamNames[I], GingerEvalExpr(ParamDefaults[I], Ctx));
       end;
-    Result := RenderBody(Body, Ctx, Lookup, Overrides);
+    Result := GingerStr(RenderBody(Body, Ctx, Lookup, Overrides));
   finally
     Ctx.PopFrame;
   end;
@@ -331,29 +331,59 @@ begin
   end;
 end;
 
-// loop.cycle(...) (ADR-0019): real Jinja's own LoopContext.cycle picks
+// loop.cycle(...)/loop.changed(...) (ADR-0019/0020). cycle() picks
 // "args[index0 % len(args)]" -- keyed off the loop's current position,
 // not a count of how many times cycle() itself has been called (so two
 // cycle() calls in the same iteration give the same value, and a
-// cycle() guarded by {% if %} still tracks the row it's on). Index0 is
-// set fresh each iteration (see the "for" case below); this object
-// still needs to survive the whole loop rather than being recreated
-// per-iteration only because it is the one thing loop.cycle's callable
-// closes over -- it carries no state of its own across iterations.
+// cycle() guarded by {% if %} still tracks the row it's on), matching
+// real Jinja's own LoopContext.cycle exactly; it now returns the
+// original value unchanged (ADR-0020), not a rendered string. Index0 is
+// set fresh each iteration (see the "for" case below). changed() is the
+// one piece of loop.* state that genuinely must survive from one call
+// to the next -- compared via GingerValuesEqual (GingerValue.pas), the
+// same function that already backs "=="/"!=" and "in"'s list-membership
+// check -- which is why this whole object, not just Index0, is owned
+// by the loop's outer frame rather than recreated per-iteration.
 type
   TGingerLoopCallable = class
   private
     Index0: Integer;
-    function Call(const Positional: TGingerValueArray;
-      const KwNames: array of string; const KwValues: TGingerValueArray): string;
+    HaveLastChanged: Boolean;
+    LastChanged: TGingerValueArray;
+    function Cycle(const Positional: TGingerValueArray;
+      const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+    function Changed(const Positional: TGingerValueArray;
+      const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
   end;
 
-function TGingerLoopCallable.Call(const Positional: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): string;
+function TGingerLoopCallable.Cycle(const Positional: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
   if Length(Positional) = 0 then
     raise EGingerEvalError.Create('Ginger: loop.cycle() needs at least one argument');
-  Result := GingerToDisplayString(Positional[Index0 mod Length(Positional)]);
+  Result := Positional[Index0 mod Length(Positional)];
+end;
+
+function TGingerLoopCallable.Changed(const Positional: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  I: Integer;
+  SameAsLast: Boolean;
+begin
+  SameAsLast := HaveLastChanged and (Length(Positional) = Length(LastChanged));
+  if SameAsLast then
+    for I := 0 to High(Positional) do
+      if not GingerValuesEqual(Positional[I], LastChanged[I]) then
+      begin
+        SameAsLast := False;
+        Break;
+      end;
+  if not SameAsLast then
+  begin
+    LastChanged := Copy(Positional, 0, Length(Positional));
+    HaveLastChanged := True;
+  end;
+  Result := GingerBool(not SameAsLast);
 end;
 
 // {% call(params) macro_call_expr %} Body {% endcall %} (ADR-0010): Body
@@ -377,11 +407,11 @@ type
     Overrides: TGingerBlockOverrideArray;
     CallSiteDepth: Integer;
     function Call(const Positional: TGingerValueArray;
-      const KwNames: array of string; const KwValues: TGingerValueArray): string;
+      const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
   end;
 
 function TGingerCallerCallable.Call(const Positional: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): string;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
   Hidden: TGingerHiddenFrames;
   Bound: array of Boolean;
@@ -431,7 +461,7 @@ begin
             raise EGingerEvalError.Create('Ginger: missing required argument "' + ParamNames[I] + '" to caller()');
           Ctx.SetVar(ParamNames[I], GingerEvalExpr(ParamDefaults[I], Ctx));
         end;
-      Result := RenderBody(Body, Ctx, Lookup, Overrides);
+      Result := GingerStr(RenderBody(Body, Ctx, Lookup, Overrides));
     finally
       Ctx.PopFrame;
     end;
@@ -681,7 +711,8 @@ begin
                 LoopDict := GingerDictSet(LoopDict, 'nextitem', Items[J + 1])
               else
                 LoopDict := GingerDictSet(LoopDict, 'nextitem', GingerUndefined);
-              LoopDict := GingerDictSet(LoopDict, 'cycle', GingerCallable(@LoopState.Call));
+              LoopDict := GingerDictSet(LoopDict, 'cycle', GingerCallable(@LoopState.Cycle));
+              LoopDict := GingerDictSet(LoopDict, 'changed', GingerCallable(@LoopState.Changed));
               Ctx.SetVar('loop', LoopDict);
 
               Result := Result + RenderBody(TGingerTplFor(Node).Body, Ctx, Lookup, Overrides);
@@ -841,7 +872,8 @@ begin
       KwNames[High(KwNames)] := 'caller';
       KwValues[High(KwValues)] := GingerCallable(@CallerObj.Call);
 
-      Result := Result + TGingerCallableFunc(CalleeVal.CallableVal)(Positional, KwNames, KwValues);
+      Result := Result + GingerToDisplayString(
+        TGingerCallableFunc(CalleeVal.CallableVal)(Positional, KwNames, KwValues));
     end;
   end;
 end;

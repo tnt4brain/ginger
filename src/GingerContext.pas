@@ -1,3 +1,4 @@
+{ Copyright (c) 2026 Sergei Pechenko. BSD 3-Clause License -- see LICENSE. }
 unit GingerContext;
 
 {$mode objfpc}{$H+}

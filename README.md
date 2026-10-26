@@ -1,0 +1,242 @@
+# Ginger
+
+Ginger is a template engine for Free Pascal / Lazarus that implements
+Jinja2's template syntax — the same `{{ }}`, `{% if %}`, `{% for %}`,
+filters, macros, and template inheritance that Python/Flask/Django
+developers already know — as a native FPC library, with no Python
+runtime involved.
+
+It exists so an FPC web application can render HTML (or any other
+text format) the same way a modern Python or Node app does: designers
+and frontend developers write `.html` templates in a syntax that is
+widely documented and tool-supported, and the backend renders them
+through a fast, native, memory-checked library.
+
+## Status
+
+Pre-1.0, unpublished, no external users yet. The engine itself is
+solid: 591 automated tests, 0 unfreed memory blocks on every run, and
+every feature is implemented against a ground-truthed reading of real
+Jinja2's own source (not guessed from documentation) — see
+`docs/adr/` for the full, numbered design history, including every
+accepted gap versus upstream Jinja2. Licensed BSD-3-Clause (see
+`LICENSE`).
+
+## Why Jinja2 syntax, specifically
+
+Jinja2 is the most widely used template language in the Python web
+world (Flask's default, and Django's own syntax is a close cousin).
+Implementing that *syntax* in Pascal — rather than inventing a new
+template language — means:
+
+- Existing `.html`/`.txt`/`.xml` templates, editor syntax highlighting,
+  and documentation written for Jinja2 mostly apply as-is.
+- A team with any Python/Flask/Django background can write Ginger
+  templates on day one.
+- Design decisions (operator precedence, autoescaping rules,
+  whitespace control, how `{% for %}` handles a missing variable,
+  and so on) have a known-correct reference implementation to check
+  against, instead of being invented from scratch.
+
+Ginger is **not** a Python binding and does not embed Python. It is a
+from-scratch Pascal implementation of the lexer, parser, and
+evaluator for that syntax.
+
+## 101: getting started with no Python or Jinja background required
+
+A *template* is a text file with ordinary content plus a small number
+of special markers:
+
+- `{{ expression }}` — prints a value.
+- `{% statement %}` — control flow: conditionals, loops, variable
+  assignment, reusable blocks.
+- `{# comment #}` — removed from the output entirely.
+
+That's the whole syntax surface for everyday use. A minimal template:
+
+```
+Hello, {{ name }}!
+
+{% if items %}
+<ul>
+{% for item in items %}
+  <li>{{ item }}</li>
+{% endfor %}
+</ul>
+{% else %}
+<p>No items.</p>
+{% endif %}
+```
+
+### Rendering it from Pascal
+
+Ginger's own package unit is `GingerLib` (`src/GingerLib.lpk`); add it
+as a dependency of your project (or add its individual units,
+listed below, to your project/package manually). The units you'll
+touch directly for basic rendering are `GingerLoader`, `GingerContext`,
+and `GingerValue`.
+
+```pascal
+program HelloGinger;
+
+{$mode objfpc}{$H+}
+
+uses
+  SysUtils, GingerLoader, GingerContext, GingerValue;
+
+var
+  Loader: TGingerDictLoader;
+  Env: TGingerEnvironment;
+  Ctx: TGingerContext;
+  Items: TGingerValueArray;
+begin
+  // A TGingerDictLoader keeps templates in memory by name -- handy
+  // for embedding templates in your binary or for quick experiments.
+  // For templates that live as files on disk, use
+  // TGingerFileSystemLoader(BaseDir) instead; both expose the same
+  // Load method shape, so either can be assigned to Env.Loader.
+  Loader := TGingerDictLoader.Create;
+  Loader.SetTemplate('hello.html',
+    'Hello, {{ name }}!' + LineEnding +
+    '{% for item in items %}- {{ item }}' + LineEnding + '{% endfor %}');
+
+  Env := TGingerEnvironment.Create;
+  Env.Loader := @Loader.Load;
+  Env.DefaultAutoescape := True; // escape HTML-unsafe characters by default
+
+  Ctx := TGingerContext.Create;
+  try
+    Ctx.SetVar('name', GingerStr('World'));
+
+    Items := nil;
+    SetLength(Items, 2);
+    Items[0] := GingerStr('first');
+    Items[1] := GingerStr('second');
+    Ctx.SetVar('items', GingerList(Items));
+
+    WriteLn(Env.RenderTemplate('hello.html', Ctx));
+  finally
+    Ctx.Free;
+    Env.Free;
+    Loader.Free;
+  end;
+end.
+```
+
+That's the entire integration surface for a basic use case: a loader
+to find template source by name, an environment to parse/cache
+templates and drive the render, a context to hold the variables a
+template sees, and `GingerValue`'s `Ginger*` constructors (`GingerStr`,
+`GingerInt`, `GingerFloat`, `GingerBool`, `GingerList`,
+`GingerEmptyDict`/`GingerDictSet`, `GingerNone`) to build those
+variables' values.
+
+### What's supported
+
+Expressions (arithmetic, comparisons, `and`/`or`/`not`, string
+concatenation with `~`, attribute/index access, ternary `a if b else
+c`), the standard control-flow tags (`if`/`elif`/`else`, `for`/`else`,
+`set`, both inline and block forms, `with`, `autoescape`), template
+composition (`extends`/`block`/`super()`, `include`, `import`/`from
+import`), macros (including the catch-all `varargs`/`kwargs`
+parameters and, as of the most recent ADR, `*args`/`**kwargs`
+unpacking at any call site — a plain call, a `|filter(...)`, or an
+`is test(...)`), a library of built-in filters and tests, `{% raw %}`,
+and whitespace control (`-`/`+` markers, `trim_blocks`/
+`lstrip_blocks`).
+
+Every accepted gap versus real Jinja2 — what's deliberately not
+implemented yet, and why — is listed in the "Consequences" section of
+the relevant ADR under `docs/adr/`; nothing is silently missing
+without a documented reason.
+
+## Integrating with a web framework: mORMot2 / Brook
+
+Ginger renders a template to a `string`. It has no dependency on any
+particular web framework, HTTP stack, or I/O model — which means
+wiring it into **mORMot2** or the **Brook Framework** is the same
+small amount of glue either way: build a `TGingerContext` from the
+request/route data, call `Env.RenderTemplate`, and write the result
+to whatever response object that framework gives you.
+
+No ready-made adapter package exists for either framework yet — this
+is a conceptual sketch of the integration shape using Ginger's real,
+existing public API, not a claim that `GingerMormot`/`GingerBrook`
+units ship today.
+
+### mORMot2 sketch
+
+A mORMot2 HTTP server method typically ends by setting a response
+body string. A Ginger-backed handler would look like:
+
+```pascal
+function TMyServer.RenderHello(Ctx: THttpServerRequest): Cardinal;
+var
+  TplCtx: TGingerContext;
+begin
+  TplCtx := TGingerContext.Create;
+  try
+    TplCtx.SetVar('name', GingerStr(Ctx.InURI)); // whatever your route data is
+    Ctx.OutContent := GingerEnv.RenderTemplate('hello.html', TplCtx);
+    Ctx.OutContentType := 'text/html; charset=utf-8';
+    Result := 200;
+  finally
+    TplCtx.Free;
+  end;
+end;
+```
+
+`GingerEnv` here is a single, long-lived `TGingerEnvironment` created
+once at server startup (its template cache is why: creating it per
+request would reparse every template on every hit).
+
+### Brook Framework sketch
+
+Brook's request handlers typically write directly to a response
+stream/writer. The same pattern applies — build a context, render,
+write the string:
+
+```pascal
+procedure TMyHelloAction.Get;
+var
+  TplCtx: TGingerContext;
+begin
+  TplCtx := TGingerContext.Create;
+  try
+    TplCtx.SetVar('name', GingerStr(Request.Params.Values['name']));
+    Response.ContentType := 'text/html; charset=utf-8';
+    Response.Write(GingerEnv.RenderTemplate('hello.html', TplCtx));
+  finally
+    TplCtx.Free;
+  end;
+end;
+```
+
+In both cases, the integration point is exactly one call —
+`Env.RenderTemplate(Name, Ctx)` — so adapting Ginger to a framework
+you already use is mostly a question of where that framework wants
+you to read inbound request data from, and where it wants the
+rendered string written to. If there's real appetite for a
+ready-made adapter unit for either framework, that's a natural
+follow-up contribution — see `docs/adr/` for the project's design
+process if you're considering one.
+
+## Authorship / provenance
+
+Most of this codebase — lexer, parser, AST, evaluator, renderer,
+filters, the test suite, and every ADR under `docs/adr/` — was written
+by Claude (Anthropic) as my coding agent. I set scope, made the design
+decisions it surfaced, reviewed and ground-truthed behavior against
+real Jinja2, and decided what shipped. Not hand-written with AI
+polish; substantially AI-generated under continuous human direction
+and review. `docs/adr/` is the dated record of that process.
+
+## Project layout
+
+- `src/` — the engine itself, one Pascal unit per pipeline stage
+  (lexer → parser → AST → evaluator → renderer), plus `GingerLoader`
+  (template sources) and `GingerLib.lpk` (the installable package).
+- `tests/` — the full automated test suite.
+- `docs/adr/` — Architecture Decision Records: every non-trivial
+  design choice, ground-truthed against real Jinja2 where applicable,
+  numbered and dated.

@@ -74,6 +74,11 @@ type
     procedure TestCallBlockWithParams;
     procedure TestCallBlockWithDefaultParam;
     procedure TestCallBlockRejectsNonCallExpr;
+    // ADR-0048: "{% filter Chain %} Body {% endfilter %}" -- Chain parses
+    // as a postfix filter-chain AST whose implicit operand is the reserved
+    // "$filter" name GingerRender.pas binds Body's own text to.
+    procedure TestFilterBlockSingleFilterNoArgs;
+    procedure TestFilterBlockChainedFiltersWithArgs;
     procedure TestPlainTextAndOutputMixedIn;
     procedure TestUnclosedIfIsAnError;
     procedure TestStrayEndforIsAnError;
@@ -539,6 +544,37 @@ begin
     on E: EAssertionFailedError do raise;
     on E: Exception do
       ; // expected
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestFilterBlockSingleFilterNoArgs;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  Nodes := GingerParseTemplate('{% filter upper %}hi{% endfilter %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals(
+      '(filterblock (filter (name $filter) upper (args ) (kwargs )) ((text hi)))',
+      Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestFilterBlockChainedFiltersWithArgs;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  Nodes := GingerParseTemplate('{% filter upper|replace("a", "b") %}hi{% endfilter %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals(
+      '(filterblock (filter (filter (name $filter) upper (args ) (kwargs )) ' +
+      'replace (args (str a) (str b)) (kwargs )) ((text hi)))',
+      Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
   end;
 end;
 

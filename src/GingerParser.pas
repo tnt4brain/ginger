@@ -51,6 +51,14 @@ function GingerParseExprTokensPartial(const Tokens: TGingerExprTokenArray;
 function GingerParseIterableTokens(const Tokens: TGingerExprTokenArray;
   out EndPos: Integer): TGingerNode;
 
+// ADR-0048: parses "{% filter %}"'s header -- a postfix filter chain with
+// no leading "|" and no left-hand operand of its own (e.g. "upper",
+// "upper|trim", "replace('a', 'b')") -- wrapping InputNode as the chain's
+// implicit first operand. On success, InputNode is owned by (nested
+// inside) the returned node; on failure, InputNode is freed before the
+// exception propagates, same ownership convention as GingerParseExprTokens.
+function GingerParseFilterChain(const Source: string; InputNode: TGingerNode): TGingerNode;
+
 implementation
 
 // ADR-0041: frees each already-parsed node in Nodes and clears the array.
@@ -105,6 +113,7 @@ type
     constructor Create(const ATokens: TGingerExprTokenArray);
     function ParseTop: TGingerNode;
     function CurrentPos: Integer;
+    function ParseFilterChain(Node: TGingerNode): TGingerNode;
   end;
 
 function MakeConst(Kind: TGingerConstKind): TGingerConst;
@@ -182,6 +191,42 @@ begin
   begin
     Result.Free;
     Fail('unexpected trailing token "' + Cur.Text + '"');
+  end;
+end;
+
+// ADR-0048: Node arrives as the chain's implicit first operand (no leading
+// "|" in the source -- that's what a filter *expression*'s continuation
+// looks like, not a filter *block* header). Parses exactly one filter name
+// (dotted, optional call args) unconditionally, then hands off to
+// ParseFilterExpr for any further "|name(...)" continuation, same as a
+// normal filter expression's own chaining. Ownership convention matches
+// ParseFilterExpr: Result always holds the one node currently owned, so
+// the single except below frees exactly the right thing on any failure.
+function TParser.ParseFilterChain(Node: TGingerNode): TGingerNode;
+var
+  FName: string;
+  Filter: TGingerFilter;
+begin
+  Result := Node;
+  try
+    FName := ExpectName;
+    while CurIsOp('.') do
+    begin
+      Advance;
+      FName := FName + '.' + ExpectName;
+    end;
+    Filter := TGingerFilter.Create;
+    Filter.Node := Result;
+    Result := Filter;
+    Filter.FilterName := FName;
+    if CurIsOp('(') then
+      Filter.Args := ParseCallArgs;
+    Result := ParseFilterExpr(Result);
+    if Cur.Kind <> etkEOF then
+      Fail('unexpected trailing token "' + Cur.Text + '"');
+  except
+    Result.Free;
+    raise;
   end;
 end;
 
@@ -1016,6 +1061,18 @@ end;
 function GingerParseExpr(const Source: string): TGingerNode;
 begin
   Result := GingerParseExprTokens(GingerLexExpr(Source));
+end;
+
+function GingerParseFilterChain(const Source: string; InputNode: TGingerNode): TGingerNode;
+var
+  P: TParser;
+begin
+  P := TParser.Create(GingerLexExpr(Source));
+  try
+    Result := P.ParseFilterChain(InputNode);
+  finally
+    P.Free;
+  end;
 end;
 
 function GingerParseExprTokensPartial(const Tokens: TGingerExprTokenArray;

@@ -232,6 +232,52 @@ var
     WsFrom := P + 1;
   end;
 
+  // ADR-0048: {% raw %}...{% endraw %} is lexer-level, not parser-level --
+  // real Jinja scans for the literal "endraw" keyword directly (its lexer
+  // never re-enters normal tag scanning inside a raw block), so a "{{"/
+  // "{%" that merely LOOKS like a tag anywhere inside stays literal text.
+  // Ground-truthed character-by-character against lexer.py's own
+  // raw_begin/raw_end regex, not guessed: the earliest position where a
+  // literal "{%" is immediately followed by (optional "-"/"+", whitespace,
+  // "endraw", whitespace, then one of "-%}"/"+%}"/"%}") wins. A "{%" that
+  // doesn't match this exact shape at that position is NOT skipped as a
+  // whole unit -- the search resumes one character later, exactly
+  // mirroring the regex engine's own non-greedy backtracking (matters for
+  // a pathological "{%{%...endraw %}" input, not realistic templates).
+  function TryMatchEndRaw(P: Integer; out EStripBefore, EPlusBefore,
+    EStripAfter, EPlusAfter: Boolean; out EAfterCloser: Integer): Boolean;
+  var
+    Q: Integer;
+  begin
+    if not MatchesAt(P, '{%') then Exit(False);
+    Q := P + 2;
+    EStripBefore := MatchesAt(Q, '-');
+    EPlusBefore := (not EStripBefore) and MatchesAt(Q, '+');
+    if EStripBefore or EPlusBefore then Inc(Q);
+    while (Q <= Len) and (Source[Q] in WhitespaceChars) do Inc(Q);
+    if not MatchesAt(Q, 'endraw') then Exit(False);
+    Inc(Q, 6);
+    while (Q <= Len) and (Source[Q] in WhitespaceChars) do Inc(Q);
+    EStripAfter := False;
+    EPlusAfter := False;
+    if MatchesAt(Q, '-%}') then
+    begin
+      EStripAfter := True;
+      Inc(Q, 3);
+    end
+    else if MatchesAt(Q, '+%}') then
+    begin
+      EPlusAfter := True;
+      Inc(Q, 3);
+    end
+    else if MatchesAt(Q, '%}') then
+      Inc(Q, 2)
+    else
+      Exit(False);
+    EAfterCloser := Q;
+    Result := True;
+  end;
+
   // CurPos is at the tag's opening delimiter. Computes whether "-"
   // whitespace control is present on either side and the resulting
   // content span, without consuming anything. False if the closing
@@ -308,14 +354,51 @@ begin
       else
         FlushText(CurPos, StripBefore);
       Inner := Copy(Source, ContentStart, ContentEnd - ContentStart);
-      Emit(tkStatement, Trim(Inner));
       CountLines(Inner);
-      CurPos := AfterCloser;
-      if StripAfter then
-        SkipLeadingWhitespace
-      else if TrimBlocks and not PlusAfter then
-        SkipOneTrimBlocksNewline;
-      TextStart := CurPos;
+      if Trim(Inner) = 'raw' then
+      begin
+        // ADR-0048: {% raw %}'s own closer deliberately does NOT get
+        // TrimBlocks' one-newline-eat (ground-truthed against lexer.py's
+        // root_raw_re, which has no block_suffix_re on its plain-"%}"
+        // branch at all, unlike every ordinary tag) -- manual "-" still
+        // strips greedily, same as any tag's StripAfter.
+        CurPos := AfterCloser;
+        if StripAfter then SkipLeadingWhitespace;
+        TextStart := CurPos;
+        while (CurPos <= Len) and
+          not TryMatchEndRaw(CurPos, StripBefore, PlusBefore, StripAfter, PlusAfter, AfterCloser) do
+          Inc(CurPos);
+        if CurPos > Len then
+          raise EGingerTagLexError.CreateFmt('Ginger: unterminated "{%%raw%%}" (missing endraw) at line %d', [Line]);
+        // CurPos now sits at the matching "{%" of "{% endraw %}";
+        // StripBefore/PlusBefore/StripAfter/PlusAfter/AfterCloser were
+        // just overwritten by the successful TryMatchEndRaw call above --
+        // the endraw tag's own whitespace control, applied exactly like
+        // any ordinary tag's (lstrip_blocks on the leading side,
+        // TrimBlocks normally on the trailing side, since only the OPEN
+        // "{% raw %}" tag is special-cased above).
+        if (not StripBefore) and LstripBlocks and not PlusBefore and
+          FindLstripBlocksSpan(WsFrom) then
+          FlushText(WsFrom, False)
+        else
+          FlushText(CurPos, StripBefore);
+        CurPos := AfterCloser;
+        if StripAfter then
+          SkipLeadingWhitespace
+        else if TrimBlocks and not PlusAfter then
+          SkipOneTrimBlocksNewline;
+        TextStart := CurPos;
+      end
+      else
+      begin
+        Emit(tkStatement, Trim(Inner));
+        CurPos := AfterCloser;
+        if StripAfter then
+          SkipLeadingWhitespace
+        else if TrimBlocks and not PlusAfter then
+          SkipOneTrimBlocksNewline;
+        TextStart := CurPos;
+      end;
     end
     else if MatchesAt(CurPos, '{#') then
     begin

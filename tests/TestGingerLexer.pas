@@ -53,6 +53,14 @@ type
     procedure TestCommentClosingDelimiterInsideQuotesEndsCommentAnyway;
     procedure TestOutputTagImmediatelyFollowedByOpeningBraceOfDictLiteral;
     procedure TestOutputTagDashWhitespaceControlAfterDictLiteralCloserStillRecognized;
+    // ADR-0048: {% raw %}...{% endraw %} (lexer-level, ground-truthed
+    // against lexer.py's own root_raw_re/raw_end rule, not guessed).
+    procedure TestRawTagEmitsBodyAsLiteralTextToken;
+    procedure TestRawTagDoesNotNest;
+    procedure TestRawTagManualWhitespaceControlStripsGreedily;
+    procedure TestRawTagTrimBlocksAppliesToEndrawNotToOpenRaw;
+    procedure TestRawTagLstripBlocksAppliesToBothOpenAndEndraw;
+    procedure TestUnterminatedRawRaises;
   end;
 
 implementation
@@ -506,6 +514,101 @@ begin
   AssertEquals('expr', '{"a":1}', Tokens[0].Value);
   AssertTrue('kind 1', Tokens[1].Kind = tkText);
   AssertEquals('text 1', 'X', Tokens[1].Value);
+end;
+
+procedure TTestGingerLexer.TestRawTagEmitsBodyAsLiteralTextToken;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 '{% raw %}{{ 1 + 1 }} {% if x %}y{% endif %}{%
+  // endraw %}'.render() == '{{ 1 + 1 }} {% if x %}y{% endif %}' -- nothing
+  // inside raw is ever tokenized as an output/statement tag.
+  Tokens := GingerLex('{% raw %}{{ 1 + 1 }} {% if x %}y{% endif %}{% endraw %}');
+  AssertEquals('token count', 2, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkText);
+  AssertEquals('text', '{{ 1 + 1 }} {% if x %}y{% endif %}', Tokens[0].Value);
+  AssertTrue('kind 1 EOF', Tokens[1].Kind = tkEOF);
+end;
+
+procedure TTestGingerLexer.TestRawTagDoesNotNest;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 '{% raw %}{% raw %}{% endraw %}'.render() ==
+  // '{% raw %}' -- the inner "{% raw %}" is literal content; "endraw"
+  // ends at the FIRST literal match, there is no nesting.
+  Tokens := GingerLex('{% raw %}{% raw %}{% endraw %}');
+  AssertEquals('token count', 2, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkText);
+  AssertEquals('text', '{% raw %}', Tokens[0].Value);
+end;
+
+procedure TTestGingerLexer.TestRawTagManualWhitespaceControlStripsGreedily;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 'a{%- raw -%}  b  {%- endraw -%}c'.render() ==
+  // 'abc' -- manual "-" on both the open and close tags strips ALL
+  // adjacent whitespace (greedy), same as on any other tag.
+  Tokens := GingerLex('a{%- raw -%}  b  {%- endraw -%}c');
+  AssertEquals('token count', 4, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkText);
+  AssertEquals('text 0', 'a', Tokens[0].Value);
+  AssertTrue('kind 1', Tokens[1].Kind = tkText);
+  AssertEquals('text 1', 'b', Tokens[1].Value);
+  AssertTrue('kind 2', Tokens[2].Kind = tkText);
+  AssertEquals('text 2', 'c', Tokens[2].Value);
+end;
+
+procedure TTestGingerLexer.TestRawTagTrimBlocksAppliesToEndrawNotToOpenRaw;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 Environment(trim_blocks=True), rendering
+  // '{% raw %}\nhello {{ x }}\n{% endraw %}\nworld' == '\nhello {{ x
+  // }}\nworld' -- the leading "\n" right after "{% raw %}"'s own closer
+  // survives (trim_blocks does NOT apply to raw's own open tag, a real
+  // asymmetry vs. every other tag, ground-truthed against lexer.py's
+  // root_raw_re lacking trim_blocks' block_suffix_re entirely on its
+  // plain-closer branch); the "\n" right after "{% endraw %}" IS eaten
+  // (trim_blocks applies normally there).
+  Tokens := GingerLex('{% raw %}'#10'hello {{ x }}'#10'{% endraw %}'#10'world', True, False);
+  AssertEquals('token count', 3, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkText);
+  AssertEquals('text 0', #10'hello {{ x }}'#10, Tokens[0].Value);
+  AssertTrue('kind 1', Tokens[1].Kind = tkText);
+  AssertEquals('text 1', 'world', Tokens[1].Value);
+end;
+
+procedure TTestGingerLexer.TestRawTagLstripBlocksAppliesToBothOpenAndEndraw;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 Environment(lstrip_blocks=True), rendering
+  // '  \n  {% raw %}hello\n  {% endraw %}\nworld' == '  \nhello\n\nworld'
+  // -- lstrip_blocks strips the run of spaces/tabs immediately before
+  // BOTH "{% raw %}" and "{% endraw %}" when that run reaches a newline
+  // scanned backward, exactly like any ordinary "{%" tag; it never
+  // applies to text INSIDE the raw span that isn't adjacent to either
+  // tag (the "hello" itself is untouched).
+  Tokens := GingerLex('  '#10'  {% raw %}hello'#10'  {% endraw %}'#10'world', False, True);
+  AssertEquals('token count', 4, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkText);
+  AssertEquals('text 0', '  '#10, Tokens[0].Value);
+  AssertTrue('kind 1', Tokens[1].Kind = tkText);
+  AssertEquals('text 1', 'hello'#10, Tokens[1].Value);
+  AssertTrue('kind 2', Tokens[2].Kind = tkText);
+  AssertEquals('text 2', #10'world', Tokens[2].Value);
+end;
+
+procedure TTestGingerLexer.TestUnterminatedRawRaises;
+begin
+  try
+    GingerLex('{% raw %}no end in sight');
+    Fail('expected EGingerTagLexError');
+  except
+    on E: EGingerTagLexError do ;
+  end;
 end;
 
 initialization

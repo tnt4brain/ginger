@@ -119,6 +119,7 @@ type
     function ParseImport: TGingerTplNode;
     function ParseFromImport: TGingerTplNode;
     function ParseCallBlock: TGingerTplNode;
+    function ParseFilterBlock: TGingerTplNode;
   public
     constructor Create(const ATokens: TGingerTokenArray);
     // Consumes nodes up to (not including) a tkStatement whose first word is
@@ -276,9 +277,11 @@ begin
               Append(ParseFromImport)
             else if Keyword = 'call' then
               Append(ParseCallBlock)
+            else if Keyword = 'filter' then
+              Append(ParseFilterBlock)
             else if Keyword = 'extends' then
               Fail('{% extends %} must be the first tag in the template')
-            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith', 'endautoescape', 'endblock', 'endmacro', 'endcall']) then
+            else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith', 'endautoescape', 'endblock', 'endmacro', 'endcall', 'endfilter']) then
               Fail('unexpected {% ' + Keyword + ' %}, no matching opening tag')
             else
               Fail('unknown tag {% ' + Keyword + ' %}');
@@ -555,6 +558,31 @@ begin
     Advance;
     Node.Body := ParseBody(['endautoescape'], StopKW);
     Advance; // consume "endautoescape"
+  except
+    Node.Free;
+    raise;
+  end;
+  Result := Node;
+end;
+
+// ADR-0048: "$filter" is the reserved operand name GingerRender.pas binds
+// Body's own rendered text to -- never producible from real template
+// source (the "$" isn't a valid identifier character anywhere in
+// GingerExprLexer.pas), so it can never collide with a real variable.
+function TTplParser.ParseFilterBlock: TGingerTplNode;
+var
+  Node: TGingerTplFilterBlock;
+  Placeholder: TGingerNameNode;
+  StopKW: string;
+begin
+  Node := TGingerTplFilterBlock.Create;
+  try
+    Placeholder := TGingerNameNode.Create;
+    Placeholder.Name := '$filter';
+    Node.FilterChain := GingerParseFilterChain(RestAfterFirstWord(Cur.Value), Placeholder);
+    Advance;
+    Node.Body := ParseBody(['endfilter'], StopKW);
+    Advance; // consume "endfilter"
   except
     Node.Free;
     raise;
@@ -902,7 +930,9 @@ var
       else if Ns[I] is TGingerTplAutoescape then
         Walk(TGingerTplAutoescape(Ns[I]).Body)
       else if Ns[I] is TGingerTplSet then
-        Walk(TGingerTplSet(Ns[I]).Body);
+        Walk(TGingerTplSet(Ns[I]).Body)
+      else if Ns[I] is TGingerTplFilterBlock then
+        Walk(TGingerTplFilterBlock(Ns[I]).Body);
     end;
   end;
 
@@ -1009,7 +1039,9 @@ begin
     else if Nodes[I] is TGingerTplSet then
       // Only the block form ({% set x %}...{% endset %}) has a Body;
       // the inline form's Body is always empty (ADR-0013).
-      CollectBlocks(TGingerTplSet(Nodes[I]).Body, Ext);
+      CollectBlocks(TGingerTplSet(Nodes[I]).Body, Ext)
+    else if Nodes[I] is TGingerTplFilterBlock then
+      CollectBlocks(TGingerTplFilterBlock(Nodes[I]).Body, Ext);
   end;
 end;
 

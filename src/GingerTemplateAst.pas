@@ -205,6 +205,27 @@ type
     function ToSExpr: string; override;
   end;
 
+  // {% filter Chain %} Body {% endfilter %} -- ADR-0048. Chain is a postfix
+  // filter-chain AST (e.g. "upper", "upper|trim", "replace('a','b')")
+  // parsed the same way a "|filter" expression continuation is, with one
+  // difference: it has no real left-hand operand in the source at all.
+  // The implicit operand is a reserved-name TGingerNameNode ("$filter",
+  // never producible from real template source) nested inside Chain by
+  // the parser; GingerRender.pas binds that name to Body's own rendered
+  // text, as a fresh TGingerValue, in a throwaway frame right before
+  // evaluating Chain, then pops the frame. Ground-truthed against
+  // compiler.py's visit_FilterBlock: the filtered result is always
+  // written raw, never re-escaped, regardless of autoescape -- only
+  // expressions inside Body go through the ordinary {{ }} escaping path,
+  // same as any other nested body.
+  TGingerTplFilterBlock = class(TGingerTplNode)
+  public
+    FilterChain: TGingerNode;
+    Body: TGingerTplNodeArray;
+    destructor Destroy; override;
+    function ToSExpr: string; override;
+  end;
+
   // {% call ParamNames %} CallExpr {% endcall %} Body {% endcall %} --
   // ParamNames may be empty ({% call f() %}). CallExpr must be a
   // TGingerCall (enforced by the parser); it is evaluated and invoked
@@ -364,6 +385,20 @@ begin
     Result := '(set ' + Target + ' ' + DumpNode(Expr) + ')'
   else
     Result := '(set ' + Target + ' (' + DumpTplNodes(Body) + '))';
+end;
+
+{ TGingerTplFilterBlock }
+
+destructor TGingerTplFilterBlock.Destroy;
+begin
+  FilterChain.Free;
+  FreeTplNodes(Body);
+  inherited Destroy;
+end;
+
+function TGingerTplFilterBlock.ToSExpr: string;
+begin
+  Result := '(filterblock ' + DumpNode(FilterChain) + ' (' + DumpTplNodes(Body) + '))';
 end;
 
 { TGingerTplWith }
@@ -582,6 +617,15 @@ begin
       for J := 0 to High(TGingerTplWith(Node).Exprs) do
         if ExprReferencesName(TGingerTplWith(Node).Exprs[J], Name) then Exit(True);
       if TplNodesReferenceName(TGingerTplWith(Node).Body, Name) then Exit(True);
+    end
+    else if Node is TGingerTplFilterBlock then
+    begin
+      // FilterChain's own implicit "$filter" operand can never collide
+      // with a real template Name (not a producible identifier), so no
+      // special-casing is needed here beyond the ordinary ExprReferencesName
+      // walk -- it just never matches.
+      if ExprReferencesName(TGingerTplFilterBlock(Node).FilterChain, Name) or
+         TplNodesReferenceName(TGingerTplFilterBlock(Node).Body, Name) then Exit(True);
     end
     else if Node is TGingerTplAutoescape then
     begin

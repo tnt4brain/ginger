@@ -470,6 +470,13 @@ type
     // used to route templates through; pins the leak fix at the
     // parser level, independent of the now-fixed lexer bug.
     procedure TestMalformedDictLiteralInsideIsTestRaisesWithoutLeaking;
+    // ADR-0048: {% raw %} and {% filter %}.
+    procedure TestRawTagRendersBodyUnparsed;
+    procedure TestFilterBlockAppliesFilterToRenderedBodyText;
+    procedure TestFilterBlockChainsFiltersLeftToRight;
+    procedure TestFilterBlockFilterArgument;
+    procedure TestFilterBlockResultWrittenRawNeverReescaped;
+    procedure TestFilterBlockBodyExpressionsStillEscapeNormally;
   end;
 
 implementation
@@ -4368,6 +4375,64 @@ begin
     on E: Exception do
       AssertEquals('Ginger: expected "," but found "2"', E.Message);
   end;
+end;
+
+procedure TTestGingerRender.TestRawTagRendersBodyUnparsed;
+begin
+  // Ground-truthed: jinja2 '{% raw %}{{ 1 + 1 }} {% if x %}y{% endif
+  // %}{% endraw %}'.render() == '{{ 1 + 1 }} {% if x %}y{% endif %}'.
+  AssertEquals('{{ 1 + 1 }} {% if x %}y{% endif %}',
+    RenderOf('{% raw %}{{ 1 + 1 }} {% if x %}y{% endif %}{% endraw %}'));
+end;
+
+procedure TTestGingerRender.TestFilterBlockAppliesFilterToRenderedBodyText;
+begin
+  // Ground-truthed: jinja2 '{% filter upper %}hello {{ name }}{%
+  // endfilter %}'.render(name='bob') == 'HELLO BOB'.
+  Ctx.SetVar('name', GingerStr('bob'));
+  AssertEquals('HELLO BOB', RenderOf('{% filter upper %}hello {{ name }}{% endfilter %}'));
+end;
+
+procedure TTestGingerRender.TestFilterBlockChainsFiltersLeftToRight;
+begin
+  // Ground-truthed: jinja2 '{% filter upper|trim %}  hello  {%
+  // endfilter %}'.render() == 'HELLO' -- trim applied to upper's result,
+  // not the other way around.
+  AssertEquals('HELLO', RenderOf('{% filter upper|trim %}  hello  {% endfilter %}'));
+end;
+
+procedure TTestGingerRender.TestFilterBlockFilterArgument;
+begin
+  // Ground-truthed: jinja2 '{% filter replace("a", "b") %}banana{%
+  // endfilter %}'.render() == 'bbnbnb'.
+  AssertEquals('bbnbnb', RenderOf('{% filter replace("a", "b") %}banana{% endfilter %}'));
+end;
+
+procedure TTestGingerRender.TestFilterBlockResultWrittenRawNeverReescaped;
+begin
+  // Ground-truthed against jinja2.Environment(autoescape=True):
+  // '{% filter upper %}<b>hi</b>{% endfilter %}'.render() == '<B>HI</B>'
+  // -- the literal body text is plain (never Safe-marked; only real
+  // expressions get that), and the filtered result is written RAW
+  // regardless of autoescape (compiler.py's visit_FilterBlock has no
+  // finalize/escape step at all, unlike {{ }}'s own output path) -- so
+  // it is never escaped a second time either.
+  Ctx.Autoescape := True;
+  AssertEquals('<B>HI</B>', RenderOf('{% filter upper %}<b>hi</b>{% endfilter %}'));
+end;
+
+procedure TTestGingerRender.TestFilterBlockBodyExpressionsStillEscapeNormally;
+begin
+  // Ground-truthed against jinja2.Environment(autoescape=True):
+  // '{% filter upper %}{{ x }}{% endfilter %}'.render(x='<b>hi</b>') ==
+  // '&LT;B&GT;HI&LT;/B&GT;' -- "{{ x }}" inside Body escapes normally
+  // (ordinary nested-output path, unaffected by the filter block), and
+  // "upper" then uppercases the already-escaped entities too; the
+  // *already-Safe* result is Safe-wrap-preserved through "upper" and so
+  // is NOT re-escaped by the filter block's own raw write.
+  Ctx.Autoescape := True;
+  Ctx.SetVar('x', GingerStr('<b>hi</b>'));
+  AssertEquals('&LT;B&GT;HI&LT;/B&GT;', RenderOf('{% filter upper %}{{ x }}{% endfilter %}'));
 end;
 
 initialization

@@ -218,7 +218,9 @@ begin
     else if Nodes[I] is TGingerTplAutoescape then
       RegisterOwnBlocks(TGingerTplAutoescape(Nodes[I]).Body, Overrides, Registered)
     else if Nodes[I] is TGingerTplSet then
-      RegisterOwnBlocks(TGingerTplSet(Nodes[I]).Body, Overrides, Registered);
+      RegisterOwnBlocks(TGingerTplSet(Nodes[I]).Body, Overrides, Registered)
+    else if Nodes[I] is TGingerTplFilterBlock then
+      RegisterOwnBlocks(TGingerTplFilterBlock(Nodes[I]).Body, Overrides, Registered);
   end;
 end;
 
@@ -1128,6 +1130,8 @@ var
   SavedLexical, ForBaseline: TGingerLexicalAutoescape;
   AutoescapeExpr: TGingerNode;
   AutoescapeBool: Boolean;
+  FilterBlockText: string;
+  FilteredVal: TGingerValue;
 begin
   Result := '';
   for I := 0 to High(Nodes) do
@@ -1366,6 +1370,25 @@ begin
         Ctx.LexicalAutoescape := SavedLexical;
         Ctx.PopFrame;
       end;
+    end
+    else if Node is TGingerTplFilterBlock then
+    begin
+      // ADR-0048: Body renders exactly like any other nested body (no
+      // lexical-baseline reset -- filter blocks aren't a definition site,
+      // same as if/for/with); its rendered text becomes Chain's implicit
+      // "$filter" operand in a throwaway frame, then the filtered result
+      // is appended RAW, never re-escaped -- ground-truthed against
+      // compiler.py's visit_FilterBlock (start_write/visit_Filter/
+      // end_write, no finalize step), unlike {{ }}'s own output path.
+      FilterBlockText := RenderBody(TGingerTplFilterBlock(Node).Body, Ctx, Lookup, Overrides);
+      Ctx.PushFrame;
+      try
+        Ctx.SetVar('$filter', GingerTextResult(FilterBlockText, Ctx));
+        FilteredVal := GingerEvalExpr(TGingerTplFilterBlock(Node).FilterChain, Ctx);
+      finally
+        Ctx.PopFrame;
+      end;
+      Result := Result + GingerToDisplayString(FilteredVal);
     end
     else if Node is TGingerTplBlock then
     begin

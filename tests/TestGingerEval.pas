@@ -98,6 +98,24 @@ type
     procedure TestBinderTooManyPositionalArgsRaises;
     procedure TestBinderUnknownKeywordRaises;
     procedure TestBinderDuplicateArgumentRaises;
+    // ADR-0043: filters-parity group B.
+    procedure TestFilterSum;
+    procedure TestFilterSumWithStartKeyword;
+    procedure TestFilterSumAttributeNotYetSupportedRaises;
+    procedure TestFilterMinMax;
+    procedure TestFilterMinMaxOnEmptyListIsUndefined;
+    procedure TestFilterMinCaseInsensitiveByDefault;
+    procedure TestFilterUniqueCaseInsensitiveByDefault;
+    procedure TestFilterUniqueCaseSensitive;
+    procedure TestFilterSortAscendingCaseInsensitive;
+    procedure TestFilterSortReverseKeepsTiesInOriginalOrder;
+    procedure TestFilterDictSortByKeyAscending;
+    procedure TestFilterDictSortByValueAscending;
+    procedure TestFilterDictSortByKeyReverse;
+    procedure TestFilterBatchWithAndWithoutFill;
+    procedure TestFilterSliceWithAndWithoutFill;
+    procedure TestFilterRandomOnEmptyListIsUndefined;
+    procedure TestFilterRandomReturnsAnElementOfTheList;
   end;
 
 implementation
@@ -803,6 +821,114 @@ begin
   except
     on E: EGingerEvalError do ;
   end;
+end;
+
+procedure TTestGingerEval.TestFilterSum;
+begin
+  AssertEquals('6', EvalStr('[1, 2, 3]|sum'));
+  AssertEquals('6.5', EvalStr('[1, 2.5, 3]|sum'));
+  AssertEquals('0', EvalStr('[]|sum'));
+end;
+
+procedure TTestGingerEval.TestFilterSumWithStartKeyword;
+begin
+  AssertEquals('16', EvalStr('[1, 2, 3]|sum(start=10)'));
+end;
+
+procedure TTestGingerEval.TestFilterSumAttributeNotYetSupportedRaises;
+begin
+  try
+    EvalStr('[1, 2, 3]|sum(attribute="x")');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+procedure TTestGingerEval.TestFilterMinMax;
+begin
+  AssertEquals('1', EvalStr('[3, 1, 2]|min'));
+  AssertEquals('3', EvalStr('[3, 1, 2]|max'));
+end;
+
+procedure TTestGingerEval.TestFilterMinMaxOnEmptyListIsUndefined;
+begin
+  AssertEquals('', EvalStr('[]|min'));
+  AssertEquals('', EvalStr('[]|max'));
+end;
+
+procedure TTestGingerEval.TestFilterMinCaseInsensitiveByDefault;
+begin
+  AssertEquals('A', EvalStr('["b", "A", "a", "B"]|min'));
+  AssertEquals('A', EvalStr('["b", "A", "a", "B"]|min(true)'));
+end;
+
+procedure TTestGingerEval.TestFilterUniqueCaseInsensitiveByDefault;
+begin
+  AssertEquals('[''foo'', ''bar'', ''foobar'']',
+    EvalStr('["foo", "bar", "foobar", "FooBar"]|unique|list'));
+end;
+
+procedure TTestGingerEval.TestFilterUniqueCaseSensitive;
+begin
+  AssertEquals('[''foo'', ''bar'', ''foobar'', ''FooBar'']',
+    EvalStr('["foo", "bar", "foobar", "FooBar"]|unique(true)|list'));
+end;
+
+procedure TTestGingerEval.TestFilterSortAscendingCaseInsensitive;
+begin
+  AssertEquals('[1, 2, 3]', EvalStr('[3, 1, 2]|sort'));
+  AssertEquals('[''A'', ''a'', ''b'', ''B'']', EvalStr('["b", "A", "a", "B"]|sort'));
+end;
+
+// Ground-truthed: reverse=true does NOT just reverse the ascending
+// result -- it sorts descending while keeping tied elements in their
+// ORIGINAL relative order ("b" before "B", "A" before "a", since that
+// was their order in the source list).
+procedure TTestGingerEval.TestFilterSortReverseKeepsTiesInOriginalOrder;
+begin
+  AssertEquals('[3, 2, 1]', EvalStr('[3, 1, 2]|sort(reverse=true)'));
+  AssertEquals('[''b'', ''B'', ''A'', ''a'']', EvalStr('["b", "A", "a", "B"]|sort(true)'));
+end;
+
+procedure TTestGingerEval.TestFilterDictSortByKeyAscending;
+begin
+  AssertEquals('[[''a'', 1], [''b'', 2]]', EvalStr('{"b": 2, "a": 1}|dictsort'));
+end;
+
+procedure TTestGingerEval.TestFilterDictSortByValueAscending;
+begin
+  AssertEquals('[[''a'', 1], [''b'', 2]]', EvalStr('{"b": 2, "a": 1}|dictsort(false, "value")'));
+end;
+
+procedure TTestGingerEval.TestFilterDictSortByKeyReverse;
+begin
+  AssertEquals('[[''b'', 2], [''a'', 1]]', EvalStr('{"b": 2, "a": 1}|dictsort(false, "key", true)'));
+end;
+
+procedure TTestGingerEval.TestFilterBatchWithAndWithoutFill;
+begin
+  AssertEquals('[[1, 2], [3, 4], [5]]', EvalStr('[1, 2, 3, 4, 5]|batch(2)|list'));
+  AssertEquals('[[1, 2], [3, 4], [5, 0]]', EvalStr('[1, 2, 3, 4, 5]|batch(2, 0)|list'));
+end;
+
+procedure TTestGingerEval.TestFilterSliceWithAndWithoutFill;
+begin
+  AssertEquals('[[1, 2], [3, 4], [5]]', EvalStr('[1, 2, 3, 4, 5]|slice(3)|list'));
+  AssertEquals('[[1, 2], [3, 4], [5, 0]]', EvalStr('[1, 2, 3, 4, 5]|slice(3, 0)|list'));
+end;
+
+procedure TTestGingerEval.TestFilterRandomOnEmptyListIsUndefined;
+begin
+  AssertEquals('', EvalStr('[]|random'));
+end;
+
+procedure TTestGingerEval.TestFilterRandomReturnsAnElementOfTheList;
+var
+  V: TGingerValue;
+begin
+  V := Eval('[1, 2, 3]|random');
+  AssertTrue((V.Kind = gvInt) and (V.IntVal >= 1) and (V.IntVal <= 3));
 end;
 
 initialization

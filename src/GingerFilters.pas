@@ -179,6 +179,15 @@ begin
   end;
 end;
 
+// Python filters that check "is not None" (fill_with, attribute, ...) treat
+// an explicitly-passed literal `none` the same as the argument being absent
+// altogether. GingerBindFilterArgs's own "not given" sentinel is gvUndefined,
+// so callers that mirror an "is not None" check must also accept gvNone here.
+function GingerArgAbsent(const V: TGingerValue): Boolean;
+begin
+  Result := V.Kind in [gvUndefined, gvNone];
+end;
+
 // Python-style int(s, base) for the subset do_int actually needs: optional
 // surrounding whitespace, a single leading sign, an explicit base-marking
 // prefix (0x/0o/0b) only when it matches the requested base (or when
@@ -389,6 +398,37 @@ begin
     Dec(Count);
   end;
   Result := Result + Remaining;
+end;
+
+// ADR-0043: shared ordering for min/max/unique/sort/dictsort-by-value --
+// numeric cross-type comparison reuses GingerCompareNumeric (ADR-0040),
+// string comparison is case-insensitive by default (lowercased via
+// Utf8LowerCase, matching upstream's `ignore_case` postprocessor) unless
+// CaseSensitive. Raises on any other pairing (matches Python's own
+// TypeError on e.g. "1 < 'x'" inside sorted()/min()/max()).
+function GingerCompareForSort(const L, R: TGingerValue; CaseSensitive: Boolean): Integer;
+var
+  Cmp: Integer;
+  LS, RS: string;
+begin
+  if GingerCompareNumeric(L, R, Cmp) then Exit(Cmp);
+  if (L.Kind = gvString) and (R.Kind = gvString) then
+  begin
+    if CaseSensitive then
+    begin
+      LS := L.StrVal;
+      RS := R.StrVal;
+    end
+    else
+    begin
+      LS := Utf8LowerCase(L.StrVal);
+      RS := Utf8LowerCase(R.StrVal);
+    end;
+    if LS < RS then Exit(-1);
+    if LS > RS then Exit(1);
+    Exit(0);
+  end;
+  raise EGingerEvalError.Create('Ginger: values of these kinds cannot be compared for sorting');
 end;
 
 { Builtin filters }
@@ -1117,6 +1157,376 @@ begin
     Result := GingerStr(ResultText);
 end;
 
+// ADR-0043: group B (sum/min/max/unique/sort/dictsort/batch/slice/random).
+// Every one of these accepts an "attribute" argument upstream (sort by/
+// aggregate by an object's attribute or a dict's key); that needs the
+// shared attribute-getter infrastructure planned for group C, so each
+// filter below raises if "attribute" is actually given rather than
+// silently ignoring it or guessing at a partial implementation.
+
+function AddNumeric(const FilterName: string; const A, B: TGingerValue): TGingerValue;
+begin
+  if not (A.Kind in [gvInt, gvFloat, gvBool]) or not (B.Kind in [gvInt, gvFloat, gvBool]) then
+    raise EGingerEvalError.CreateFmt('Ginger: "%s" requires numeric items', [FilterName]);
+  if (A.Kind = gvFloat) or (B.Kind = gvFloat) then
+    Result := GingerFloat(GingerNumAsFloat(A) + GingerNumAsFloat(B))
+  else
+    Result := GingerInt(GingerNumAsInt(A) + GingerNumAsInt(B));
+end;
+
+function FilterSum(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  Acc: TGingerValue;
+  I: Integer;
+begin
+  // Upstream's do_sum param order is (attribute, start) -- "attribute"
+  // comes first positionally, not "start".
+  Bound := GingerBindFilterArgs('sum', Args, KwNames, KwValues,
+    ['attribute', 'start'], [GingerUndefined, GingerInt(0)]);
+  if not GingerArgAbsent(Bound[0]) then
+    raise EGingerEvalError.Create('Ginger: "sum" with an "attribute" argument is not yet supported');
+  if Value.Kind <> gvList then
+    raise EGingerEvalError.Create('Ginger: "sum" requires a list');
+  Acc := Bound[1];
+  for I := 0 to High(Value.ListVal) do
+    Acc := AddNumeric('sum', Acc, Value.ListVal[I]);
+  Result := Acc;
+end;
+
+// Shared by FilterMin/FilterMax. Ground-truthed: an empty (or non-list)
+// sequence renders empty (Undefined), not a raise -- matches upstream's
+// default Undefined class, which the no-items branch returns. Only
+// updates "Best" on a STRICT improvement, so the first occurrence wins
+// on a tie -- matches Python's min()/max() scanning left to right.
+function MinOrMax(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray; WantMax: Boolean): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  CaseSensitive: Boolean;
+  Best: TGingerValue;
+  I: Integer;
+  Cmp: Integer;
+  FilterName: string;
+begin
+  if WantMax then FilterName := 'max' else FilterName := 'min';
+  Bound := GingerBindFilterArgs(FilterName, Args, KwNames, KwValues,
+    ['case_sensitive', 'attribute'], [GingerBool(False), GingerUndefined]);
+  if not GingerArgAbsent(Bound[1]) then
+    raise EGingerEvalError.CreateFmt('Ginger: "%s" with an "attribute" argument is not yet supported', [FilterName]);
+  if (Value.Kind <> gvList) or (Length(Value.ListVal) = 0) then
+    Exit(GingerUndefined);
+  CaseSensitive := GingerIsTruthy(Bound[0]);
+  Best := Value.ListVal[0];
+  for I := 1 to High(Value.ListVal) do
+  begin
+    Cmp := GingerCompareForSort(Value.ListVal[I], Best, CaseSensitive);
+    if (WantMax and (Cmp > 0)) or ((not WantMax) and (Cmp < 0)) then
+      Best := Value.ListVal[I];
+  end;
+  Result := Best;
+end;
+
+function FilterMin(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := MinOrMax(Value, Args, KwNames, KwValues, False);
+end;
+
+function FilterMax(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := MinOrMax(Value, Args, KwNames, KwValues, True);
+end;
+
+// Ground-truthed: dedupe key is the (optionally lowercased) item itself,
+// first-occurrence order preserved. Numeric cross-type dedupe (Python's
+// set treats 1 == 1.0, so {1, 1.0} collapses to one element) is a
+// documented, accepted deviation -- Ginger dedupes by Kind-specific repr
+// text instead, not by GingerValuesEqual's cross-type numeric equality.
+function FilterUnique(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  CaseSensitive: Boolean;
+  OutItems: TGingerValueArray;
+  SeenKeys: array of string;
+  I, J, OutN: Integer;
+  KeyStr: string;
+  Found: Boolean;
+begin
+  Bound := GingerBindFilterArgs('unique', Args, KwNames, KwValues,
+    ['case_sensitive', 'attribute'], [GingerBool(False), GingerUndefined]);
+  if not GingerArgAbsent(Bound[1]) then
+    raise EGingerEvalError.Create('Ginger: "unique" with an "attribute" argument is not yet supported');
+  if Value.Kind <> gvList then
+    raise EGingerEvalError.Create('Ginger: "unique" requires a list');
+  CaseSensitive := GingerIsTruthy(Bound[0]);
+
+  SetLength(OutItems, Length(Value.ListVal));
+  SetLength(SeenKeys, 0);
+  OutN := 0;
+  for I := 0 to High(Value.ListVal) do
+  begin
+    if (Value.ListVal[I].Kind = gvString) and not CaseSensitive then
+      KeyStr := 's:' + Utf8LowerCase(Value.ListVal[I].StrVal)
+    else
+      KeyStr := GingerToReprString(Value.ListVal[I]);
+    Found := False;
+    for J := 0 to High(SeenKeys) do
+      if SeenKeys[J] = KeyStr then
+      begin
+        Found := True;
+        Break;
+      end;
+    if not Found then
+    begin
+      SetLength(SeenKeys, Length(SeenKeys) + 1);
+      SeenKeys[High(SeenKeys)] := KeyStr;
+      OutItems[OutN] := Value.ListVal[I];
+      Inc(OutN);
+    end;
+  end;
+  SetLength(OutItems, OutN);
+  Result := GingerList(OutItems);
+end;
+
+// Stable insertion sort: only shifts an element past another on a
+// STRICT comparison result, in either direction -- this is what makes
+// Reverse=True keep tied elements in their ORIGINAL relative order
+// rather than mirroring the ascending result, ground-truthed against a
+// real Jinja render ("['b','A','a','B']"|sort(reverse=true) with
+// case-insensitive keys gives "['b','B','A','a']", grouping by key with
+// each group's own original order preserved -- not a plain reverse of
+// the ascending-sorted list).
+function FilterSort(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  Reverse, CaseSensitive, ShouldShift: Boolean;
+  Arr: TGingerValueArray;
+  I, J: Integer;
+  Key: TGingerValue;
+  Cmp: Integer;
+begin
+  Bound := GingerBindFilterArgs('sort', Args, KwNames, KwValues,
+    ['reverse', 'case_sensitive', 'attribute'],
+    [GingerBool(False), GingerBool(False), GingerUndefined]);
+  if not GingerArgAbsent(Bound[2]) then
+    raise EGingerEvalError.Create('Ginger: "sort" with an "attribute" argument is not yet supported');
+  if Value.Kind <> gvList then
+    raise EGingerEvalError.Create('Ginger: "sort" requires a list');
+  Reverse := GingerIsTruthy(Bound[0]);
+  CaseSensitive := GingerIsTruthy(Bound[1]);
+  Arr := Copy(Value.ListVal, 0, Length(Value.ListVal));
+  for J := 1 to High(Arr) do
+  begin
+    Key := Arr[J];
+    I := J - 1;
+    while I >= 0 do
+    begin
+      Cmp := GingerCompareForSort(Key, Arr[I], CaseSensitive);
+      if Reverse then ShouldShift := Cmp > 0 else ShouldShift := Cmp < 0;
+      if not ShouldShift then Break;
+      Arr[I + 1] := Arr[I];
+      Dec(I);
+    end;
+    Arr[I + 1] := Key;
+  end;
+  Result := GingerList(Arr);
+end;
+
+// Same stable-insertion-sort shape as FilterSort, applied to an index
+// permutation of the dict's entries instead of a value array directly
+// (dict keys are always plain strings in Ginger's model, per ADR-0025).
+// Output pairs are 2-element lists, matching GingerCallDictMethod's own
+// ".items()" representation (GingerEval.pas) -- Ginger has no tuple kind.
+function FilterDictSort(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  CaseSensitive, Reverse, ShouldShift: Boolean;
+  By: string;
+  N, I, J: Integer;
+  Idx: array of Integer;
+  TmpIdx: Integer;
+  Cmp: Integer;
+  Pair, Items: TGingerValueArray;
+
+  function KeyCmp(A, B: Integer): Integer;
+  var
+    KA, KB: string;
+  begin
+    if By = 'key' then
+    begin
+      if CaseSensitive then
+      begin
+        KA := Value.DictKeys[A];
+        KB := Value.DictKeys[B];
+      end
+      else
+      begin
+        KA := Utf8LowerCase(Value.DictKeys[A]);
+        KB := Utf8LowerCase(Value.DictKeys[B]);
+      end;
+      if KA < KB then Exit(-1);
+      if KA > KB then Exit(1);
+      Exit(0);
+    end
+    else
+      Exit(GingerCompareForSort(Value.DictVals[A], Value.DictVals[B], CaseSensitive));
+  end;
+
+begin
+  Bound := GingerBindFilterArgs('dictsort', Args, KwNames, KwValues,
+    ['case_sensitive', 'by', 'reverse'], [GingerBool(False), GingerStr('key'), GingerBool(False)]);
+  if Value.Kind <> gvDict then
+    raise EGingerEvalError.Create('Ginger: "dictsort" requires a dict');
+  CaseSensitive := GingerIsTruthy(Bound[0]);
+  By := GingerToDisplayString(Bound[1]);
+  Reverse := GingerIsTruthy(Bound[2]);
+  if (By <> 'key') and (By <> 'value') then
+    raise EGingerEvalError.Create('Ginger: "dictsort" by must be "key" or "value"');
+
+  N := Length(Value.DictKeys);
+  SetLength(Idx, N);
+  for I := 0 to N - 1 do Idx[I] := I;
+  for J := 1 to N - 1 do
+  begin
+    TmpIdx := Idx[J];
+    I := J - 1;
+    while I >= 0 do
+    begin
+      Cmp := KeyCmp(TmpIdx, Idx[I]);
+      if Reverse then ShouldShift := Cmp > 0 else ShouldShift := Cmp < 0;
+      if not ShouldShift then Break;
+      Idx[I + 1] := Idx[I];
+      Dec(I);
+    end;
+    Idx[I + 1] := TmpIdx;
+  end;
+
+  SetLength(Items, N);
+  for I := 0 to N - 1 do
+  begin
+    SetLength(Pair, 2);
+    Pair[0] := GingerStr(Value.DictKeys[Idx[I]]);
+    Pair[1] := Value.DictVals[Idx[I]];
+    Items[I] := GingerList(Pair);
+  end;
+  Result := GingerList(Items);
+end;
+
+// Exact port of do_batch's accumulate-and-flush loop.
+function FilterBatch(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  LineCount: Integer;
+  HasFill: Boolean;
+  FillWith: TGingerValue;
+  Tmp, Out_: TGingerValueArray;
+  I, OutN, TmpN: Integer;
+begin
+  Bound := GingerBindFilterArgs('batch', Args, KwNames, KwValues,
+    ['linecount', 'fill_with'], [GingerUndefined, GingerUndefined]);
+  if Bound[0].Kind = gvUndefined then
+    raise EGingerEvalError.Create('Ginger: "batch" requires a linecount argument');
+  LineCount := GingerNumAsInt(Bound[0]);
+  if LineCount <= 0 then
+    raise EGingerEvalError.Create('Ginger: "batch" requires a positive linecount');
+  HasFill := not GingerArgAbsent(Bound[1]);
+  FillWith := Bound[1];
+  if Value.Kind <> gvList then
+    raise EGingerEvalError.Create('Ginger: "batch" requires a list');
+
+  SetLength(Out_, 0);
+  OutN := 0;
+  SetLength(Tmp, 0);
+  TmpN := 0;
+  for I := 0 to High(Value.ListVal) do
+  begin
+    if TmpN = LineCount then
+    begin
+      SetLength(Out_, OutN + 1);
+      Out_[OutN] := GingerList(Copy(Tmp, 0, TmpN));
+      Inc(OutN);
+      TmpN := 0;
+    end;
+    SetLength(Tmp, TmpN + 1);
+    Tmp[TmpN] := Value.ListVal[I];
+    Inc(TmpN);
+  end;
+  if TmpN > 0 then
+  begin
+    if HasFill and (TmpN < LineCount) then
+    begin
+      SetLength(Tmp, LineCount);
+      for I := TmpN to LineCount - 1 do Tmp[I] := FillWith;
+      TmpN := LineCount;
+    end;
+    SetLength(Out_, OutN + 1);
+    Out_[OutN] := GingerList(Copy(Tmp, 0, TmpN));
+    Inc(OutN);
+  end;
+  Result := GingerList(Out_);
+end;
+
+// Exact port of sync_do_slice's offset/items-per-slice formula.
+function FilterSlice(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  Slices, LengthV, ItemsPerSlice, SlicesWithExtra, Offset, StartI, EndI, SliceNum: Integer;
+  HasFill: Boolean;
+  FillWith: TGingerValue;
+  Out_, Tmp: TGingerValueArray;
+begin
+  Bound := GingerBindFilterArgs('slice', Args, KwNames, KwValues,
+    ['slices', 'fill_with'], [GingerUndefined, GingerUndefined]);
+  if Bound[0].Kind = gvUndefined then
+    raise EGingerEvalError.Create('Ginger: "slice" requires a slices argument');
+  Slices := GingerNumAsInt(Bound[0]);
+  if Slices <= 0 then
+    raise EGingerEvalError.Create('Ginger: "slice" requires a positive slices count');
+  HasFill := not GingerArgAbsent(Bound[1]);
+  FillWith := Bound[1];
+  if Value.Kind <> gvList then
+    raise EGingerEvalError.Create('Ginger: "slice" requires a list');
+
+  LengthV := Length(Value.ListVal);
+  ItemsPerSlice := LengthV div Slices;
+  SlicesWithExtra := LengthV mod Slices;
+  Offset := 0;
+  SetLength(Out_, Slices);
+  for SliceNum := 0 to Slices - 1 do
+  begin
+    StartI := Offset + SliceNum * ItemsPerSlice;
+    if SliceNum < SlicesWithExtra then Inc(Offset);
+    EndI := Offset + (SliceNum + 1) * ItemsPerSlice;
+    Tmp := Copy(Value.ListVal, StartI, EndI - StartI);
+    if HasFill and (SliceNum >= SlicesWithExtra) then
+    begin
+      SetLength(Tmp, Length(Tmp) + 1);
+      Tmp[High(Tmp)] := FillWith;
+    end;
+    Out_[SliceNum] := GingerList(Tmp);
+  end;
+  Result := GingerList(Out_);
+end;
+
+// Ground-truthed: an empty sequence renders empty (Undefined), matching
+// upstream's "No random item, sequence was empty" Undefined return, not
+// a raise.
+function FilterRandom(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  if (Value.Kind <> gvList) or (Length(Value.ListVal) = 0) then
+    Exit(GingerUndefined);
+  Result := Value.ListVal[Random(Length(Value.ListVal))];
+end;
+
 { Builtin tests }
 
 function TestDefined(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
@@ -1410,6 +1820,15 @@ begin
   GingerRegisterFilter('filesizeformat', @FilterFileSizeFormat);
   GingerRegisterFilter('wordcount', @FilterWordCount);
   GingerRegisterEvalCtxFilter('replace', @FilterReplace);
+  GingerRegisterFilter('sum', @FilterSum);
+  GingerRegisterFilter('min', @FilterMin);
+  GingerRegisterFilter('max', @FilterMax);
+  GingerRegisterFilter('unique', @FilterUnique);
+  GingerRegisterFilter('sort', @FilterSort);
+  GingerRegisterFilter('dictsort', @FilterDictSort);
+  GingerRegisterFilter('batch', @FilterBatch);
+  GingerRegisterFilter('slice', @FilterSlice);
+  GingerRegisterFilter('random', @FilterRandom);
 
   GingerRegisterTest('defined', @TestDefined);
   GingerRegisterTest('undefined', @TestUndefined);

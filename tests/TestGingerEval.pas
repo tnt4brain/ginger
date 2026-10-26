@@ -160,6 +160,16 @@ type
     procedure TestFilterXmlAttrSkipsNoneAndUndefined;
     procedure TestFilterXmlAttrInvalidKeyRaises;
     procedure TestFilterStripTagsCollapsesWhitespace;
+    // ADR-0047: filters-parity group F.
+    procedure TestFilterWordwrapBasic;
+    procedure TestFilterWordwrapBreakLongWordsFalseKeepsLongWordWhole;
+    procedure TestFilterUrlizeHttpAndEmail;
+    procedure TestFilterUrlizeWwwPrefix;
+    procedure TestFilterUrlizeTrimUrlLimit;
+    procedure TestFilterUrlizeMailtoScheme;
+    procedure TestFilterUrlizePlainTextUnchanged;
+    procedure TestFilterPprintListAndScalar;
+    procedure TestFilterPprintSortsDictKeysRecursively;
   end;
 
 implementation
@@ -1262,6 +1272,62 @@ end;
 procedure TTestGingerEval.TestFilterStripTagsCollapsesWhitespace;
 begin
   AssertEquals('hi there', EvalStr('"<b>hi</b>  <i>there</i>"|striptags'));
+end;
+
+procedure TTestGingerEval.TestFilterWordwrapBasic;
+begin
+  AssertEquals('The quick brown fox' + Chr(10) + 'jumps over the lazy' + Chr(10) + 'dog',
+    EvalStr('"The quick brown fox jumps over the lazy dog"|wordwrap(20)'));
+end;
+
+procedure TTestGingerEval.TestFilterWordwrapBreakLongWordsFalseKeepsLongWordWhole;
+begin
+  AssertEquals('superlongwordthatdoesnotbreak' + Chr(10) + 'and more',
+    EvalStr('"superlongwordthatdoesnotbreak and more"|wordwrap(10, false)'));
+end;
+
+procedure TTestGingerEval.TestFilterUrlizeHttpAndEmail;
+begin
+  AssertEquals(
+    'Visit <a href="http://example.com" rel="noopener">http://example.com</a> for info, or email me at <a href="mailto:a@b.com">a@b.com</a>.',
+    EvalStr('"Visit http://example.com for info, or email me at a@b.com."|urlize'));
+end;
+
+procedure TTestGingerEval.TestFilterUrlizeWwwPrefix;
+begin
+  AssertEquals(
+    'See <a href="https://www.example.com" rel="noopener">www.example.com</a> now.',
+    EvalStr('"See www.example.com now."|urlize'));
+end;
+
+procedure TTestGingerEval.TestFilterUrlizeTrimUrlLimit;
+begin
+  AssertEquals(
+    'go to <a href="http://example.com/some/long/path" rel="noopener">http://exa...</a> now',
+    EvalStr('"go to http://example.com/some/long/path now"|urlize(10)'));
+end;
+
+procedure TTestGingerEval.TestFilterUrlizeMailtoScheme;
+begin
+  AssertEquals('mail <a href="mailto:a@b.com">a@b.com</a> please',
+    EvalStr('"mail mailto:a@b.com please"|urlize'));
+end;
+
+procedure TTestGingerEval.TestFilterUrlizePlainTextUnchanged;
+begin
+  AssertEquals('no links here just text', EvalStr('"no links here just text"|urlize'));
+end;
+
+procedure TTestGingerEval.TestFilterPprintListAndScalar;
+begin
+  AssertEquals('[1, 2, 3]', EvalStr('[1, 2, 3]|pprint'));
+  AssertEquals('''hi''', EvalStr('"hi"|pprint'));
+end;
+
+procedure TTestGingerEval.TestFilterPprintSortsDictKeysRecursively;
+begin
+  AssertEquals('{''a'': 1, ''b'': 2}', EvalStr('{"b": 2, "a": 1}|pprint'));
+  AssertEquals('{''z'': {''x'': 2, ''y'': 1}}', EvalStr('{"z": {"y": 1, "x": 2}}|pprint'));
 end;
 
 initialization

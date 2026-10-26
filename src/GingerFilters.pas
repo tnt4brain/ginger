@@ -2587,6 +2587,305 @@ begin
   Result := GingerStr(Out_);
 end;
 
+// ADR-0047 (filters-parity group F): a greedy word-wrap, not a port of
+// Python's textwrap.wrap. Splits on existing newlines first (each line
+// wrapped separately, matching do_wordwrap's own per-paragraph split),
+// then greedily packs whitespace-separated words into lines no longer
+// than Width, breaking a single over-long word at the width boundary
+// when BreakLongWords is set. Documented, accepted gap: textwrap's own
+// hyphen-breaking (break_on_hyphens) is not implemented at all -- a
+// hyphenated compound word is always treated as one unbreakable unit,
+// which can make a line exceed Width when BreakLongWords is off and a
+// hyphenated word alone is longer than Width (textwrap would instead
+// split it at the hyphen in that case).
+function GingerWrapParagraph(const Line: string; Width: Integer;
+  BreakLongWords: Boolean; const WrapString: string): string;
+var
+  Words: array of string;
+  WordCount: Integer;
+  I, Start: Integer;
+  CurLine, Word, Chunk: string;
+  OutLines: array of string;
+
+  procedure FlushLine;
+  begin
+    if CurLine <> '' then
+    begin
+      SetLength(OutLines, Length(OutLines) + 1);
+      OutLines[High(OutLines)] := CurLine;
+      CurLine := '';
+    end;
+  end;
+
+begin
+  WordCount := 0;
+  SetLength(Words, 0);
+  I := 1;
+  while I <= Length(Line) do
+  begin
+    while (I <= Length(Line)) and (Line[I] = ' ') do Inc(I);
+    Start := I;
+    while (I <= Length(Line)) and (Line[I] <> ' ') do Inc(I);
+    if I > Start then
+    begin
+      SetLength(Words, WordCount + 1);
+      Words[WordCount] := Copy(Line, Start, I - Start);
+      Inc(WordCount);
+    end;
+  end;
+
+  CurLine := '';
+  for I := 0 to WordCount - 1 do
+  begin
+    Word := Words[I];
+    while BreakLongWords and (Length(Word) > Width) do
+    begin
+      if CurLine <> '' then FlushLine;
+      Chunk := Copy(Word, 1, Width);
+      Word := Copy(Word, Width + 1, Length(Word) - Width);
+      SetLength(OutLines, Length(OutLines) + 1);
+      OutLines[High(OutLines)] := Chunk;
+    end;
+    if CurLine = '' then
+      CurLine := Word
+    else if Length(CurLine) + 1 + Length(Word) <= Width then
+      CurLine := CurLine + ' ' + Word
+    else
+    begin
+      FlushLine;
+      CurLine := Word;
+    end;
+  end;
+  FlushLine;
+
+  Result := '';
+  for I := 0 to High(OutLines) do
+  begin
+    if I > 0 then Result := Result + WrapString;
+    Result := Result + OutLines[I];
+  end;
+end;
+
+function FilterWordwrap(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  Width: Integer;
+  BreakLongWords: Boolean;
+  WrapString: string;
+  S: string;
+  Lines: TGingerCharArray;
+  I: Integer;
+  Out_: string;
+begin
+  Bound := GingerBindFilterArgs('wordwrap', Args, KwNames, KwValues,
+    ['width', 'break_long_words', 'wrapstring', 'break_on_hyphens'],
+    [GingerInt(79), GingerBool(True), GingerUndefined, GingerBool(True)]);
+  Width := GingerNumAsInt(Bound[0]);
+  BreakLongWords := GingerIsTruthy(Bound[1]);
+  if GingerArgAbsent(Bound[2]) then WrapString := #10
+  else WrapString := GingerToDisplayString(Bound[2]);
+  S := GingerToDisplayString(Value);
+  Lines := GingerSplitOnChar(S, #10);
+  Out_ := '';
+  for I := 0 to High(Lines) do
+  begin
+    if I > 0 then Out_ := Out_ + WrapString;
+    Out_ := Out_ + GingerWrapParagraph(Lines[I], Width, BreakLongWords, WrapString);
+  end;
+  Result := GingerStr(Out_);
+end;
+
+// ADR-0047: a documented subset of do_urlize/jinja2.utils.urlize, not a
+// port of its regex machinery. Ground-truthed against a real Jinja
+// render for the three recognized forms (http(s)://, www., a plain or
+// mailto: email address) and the default rel="noopener" policy (always
+// merged in upstream even with no explicit "rel"/"nofollow" argument --
+// Ginger has no environment-policies mechanism, so this is hardcoded
+// rather than configurable). Accepted, documented gaps vs. upstream:
+// no IP-address validation, no "balance parentheses by moving tail
+// characters back into the URL" refinement (3.0's own addition), no
+// extra_schemes support, and the email-address pattern is a simplified
+// "localpart@domain.tld"-shaped check, not RFC 5322.
+function GingerLooksLikeEmail(const S: string): Boolean;
+var
+  AtPos, DotPos, I: Integer;
+begin
+  Result := False;
+  AtPos := Pos('@', S);
+  if (AtPos <= 1) or (AtPos = Length(S)) then Exit;
+  for I := 1 to AtPos - 1 do
+    if S[I] in [' ', '<', '>', '(', ')', ':'] then Exit;
+  DotPos := Pos('.', Copy(S, AtPos + 1, Length(S) - AtPos));
+  if DotPos <= 0 then Exit;
+  for I := AtPos + 1 to Length(S) do
+    if S[I] in [' ', '<', '>', '(', ')', ':', '@'] then Exit;
+  Result := True;
+end;
+
+function FilterUrlize(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  TrimLimit: Integer;
+  HasTrimLimit: Boolean;
+  Nofollow: Boolean;
+  Target: string;
+  HasTarget: Boolean;
+  Rel: string;
+  RelAttr, TargetAttr: string;
+  S: string;
+  Words: array of string;
+  WordCount, I, Start: Integer;
+  Word, Head, Tail, Middle, Trimmed: string;
+
+  function TrimUrlText(const U: string): string;
+  begin
+    if HasTrimLimit and (Length(U) > TrimLimit) then
+      Result := Copy(U, 1, TrimLimit) + '...'
+    else
+      Result := U;
+  end;
+
+begin
+  Bound := GingerBindFilterArgs('urlize', Args, KwNames, KwValues,
+    ['trim_url_limit', 'nofollow', 'target', 'rel', 'extra_schemes'],
+    [GingerUndefined, GingerBool(False), GingerUndefined, GingerUndefined, GingerUndefined]);
+  HasTrimLimit := not GingerArgAbsent(Bound[0]);
+  if HasTrimLimit then TrimLimit := GingerNumAsInt(Bound[0]) else TrimLimit := 0;
+  Nofollow := GingerIsTruthy(Bound[1]);
+  HasTarget := not GingerArgAbsent(Bound[2]);
+  if HasTarget then Target := GingerToDisplayString(Bound[2]) else Target := '';
+
+  Rel := 'noopener';
+  if not GingerArgAbsent(Bound[3]) then
+    Rel := Rel + ' ' + GingerToDisplayString(Bound[3]);
+  if Nofollow then Rel := Rel + ' nofollow';
+  RelAttr := ' rel="' + Rel + '"';
+  if HasTarget then TargetAttr := ' target="' + Target + '"' else TargetAttr := '';
+
+  S := GingerEscapeHtml(GingerToDisplayString(Value)).StrVal;
+
+  WordCount := 0;
+  SetLength(Words, 0);
+  I := 1;
+  while I <= Length(S) do
+  begin
+    Start := I;
+    if S[I] = ' ' then
+    begin
+      while (I <= Length(S)) and (S[I] = ' ') do Inc(I);
+    end
+    else
+      while (I <= Length(S)) and (S[I] <> ' ') do Inc(I);
+    SetLength(Words, WordCount + 1);
+    Words[WordCount] := Copy(S, Start, I - Start);
+    Inc(WordCount);
+  end;
+
+  Result := GingerStr('');
+  S := '';
+  for I := 0 to WordCount - 1 do
+  begin
+    Word := Words[I];
+    Head := '';
+    Tail := '';
+    Middle := Word;
+    while (Middle <> '') and (Middle[1] in ['(', '<']) do
+    begin
+      Head := Head + Middle[1];
+      Middle := Copy(Middle, 2, Length(Middle) - 1);
+    end;
+    while (Middle <> '') and (Middle[Length(Middle)] in [')', '>', '.', ',']) do
+    begin
+      Tail := Middle[Length(Middle)] + Tail;
+      Middle := Copy(Middle, 1, Length(Middle) - 1);
+    end;
+
+    if (Pos('http://', Middle) = 1) or (Pos('https://', Middle) = 1) then
+      Middle := '<a href="' + Middle + '"' + RelAttr + TargetAttr + '>' +
+        TrimUrlText(Middle) + '</a>'
+    else if Pos('www.', Middle) = 1 then
+      Middle := '<a href="https://' + Middle + '"' + RelAttr + TargetAttr + '>' +
+        TrimUrlText(Middle) + '</a>'
+    else if (Pos('mailto:', Middle) = 1) and GingerLooksLikeEmail(Copy(Middle, 8, Length(Middle) - 7)) then
+    begin
+      Trimmed := Copy(Middle, 8, Length(Middle) - 7);
+      Middle := '<a href="' + Middle + '">' + Trimmed + '</a>';
+    end
+    else if (Pos('@', Middle) > 0) and (Pos('www.', Middle) <> 1) and
+            (Pos(':', Middle) = 0) and GingerLooksLikeEmail(Middle) then
+      Middle := '<a href="mailto:' + Middle + '">' + Middle + '</a>';
+
+    S := S + Head + Middle + Tail;
+  end;
+
+  if Autoescape then Result := GingerSafeStr(S) else Result := GingerStr(S);
+end;
+
+// ADR-0047: do_pprint is a one-line wrapper over Python's pformat(), whose
+// two real behaviors vs. plain repr() are reproduced here -- dict keys
+// come out alphabetically sorted (pformat's default sort_dicts=True),
+// recursively at every nesting level, confirmed by an actual Jinja
+// render. The other half of pformat's behavior -- wrapping output across
+// multiple lines once it exceeds pformat's default 80-column width -- is
+// a documented, accepted gap: GingerPprintRepr always emits a single
+// line, however long, since Ginger has no existing multi-line/indented
+// repr machinery to extend and no ground-truthed test here depends on
+// the line-wrapping specifically (only the key-sort difference, which
+// *is* pinned).
+function GingerPprintRepr(const V: TGingerValue): string;
+var
+  I, J, Tmp: Integer;
+  Parts: string;
+  Order: array of Integer;
+begin
+  case V.Kind of
+    gvString: Result := '''' + V.StrVal + '''';
+    gvList:
+      begin
+        Parts := '';
+        for I := 0 to High(V.ListVal) do
+        begin
+          if I > 0 then Parts := Parts + ', ';
+          Parts := Parts + GingerPprintRepr(V.ListVal[I]);
+        end;
+        Result := '[' + Parts + ']';
+      end;
+    gvDict:
+      begin
+        SetLength(Order, Length(V.DictKeys));
+        for I := 0 to High(Order) do Order[I] := I;
+        for I := 0 to High(Order) - 1 do
+          for J := 0 to High(Order) - 1 - I do
+            if V.DictKeys[Order[J]] > V.DictKeys[Order[J + 1]] then
+            begin
+              Tmp := Order[J];
+              Order[J] := Order[J + 1];
+              Order[J + 1] := Tmp;
+            end;
+        Parts := '';
+        for I := 0 to High(Order) do
+        begin
+          if I > 0 then Parts := Parts + ', ';
+          Parts := Parts + '''' + V.DictKeys[Order[I]] + ''': ' +
+            GingerPprintRepr(V.DictVals[Order[I]]);
+        end;
+        Result := '{' + Parts + '}';
+      end;
+  else
+    Result := GingerToDisplayString(V);
+  end;
+end;
+
+function FilterPprint(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  GingerBindFilterArgs('pprint', Args, KwNames, KwValues, [], []);
+  Result := GingerStr(GingerPprintRepr(Value));
+end;
+
 { Builtin tests }
 
 function TestDefined(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
@@ -2902,6 +3201,9 @@ begin
   GingerRegisterFilter('urlencode', @FilterUrlEncode);
   GingerRegisterEvalCtxFilter('xmlattr', @FilterXmlAttr);
   GingerRegisterFilter('striptags', @FilterStripTags);
+  GingerRegisterFilter('wordwrap', @FilterWordwrap);
+  GingerRegisterEvalCtxFilter('urlize', @FilterUrlize);
+  GingerRegisterFilter('pprint', @FilterPprint);
 
   GingerRegisterTest('defined', @TestDefined);
   GingerRegisterTest('undefined', @TestUndefined);

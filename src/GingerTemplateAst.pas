@@ -86,9 +86,16 @@ type
 
   // {% set VarName = Expr %}               (Body empty, Expr assigned)
   // {% set VarName %} Body {% endset %}    (Expr nil, Body the rendered source)
+  // ADR-0039: {% set VarName.AttrName = Expr %} / {% set VarName.AttrName %}
+  // Body {% endset %} -- AttrName empty means a plain set (the two forms
+  // above); non-empty means VarName must hold a gvNamespace at render
+  // time (GingerRender.pas raises otherwise), and the result mutates
+  // that namespace object's own attribute rather than binding a new
+  // name in the current frame -- the entire point of namespace().
   TGingerTplSet = class(TGingerTplNode)
   public
     VarName: string;
+    AttrName: string;
     Expr: TGingerNode;
     Body: TGingerTplNodeArray;
     destructor Destroy; override;
@@ -346,11 +353,17 @@ begin
 end;
 
 function TGingerTplSet.ToSExpr: string;
+var
+  Target: string;
 begin
-  if Assigned(Expr) then
-    Result := '(set ' + VarName + ' ' + DumpNode(Expr) + ')'
+  if AttrName <> '' then
+    Target := VarName + '.' + AttrName
   else
-    Result := '(set ' + VarName + ' (' + DumpTplNodes(Body) + '))';
+    Target := VarName;
+  if Assigned(Expr) then
+    Result := '(set ' + Target + ' ' + DumpNode(Expr) + ')'
+  else
+    Result := '(set ' + Target + ' (' + DumpTplNodes(Body) + '))';
 end;
 
 { TGingerTplWith }

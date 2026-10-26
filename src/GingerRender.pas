@@ -981,7 +981,21 @@ begin
       Taken := ModuleCtx.TakeOwnedObjects(0);
       for I := 0 to High(Taken) do
       begin
-        OwnerCtx.OwnObject(Taken[I]);
+        // ADR-0039: OwnerCtx's own ROOT frame, not whatever frame is
+        // innermost right now -- an {% import %}/{% from import %}
+        // reached from inside a {% for %}/{% with %} body can re-
+        // export a module-level cycler/joiner/namespace Binder that
+        // then gets assigned onto something outliving that body (most
+        // directly, a namespace attribute); owning it at the current
+        // frame would dangle the moment that frame pops, the same
+        // hazard the direct (non-import) creation path already had to
+        // solve. Applying this to every harvested object, not just
+        // Binders, is strictly safer -- it also closes ADR-0009's own
+        // "macro defined inside a for-loop" lifetime gap for an
+        // IMPORTED macro, at the cost of nothing a real template would
+        // notice (caught by advisor as a second escape path after the
+        // direct-creation fix landed).
+        OwnerCtx.OwnObjectAtRoot(Taken[I]);
         if Taken[I] is TGingerMacroCallable then
         begin
           TGingerMacroCallable(Taken[I]).Ctx := OwnerCtx;
@@ -1095,7 +1109,7 @@ var
   I, J: Integer;
   Node: TGingerTplNode;
   Items: TGingerValueArray;
-  IterVal, NameVal, ModuleDict, ImportedVal, OutVal, ForValue: TGingerValue;
+  IterVal, NameVal, ModuleDict, ImportedVal, OutVal, ForValue, NsVal: TGingerValue;
   OverrideBodies, FullChain: TGingerTplNodeArrayArray;
   SuperChain: TGingerSuperChain;
   Macro: TGingerMacroCallable;
@@ -1262,7 +1276,27 @@ begin
     end
     else if Node is TGingerTplSet then
     begin
-      if Assigned(TGingerTplSet(Node).Expr) then
+      if TGingerTplSet(Node).AttrName <> '' then
+      begin
+        // ADR-0039: {% set ns.attr = ... %} -- mutates the namespace
+        // object itself (reference semantics), not a binding in the
+        // current frame. Ctx.GetVar, not GingerLookupGlobal -- "ns"
+        // must already be bound by an earlier {% set ns = namespace(...) %}
+        // in some enclosing frame; ground-truthed: assigning an
+        // attribute on a non-namespace value (or an unbound name) raises
+        // upstream too ("cannot assign attribute on non-namespace object").
+        NsVal := Ctx.GetVar(TGingerTplSet(Node).VarName);
+        if NsVal.Kind <> gvNamespace then
+          raise EGingerEvalError.Create(
+            'Ginger: cannot assign attribute on non-namespace object');
+        if Assigned(TGingerTplSet(Node).Expr) then
+          NsVal.NamespaceVal.SetAttr(TGingerTplSet(Node).AttrName,
+            GingerEvalExpr(TGingerTplSet(Node).Expr, Ctx))
+        else
+          NsVal.NamespaceVal.SetAttr(TGingerTplSet(Node).AttrName,
+            GingerTextResult(RenderBody(TGingerTplSet(Node).Body, Ctx, Lookup, Overrides), Ctx));
+      end
+      else if Assigned(TGingerTplSet(Node).Expr) then
         Ctx.SetVar(TGingerTplSet(Node).VarName,
           GingerEvalExpr(TGingerTplSet(Node).Expr, Ctx))
       else
@@ -1515,7 +1549,20 @@ begin
   // region its own {% include %}/{% import %} tag happens to be
   // dynamically nested inside at the moment it fires.
   if Ctx.RenderEntryDepth = 0 then
+  begin
     Ctx.OutermostBaseline := Ctx.Autoescape;
+    // ADR-0039: the frame OwnObjectAtRoot owns into for this render --
+    // whatever frame the outermost caller (RenderOf,
+    // TGingerEnvironment.RenderTemplate, or a fresh {% import %}
+    // ModuleCtx, each pushing their own render-scoped frame, or
+    // pushing none at all for a brand-new ModuleCtx) last pushed
+    // before reaching here. Never frame 0 unconditionally -- a caller
+    // that did Ctx.SetVar(...) before rendering already has a
+    // persistent frame 0 of its own, which this render must not pile
+    // onto.
+    Ctx.RenderRootFrame := Ctx.FrameDepth - 1;
+    if Ctx.RenderRootFrame < 0 then Ctx.RenderRootFrame := 0;
+  end;
   Inc(Ctx.RenderEntryDepth);
   SavedLexical := Ctx.LexicalAutoescape;
   SavedBlockBaseline := Ctx.BlockBaseline;

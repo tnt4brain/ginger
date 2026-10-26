@@ -2,10 +2,10 @@ unit GingerGlobals;
 
 {$mode objfpc}{$H+}
 
-// ADR-0038: Jinja's default global namespace (jinja2.defaults.DEFAULT_NAMESPACE,
-// ground-truthed against a real jinja2 3.1.6 via E:\Python, not from memory):
-// range, dict, cycler, joiner. "namespace" and "lipsum" are NOT here -- see
-// the ADR for why each was split out.
+// ADR-0038/ADR-0039: Jinja's default global namespace
+// (jinja2.defaults.DEFAULT_NAMESPACE, ground-truthed against a real jinja2
+// 3.1.6 via E:\Python, not from memory): range, dict, cycler, joiner,
+// namespace. "lipsum" is NOT here -- see ADR-0038 for why it's backlogged.
 //
 // Resolved as a fallback in name lookup (GingerEval.pas's TGingerNameNode
 // case), only when GingerContext.GetVar finds nothing bound in any frame --
@@ -25,15 +25,17 @@ function GingerLookupGlobal(const Name: string; Ctx: TGingerContext;
 implementation
 
 type
-  // cycler(*args) -- ADR-0038. Owned by TGingerGlobalBinder (below), which
-  // is itself owned by the frame live when "cycler"/"joiner" was resolved
-  // as a name (Ctx.OwnObject) -- same lifetime deviation already accepted
-  // for macros defined inside a for-loop body (ADR-0009): a cycler bound
-  // inside a loop is freed when that loop's own frame pops. Safe for this
-  // ADR's scope: nothing yet lets a cycler/joiner's reference escape to an
-  // outer scope the way a future namespace() attribute could (that escape-
-  // and-dangle risk is deferred to ADR-0039, which must solve lifetime for
-  // real before namespace() ships).
+  // cycler(*args) -- ADR-0038. Owned by TGingerGlobalBinder (below),
+  // which is itself owned by the render's own ROOT frame
+  // (Ctx.OwnObjectAtRoot), not whatever frame "cycler"/"joiner" was
+  // resolved as a name in -- see ADR-0039: a cycler/joiner can be
+  // assigned onto a namespace attribute that outlives its own creating
+  // {% for %}/{% with %} frame, so tying its lifetime to that frame
+  // (as ADR-0038 originally did) would dangle the moment the frame
+  // pops. Tying it to the whole render instead costs nothing a
+  // realistic template would notice (ADR-0038's own macro-in-a-loop
+  // deviation, ADR-0009, is the one remaining case where an object's
+  // lifetime is still shorter than a reference to it might need).
   TGingerCyclerObject = class
   private
     Items: TGingerValueArray;
@@ -77,8 +79,10 @@ type
   // no reason to know about this unit's private type, so it is never
   // specially retargeted the way TGingerMacroCallable.Ctx is -- owning
   // the built objects itself sidesteps needing that entirely). One
-  // Binder instance per name resolution, itself owned by whatever Ctx
-  // was live then (Ctx.OwnObject in GingerLookupGlobal below).
+  // Binder instance per name resolution, owned at the render's own
+  // root frame (Ctx.OwnObjectAtRoot in GingerLookupGlobal below) --
+  // see ADR-0039 for why that's the root frame and not whatever frame
+  // was innermost at resolution time.
   TGingerGlobalBinder = class
   private
     FOwned: array of TObject;
@@ -92,6 +96,8 @@ type
     function CyclerFn(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
     function JoinerFn(const Positional: TGingerValueArray;
+      const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+    function NamespaceFn(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
   end;
 
@@ -260,24 +266,57 @@ begin
     Result := GingerDictSet(Result, KwNames[I], KwValues[I]);
 end;
 
+// namespace([mapping, ]**kwargs) -- ADR-0039. Ground-truthed: upstream's
+// namespace() accepts an optional single positional mapping plus kwargs,
+// same merge order as dict() (kwargs win on a key collision). The returned
+// TGingerNamespaceObject is owned by this Binder (Own), exactly like
+// cycler()/joiner() -- it survives an {% import %} module boundary the
+// same way those do, via TakeOwnedObjects re-owning this Binder itself
+// (a plain TObject, no special retargeting needed) under the real
+// OwnerCtx.
+function TGingerGlobalBinder.NamespaceFn(const Positional: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Obj: TGingerNamespaceObject;
+  I: Integer;
+begin
+  if Length(Positional) > 1 then
+    raise EGingerEvalError.Create('Ginger: namespace() takes at most 1 positional argument');
+  Obj := TGingerNamespaceObject.Create;
+  Own(Obj);
+  if Length(Positional) = 1 then
+  begin
+    if Positional[0].Kind <> gvDict then
+      raise EGingerEvalError.Create('Ginger: namespace() expected a mapping argument');
+    for I := 0 to High(Positional[0].DictKeys) do
+      Obj.SetAttr(Positional[0].DictKeys[I], Positional[0].DictVals[I]);
+  end;
+  for I := 0 to High(KwNames) do
+    Obj.SetAttr(KwNames[I], KwValues[I]);
+  Result := GingerNamespaceVal(Obj);
+end;
+
 function GingerLookupGlobal(const Name: string; Ctx: TGingerContext;
   out V: TGingerValue): Boolean;
 var
   Binder: TGingerGlobalBinder;
 begin
-  if not ((Name = 'range') or (Name = 'dict') or (Name = 'cycler') or (Name = 'joiner')) then
+  if not ((Name = 'range') or (Name = 'dict') or (Name = 'cycler') or (Name = 'joiner')
+    or (Name = 'namespace')) then
     Exit(False);
   Result := True;
   Binder := TGingerGlobalBinder.Create;
-  Ctx.OwnObject(Binder);
+  Ctx.OwnObjectAtRoot(Binder);
   if Name = 'range' then
     V := GingerCallable(@Binder.RangeFn)
   else if Name = 'dict' then
     V := GingerCallable(@Binder.DictFn)
   else if Name = 'cycler' then
     V := GingerCallable(@Binder.CyclerFn)
+  else if Name = 'joiner' then
+    V := GingerCallable(@Binder.JoinerFn)
   else
-    V := GingerCallable(@Binder.JoinerFn);
+    V := GingerCallable(@Binder.NamespaceFn);
 end;
 
 end.

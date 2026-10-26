@@ -52,6 +52,21 @@ type
     // chain) trips MaxLoadDepth (ADR-0011).
     LoadChain: array of string;
   public
+    // ADR-0039: which frame OwnObjectAtRoot actually owns into -- the
+    // frame GingerRenderTemplate's outermost caller (RenderOf,
+    // TGingerEnvironment.RenderTemplate, or a fresh {% import %}
+    // ModuleCtx) pushed for THIS render, captured once per outermost
+    // entry (RenderEntryDepth transitioning 0 -> 1) by
+    // GingerRenderTemplate itself (GingerRender.pas). Frame 0 is only
+    // that frame when Ctx had no frames of its own before the render
+    // started -- a caller that does Ctx.SetVar(...) (which auto-pushes
+    // a persistent frame 0) before calling RenderTemplate would
+    // otherwise make every render's Binders pile up on that frame
+    // forever instead of being freed when each render ends (caught by
+    // advisor before this shipped: the test suite's own RenderOf always
+    // starts from an empty Ctx, so index 0 happened to be right there
+    // and this regression was invisible to it).
+    RenderRootFrame: Integer;
     // ADR-0021: whether {{ output }} HTML-escapes a non-Safe gvString.
     // Defaults False (object fields are always zero-initialized on
     // Create). Lives on Ctx, not the environment, since RenderOf and
@@ -125,6 +140,21 @@ type
     // Obj is freed when the current (innermost) frame is popped -- see
     // OwnedObjects above.
     procedure OwnObject(Obj: TObject);
+    // ADR-0039: Obj is freed when RenderRootFrame (the render's own
+    // root frame, captured once per outermost GingerRenderTemplate
+    // entry and popped only at the very end of that render) is popped
+    // -- not whatever frame happens to be innermost right now. Used by
+    // GingerGlobals.pas's range()/dict()/cycler()/joiner()/namespace()
+    // binders: any of their built objects can be assigned onto a value
+    // that outlives the frame it was created in (most directly, a
+    // namespace attribute set inside a {% for %}/{% with %} body), so
+    // OwnObject's innermost-frame lifetime would leave a dangling
+    // pointer the moment that frame pops -- tying it to the whole
+    // render instead safely over-approximates Python's real "lives
+    // while referenced" lifetime (caught by advisor before ADR-0039
+    // shipped: namespace() is the first of these to actually let a
+    // held object escape its creating frame this way).
+    procedure OwnObjectAtRoot(Obj: TObject);
     // Hands back FrameIndex's owned objects and clears that frame's own
     // list, so popping/destroying this context no longer frees them --
     // used by {% import %}/{% from import %} (ADR-0009) to move a macro
@@ -215,6 +245,17 @@ begin
   Top := High(OwnedObjects);
   SetLength(OwnedObjects[Top], Length(OwnedObjects[Top]) + 1);
   OwnedObjects[Top][High(OwnedObjects[Top])] := Obj;
+end;
+
+procedure TGingerContext.OwnObjectAtRoot(Obj: TObject);
+var
+  Root: Integer;
+begin
+  if Length(Frames) = 0 then PushFrame;
+  Root := RenderRootFrame;
+  if (Root < 0) or (Root > High(OwnedObjects)) then Root := 0;
+  SetLength(OwnedObjects[Root], Length(OwnedObjects[Root]) + 1);
+  OwnedObjects[Root][High(OwnedObjects[Root])] := Obj;
 end;
 
 procedure TGingerContext.SetVar(const Name: string; const Value: TGingerValue);

@@ -1,7 +1,11 @@
 # ADR-0009: Macros, `import`, and `from ... import`
 
 ## Status
-Accepted (2026-10-25)
+Accepted (2026-10-25). Narrowed by ADR-0039 (namespace()): the
+macro-defined-inside-a-for-loop lifetime deviation documented below is
+now closed for an *imported* macro specifically (its ownership moved to
+`Ctx.OwnObjectAtRoot`); it remains open for an inline macro defined in
+the same template that calls it.
 
 ## Context
 ADR-0008's minimal `gvCallable` was deliberately narrow - just enough

@@ -9,7 +9,17 @@ uses
 
 type
   TGingerValueKind = (gvUndefined, gvNone, gvBool, gvInt, gvFloat, gvString,
-    gvList, gvDict, gvCallable);
+    gvList, gvDict, gvCallable, gvNamespace);
+
+  // ADR-0039: forward-declared so TGingerValue (below) can hold a
+  // reference to it -- same chicken/egg problem CallableVal's TMethod
+  // trick already sidesteps, but this one genuinely needs a real class,
+  // not a generic Code/Data pair: namespace() is Jinja's one value with
+  // true reference (not copy-on-write) semantics -- {% set ns.attr = x %}
+  // must mutate the SAME object every alias of "ns" sees, surviving a
+  // {% for %}/{% if %} frame pop on purpose. Declared for real, with its
+  // own array-of-TGingerValue fields, right after TGingerValue below.
+  TGingerNamespaceObject = class;
 
   TGingerValue = record
     Kind: TGingerValueKind;
@@ -51,9 +61,35 @@ type
     // there), just with a different message.
     // Always False unless a constructor sets it, same as Safe above.
     AutoInvoke: Boolean;
+    // ADR-0039: only meaningful for Kind = gvNamespace -- see
+    // TGingerNamespaceObject below. Never Freed/managed by TGingerValue
+    // itself (classes aren't compiler-managed the way string/array
+    // fields are); owned the same way a cycler/joiner object already
+    // is (ADR-0038/ADR-0039), via Ctx.OwnObjectAtRoot -- the render's
+    // own root frame, not whatever frame was live when namespace()
+    // happened to be called. A namespace (like a cycler/joiner) can be
+    // assigned onto another object that outlives its own creating
+    // frame (a {% for %} body, say), so tying it to that frame would
+    // dangle; tying it to the whole render instead safely over-
+    // approximates Python's real "lives while referenced" lifetime.
+    NamespaceVal: TGingerNamespaceObject;
   end;
 
   TGingerValueArray = array of TGingerValue;
+
+  // ADR-0039: a namespace's attributes, as a small parallel-array
+  // association list -- same shape as TGingerValue's own DictKeys/
+  // DictVals, just living on a real object instead of inside the value
+  // record, so every TGingerValue copy of a gvNamespace (e.g. each
+  // alias bound by `{% set ns2 = ns %}`) shares the exact same storage.
+  TGingerNamespaceObject = class
+  private
+    Keys: array of string;
+    Vals: array of TGingerValue;
+  public
+    function Get(const Key: string; out Found: Boolean): TGingerValue;
+    procedure SetAttr(const Key: string; const Value: TGingerValue);
+  end;
 
   // Positional/KwNames/KwValues mirror EvalArgs's own output shape, so a
   // TGingerCall site (GingerEval.pas) can hand them through unchanged to a
@@ -77,6 +113,8 @@ function GingerEmptyDict: TGingerValue;
 function GingerCallable(V: TGingerCallableFunc): TGingerValue;
 // ADR-0038: see the AutoInvoke field's own doc comment above.
 function GingerAutoInvokeCallable(V: TGingerCallableFunc): TGingerValue;
+// ADR-0039: wraps an already-created TGingerNamespaceObject as a value.
+function GingerNamespaceVal(Obj: TGingerNamespaceObject): TGingerValue;
 // A string already safe to emit as-is under autoescape -- either
 // pre-escaped HTML, or explicitly trusted via the "safe" filter.
 function GingerSafeStr(const V: string): TGingerValue;
@@ -99,6 +137,27 @@ function GingerNumAsFloat(const V: TGingerValue): Double;
 function GingerValuesEqual(const A, B: TGingerValue): Boolean;
 
 implementation
+
+var
+  // ADR-0039: the stack of TGingerNamespaceObjects currently being
+  // walked by GingerToDisplayString's gvNamespace branch -- a plain
+  // unit-level var, not a parameter threaded through every value-
+  // printing function. This introduces a new constraint: two renders
+  // (on different threads) must never call GingerToDisplayString on a
+  // namespace value concurrently, since they would share this one
+  // stack. Always empty again once the outermost GingerToDisplayString
+  // call for a given {{ }} returns (push/pop is a matched try/finally
+  // around each recursion).
+  NamespaceDisplayStack: array of TGingerNamespaceObject;
+
+function NamespaceOnDisplayStack(Obj: TGingerNamespaceObject): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to High(NamespaceDisplayStack) do
+    if NamespaceDisplayStack[I] = Obj then Exit(True);
+end;
 
 function GingerUndefined: TGingerValue;
 begin
@@ -187,6 +246,44 @@ begin
   Result.AutoInvoke := True;
 end;
 
+function GingerNamespaceVal(Obj: TGingerNamespaceObject): TGingerValue;
+begin
+  Result := Default(TGingerValue);
+  Result.Kind := gvNamespace;
+  Result.NamespaceVal := Obj;
+end;
+
+function TGingerNamespaceObject.Get(const Key: string; out Found: Boolean): TGingerValue;
+var
+  I: Integer;
+begin
+  Found := False;
+  Result := GingerUndefined;
+  for I := 0 to High(Keys) do
+    if Keys[I] = Key then
+    begin
+      Found := True;
+      Result := Vals[I];
+      Exit;
+    end;
+end;
+
+procedure TGingerNamespaceObject.SetAttr(const Key: string; const Value: TGingerValue);
+var
+  I: Integer;
+begin
+  for I := 0 to High(Keys) do
+    if Keys[I] = Key then
+    begin
+      Vals[I] := Value;
+      Exit;
+    end;
+  SetLength(Keys, Length(Keys) + 1);
+  SetLength(Vals, Length(Vals) + 1);
+  Keys[High(Keys)] := Key;
+  Vals[High(Vals)] := Value;
+end;
+
 function GingerIsTruthy(const V: TGingerValue): Boolean;
 begin
   case V.Kind of
@@ -197,6 +294,13 @@ begin
     gvString: Result := V.StrVal <> '';
     gvList: Result := Length(V.ListVal) > 0;
     gvDict: Result := Length(V.DictKeys) > 0;
+    // ADR-0039: ground-truthed -- an empty namespace() is still truthy
+    // ("yes" if namespace() else "no" -> "yes"), unlike an empty dict.
+    // jinja2.utils.Namespace's own __mro__ is just (Namespace, object)
+    // -- a plain class, no Mapping/MutableMapping base at all (checked
+    // directly, not assumed) -- so it gets object's default truthiness,
+    // never anything keyed off its attribute count.
+    gvNamespace: Result := True;
   else
     Result := False;
   end;
@@ -249,6 +353,40 @@ begin
             GingerToReprString(V.DictVals[I]);
         end;
         Result := '{' + Parts + '}';
+      end;
+    // ADR-0039: ground-truthed -- "<Namespace {'a': 1}>", the dict-style
+    // repr of its own attributes inside upstream's own Namespace.__repr__
+    // wrapper. Low-value (no realistic template prints a bare namespace),
+    // kept for completeness/consistency with gvDict's own display.
+    // A namespace is the first Ginger value kind that can hold a
+    // reference to itself (`{% set ns.me = ns %}`), since lists/dicts
+    // are copy-on-write values with no such cycle -- NamespaceDisplayStack
+    // (below) detects re-entry into the same object and prints "{...}"
+    // there instead of recursing without bound, matching upstream's own
+    // dict-repr re-entry guard exactly (ground-truthed: a real
+    // self-referential namespace renders "<Namespace {'me': <Namespace
+    // {...}>}>", not a RecursionError).
+    gvNamespace:
+      begin
+        if NamespaceOnDisplayStack(V.NamespaceVal) then
+          Result := '<Namespace {...}>'
+        else
+        begin
+          SetLength(NamespaceDisplayStack, Length(NamespaceDisplayStack) + 1);
+          NamespaceDisplayStack[High(NamespaceDisplayStack)] := V.NamespaceVal;
+          try
+            Parts := '';
+            for I := 0 to High(V.NamespaceVal.Keys) do
+            begin
+              if I > 0 then Parts := Parts + ', ';
+              Parts := Parts + '''' + V.NamespaceVal.Keys[I] + ''': ' +
+                GingerToReprString(V.NamespaceVal.Vals[I]);
+            end;
+            Result := '<Namespace {' + Parts + '}>';
+          finally
+            SetLength(NamespaceDisplayStack, Length(NamespaceDisplayStack) - 1);
+          end;
+        end;
       end;
   else
     Result := '';
@@ -351,6 +489,11 @@ begin
             end;
           end;
       end;
+    // ADR-0039: identity, not structural equality -- ground-truthed:
+    // namespace(a=1) == namespace(a=1) is False (two distinct objects,
+    // same content); a namespace compared against itself (or an alias
+    // bound to the same object) is True.
+    gvNamespace: Result := A.NamespaceVal = B.NamespaceVal;
   else
     Result := False;
   end;

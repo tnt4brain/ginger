@@ -1,7 +1,11 @@
 # ADR-0038: Default globals (range, dict, cycler, joiner)
 
 ## Status
-Accepted (2026-10-26).
+Accepted (2026-10-26). Partially superseded by ADR-0039 (namespace()):
+the lifetime deviation described below (a cycler/joiner's Binder freed
+when its creating frame pops) no longer holds -- ADR-0039 moved Binder
+ownership to `Ctx.OwnObjectAtRoot`, so these objects now live for the
+whole render instead.
 
 ## Context
 A sweep of Ginger against a real `jinja2 3.1.6` (`E:\Python`, not memory)

@@ -391,6 +391,60 @@ type
     procedure TestImportedModuleLevelCyclerSurvivesModuleCtxBeingFreed;
     procedure TestFromImportedModuleLevelCyclerSurvivesModuleCtxBeingFreed;
     procedure TestImportedCyclerFactoryCalledByImporterStillWorks;
+    // ADR-0039: namespace() -- a real mutable-reference value, ground-
+    // truthed against a real jinja2 3.1.6 (not from memory).
+    procedure TestNamespaceSurvivesForLoop;
+    procedure TestNamespaceSettingNewAttributeNotGivenAtConstruction;
+    procedure TestNamespaceReadingUnsetAttributeIsUndefined;
+    procedure TestNamespaceAccumulatesAcrossNestedForLoops;
+    procedure TestNamespaceBlockFormSetOnAttribute;
+    procedure TestNamespaceTwoInstancesAreIndependent;
+    procedure TestNamespaceNestedAttributeTargetIsAParseError;
+    procedure TestNamespaceSetAttributeOnNonNamespaceRaises;
+    procedure TestNamespaceSetAttributeOnUnboundNameRaises;
+    procedure TestNamespaceWithDoesNotScopeAttributeMutation;
+    procedure TestNamespacePositionalMappingConstructor;
+    procedure TestNamespaceRhsSelfReferenceWorks;
+    procedure TestNamespaceIsTruthyEvenWhenEmpty;
+    procedure TestNamespaceEqualityIsIdentityNotValue;
+    procedure TestNamespaceReprFormat;
+    procedure TestNamespaceIndexingFallsBackToAttributeAccess;
+    // ADR-0039: a cycler/joiner/namespace built inside a shorter-lived
+    // frame (a {% for %}/{% with %} body) must survive being stored
+    // onto an outer namespace's attribute -- caught by advisor before
+    // this shipped as a real use-after-free risk (the ADR-0038 Binder
+    // was owned by whatever frame was innermost when cycler()/joiner()/
+    // namespace() was resolved, which dangles the moment that inner
+    // frame pops if the built object escapes onto something that
+    // outlives it).
+    procedure TestNamespaceAttributeSurvivesCreatingForFramePopping;
+    procedure TestCyclerAssignedOntoNamespaceSurvivesCreatingWithFramePopping;
+    procedure TestNamespaceExportedThroughImportSurvivesModuleCtxBeingFreed;
+    procedure TestMacroMutatesPassedInNamespaceVisibleAfterCall;
+    // ADR-0039: a Binder resolved during one render must NOT pile up
+    // on a frame the CALLER pushed before that render even started
+    // (Ctx.SetVar auto-pushes a persistent frame 0 the first time it's
+    // called on an empty Ctx) -- caught by advisor before this shipped:
+    // RenderOf always starts from a brand-new, frameless Ctx, so this
+    // regression was invisible to every other test in this file.
+    procedure TestGlobalBinderDoesNotAccumulateOnCallersPersistentFrame;
+    procedure TestSelfReferentialNamespaceReprDoesNotRecurseForever;
+    // ADR-0039: two more escape paths advisor found after the root-
+    // ownership fix landed -- a cycler re-owned across an {% import %}/
+    // {% from import %} boundary, and one passed into a macro, each
+    // assigned onto a namespace from inside a shorter-lived frame than
+    // their own creating one.
+    procedure TestImportedCyclerAssignedOntoNamespaceSurvivesImportingForFramePopping;
+    procedure TestCyclerPassedIntoMacroAndAssignedOntoNamespaceSurvivesMacroReturn;
+    // ADR-0039: {% call %}'s caller() hides frames above the call site
+    // (HideFramesAbove) while the macro runs -- these three pin that a
+    // cycler created with GingerLookupGlobal INSIDE a macro body (not
+    // passed in as an already-built argument) still survives the
+    // macro's own frame popping, including through an import boundary
+    // and with a caller-persistent frame 0 in play.
+    procedure TestCyclerCreatedInlineInsideMacroAndAssignedOntoNamespaceSurvivesMacroReturn;
+    procedure TestCyclerCreatedInsideImportedMacroAndAssignedOntoNamespaceSurvivesMacroReturn;
+    procedure TestCyclerCreatedInsideImportedMacroSurvivesWithCallersPersistentFrame;
   end;
 
 implementation
@@ -3803,6 +3857,296 @@ begin
   Dict.SetTemplate('main.txt',
     '{% import "mod.txt" as m %}{% set c = m.mk(1, 2) %}{{ c.next() }}{{ c.next() }}{{ c.next() }}');
   AssertEquals('121', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestNamespaceSurvivesForLoop;
+begin
+  // Ground-truthed: the canonical idiom -- a namespace's attribute
+  // mutation survives a {% for %} body's frame pop, unlike a plain
+  // {% set %} inside the loop (which would leak-scope to the
+  // enclosing frame instead of accumulating per-iteration mutation
+  // of a SHARED object).
+  AssertEquals('6', RenderOf(
+    '{% set ns = namespace(total=0) %}' +
+    '{% for i in [1, 2, 3] %}{% set ns.total = ns.total + i %}{% endfor %}' +
+    '{{ ns.total }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceSettingNewAttributeNotGivenAtConstruction;
+begin
+  AssertEquals('5', RenderOf(
+    '{% set ns = namespace() %}{% set ns.x = 5 %}{{ ns.x }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceReadingUnsetAttributeIsUndefined;
+begin
+  // Ground-truthed: reading an attribute never set on the namespace
+  // is Undefined (renders empty), same lenient behavior as a dict
+  // GetAttr miss -- not a raise.
+  AssertEquals('', RenderOf('{% set ns = namespace() %}{{ ns.missing }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceAccumulatesAcrossNestedForLoops;
+begin
+  AssertEquals('12', RenderOf(
+    '{% set ns = namespace(total=0) %}' +
+    '{% for i in [1, 2] %}{% for j in [1, 2] %}' +
+    '{% set ns.total = ns.total + i + j %}' +
+    '{% endfor %}{% endfor %}' +
+    '{{ ns.total }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceBlockFormSetOnAttribute;
+begin
+  // Ground-truthed: "{% set ns.body %}hi{% endset %}" works just like
+  // the plain block-form {% set %}, just targeting an attribute.
+  AssertEquals('hi', RenderOf(
+    '{% set ns = namespace() %}{% set ns.body %}hi{% endset %}{{ ns.body }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceTwoInstancesAreIndependent;
+begin
+  AssertEquals('1|2', RenderOf(
+    '{% set a = namespace(x=1) %}{% set b = namespace(x=2) %}' +
+    '{{ a.x }}|{{ b.x }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceNestedAttributeTargetIsAParseError;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // Ground-truthed: upstream itself only allows a single dot level in
+  // a {% set %} attribute target -- "{% set ns.a.b = 2 %}" is a real
+  // PARSE-TIME error there too, not something Ginger is narrower on.
+  // Calls GingerParseTemplate directly (not RenderOf) so this actually
+  // pins the raise to parse time, not merely "some exception fired
+  // somewhere between parsing and rendering".
+  try
+    Nodes := GingerParseTemplate('{% set ns.a.b = 2 %}');
+    FreeTplNodes(Nodes);
+    Fail('expected "set ns.a.b = ..." to raise a parse error');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do ;
+  end;
+end;
+
+procedure TTestGingerRender.TestNamespaceSetAttributeOnNonNamespaceRaises;
+begin
+  // Ground-truthed: assigning an attribute on a value that isn't a
+  // namespace raises TemplateRuntimeError("cannot assign attribute on
+  // non-namespace object") upstream, at RENDER time (the target name
+  // is resolved before the error can be known, so this can't be a
+  // parse-time check).
+  try
+    RenderOf('{% set ns = 5 %}{% set ns.x = 1 %}');
+    Fail('expected setting an attribute on a non-namespace value to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      AssertTrue('expected the error message to mention "namespace", got: ' + E.Message,
+        Pos('namespace', E.Message) > 0);
+  end;
+end;
+
+procedure TTestGingerRender.TestNamespaceSetAttributeOnUnboundNameRaises;
+begin
+  try
+    RenderOf('{% set ns.x = 1 %}');
+    Fail('expected setting an attribute on an unbound name to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      AssertTrue('expected the error message to mention "namespace", got: ' + E.Message,
+        Pos('namespace', E.Message) > 0);
+  end;
+end;
+
+procedure TTestGingerRender.TestNamespaceWithDoesNotScopeAttributeMutation;
+begin
+  // Ground-truthed: {% with %} scopes plain {% set %} bindings, but
+  // NOT a namespace attribute mutation -- the mutation is to the
+  // shared object itself, not a new binding in the with-frame, so it
+  // persists after {% endwith %}.
+  AssertEquals('5', RenderOf(
+    '{% set ns = namespace(x=0) %}' +
+    '{% with %}{% set ns.x = 5 %}{% endwith %}' +
+    '{{ ns.x }}'));
+end;
+
+procedure TTestGingerRender.TestNamespacePositionalMappingConstructor;
+begin
+  // Ground-truthed: namespace(src) copies a mapping argument, same as
+  // dict(src); kwargs still win over it on a key collision.
+  AssertEquals('1|9', RenderOf(
+    '{% set ns = namespace({"a": 1, "b": 2}, b=9) %}{{ ns.a }}|{{ ns.b }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceRhsSelfReferenceWorks;
+begin
+  AssertEquals('6', RenderOf(
+    '{% set ns = namespace(x=5) %}{% set ns.x = ns.x + 1 %}{{ ns.x }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceIsTruthyEvenWhenEmpty;
+begin
+  // Ground-truthed: unlike an empty dict, an empty namespace() is
+  // still truthy -- Namespace is a plain class (no Mapping base at
+  // all), so it gets object's default truthiness.
+  AssertEquals('yes', RenderOf(
+    '{% set ns = namespace() %}{{ "yes" if ns else "no" }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceEqualityIsIdentityNotValue;
+begin
+  AssertEquals('False|True', RenderOf(
+    '{% set a = namespace(x=1) %}{% set b = namespace(x=1) %}{% set c = a %}' +
+    '{{ a == b }}|{{ a == c }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceReprFormat;
+begin
+  AssertEquals('<Namespace {''a'': 1}>', RenderOf(
+    '{% set ns = namespace(a=1) %}{{ ns }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceIndexingFallsBackToAttributeAccess;
+begin
+  // Ground-truthed: Namespace has no __getitem__ of its own, so
+  // Environment.getitem falls back to getattr -- "ns['a']" prints "1"
+  // upstream, same as "ns.a".
+  AssertEquals('1', RenderOf('{% set ns = namespace(a=1) %}{{ ns["a"] }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceAttributeSurvivesCreatingForFramePopping;
+begin
+  // The inner namespace() call resolves -- and, before the ADR-0039
+  // fix, would have been OWNED -- inside the {% for %} body's own
+  // frame, which pops at {% endfor %}. Reading ns.inner.x afterward
+  // only works if the inner namespace object's lifetime was actually
+  // tied to the whole render, not to that now-popped loop frame.
+  AssertEquals('1', RenderOf(
+    '{% set ns = namespace() %}' +
+    '{% for i in [1] %}{% set ns.inner = namespace(x=1) %}{% endfor %}' +
+    '{{ ns.inner.x }}'));
+end;
+
+procedure TTestGingerRender.TestCyclerAssignedOntoNamespaceSurvivesCreatingWithFramePopping;
+begin
+  // Same hazard as above, through {% with %} instead of {% for %},
+  // and through cycler() instead of namespace() -- ADR-0038's Binder
+  // ownership fix needed to cover every global that can be stored
+  // somewhere outliving its own creating frame, not just namespace().
+  AssertEquals('1', RenderOf(
+    '{% set ns = namespace() %}' +
+    '{% with %}{% set ns.c = cycler(1, 2) %}{% endwith %}' +
+    '{{ ns.c.next() }}'));
+end;
+
+procedure TTestGingerRender.TestNamespaceExportedThroughImportSurvivesModuleCtxBeingFreed;
+begin
+  // Same shape as ADR-0038's own import-boundary cycler tests: a
+  // module-level namespace, exported via {% from import %}, must keep
+  // working after the module's own throwaway render context (where
+  // namespace() actually resolved and its Binder would have been
+  // owned, pre-fix) is torn down right after rendering.
+  Dict.SetTemplate('mod.txt', '{% set ns = namespace(x=1) %}');
+  Dict.SetTemplate('main.txt',
+    '{% from "mod.txt" import ns %}{% set ns.x = 5 %}{{ ns.x }}');
+  AssertEquals('5', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestGlobalBinderDoesNotAccumulateOnCallersPersistentFrame;
+var
+  Owned: TGingerObjectArray;
+  I: Integer;
+begin
+  // Ctx.SetVar before any render auto-pushes frame 0 as THIS CALLER's
+  // own persistent frame (the common real-usage shape: populate
+  // context variables, then render) -- a render's own Binders must
+  // land on the render-scoped frame RenderTemplate/RenderOf itself
+  // pushes, not pile up here where they'd outlive the render and
+  // every render after it.
+  Ctx.SetVar('x', GingerInt(1));
+  RenderOf('{% set c = cycler(1, 2) %}{{ c.next() }}');
+  Owned := Ctx.TakeOwnedObjects(0);
+  for I := 0 to High(Owned) do
+    Owned[I].Free;
+  AssertEquals(0, Length(Owned));
+end;
+
+procedure TTestGingerRender.TestImportedCyclerAssignedOntoNamespaceSurvivesImportingForFramePopping;
+begin
+  // ImportModuleNamespace re-owns a module's harvested objects under
+  // OwnerCtx -- if it did so at OwnerCtx's current (innermost) frame
+  // instead of OwnerCtx's own root frame, a cycler re-exported through
+  // {% from import %} from INSIDE a {% for %} body would dangle the
+  // moment that for-loop frame pops, same as the direct (non-import)
+  // case TestCyclerAssignedOntoNamespaceSurvivesCreatingWithFramePopping
+  // already pins.
+  Dict.SetTemplate('mod.txt', '{% set c = cycler(1, 2) %}');
+  Dict.SetTemplate('main.txt',
+    '{% set ns = namespace() %}' +
+    '{% for i in [1] %}{% from "mod.txt" import c %}{% set ns.c = c %}{% endfor %}' +
+    '{{ ns.c.next() }}');
+  AssertEquals('1', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestCyclerPassedIntoMacroAndAssignedOntoNamespaceSurvivesMacroReturn;
+begin
+  // A cycler passed as a macro argument and assigned onto a namespace
+  // attribute inside the macro body must survive the macro's own
+  // frame popping when the macro call returns.
+  AssertEquals('1', RenderOf(
+    '{% macro fill(n, c) %}{% set n.c = c %}{% endmacro %}' +
+    '{% set ns = namespace() %}{{ fill(ns, cycler(1, 2)) }}{{ ns.c.next() }}'));
+end;
+
+procedure TTestGingerRender.TestCyclerCreatedInlineInsideMacroAndAssignedOntoNamespaceSurvivesMacroReturn;
+begin
+  AssertEquals('1', RenderOf(
+    '{% macro fill(n) %}{% set n.c = cycler(1, 2) %}{% endmacro %}' +
+    '{% set ns = namespace() %}{{ fill(ns) }}{{ ns.c.next() }}'));
+end;
+
+procedure TTestGingerRender.TestCyclerCreatedInsideImportedMacroAndAssignedOntoNamespaceSurvivesMacroReturn;
+begin
+  Dict.SetTemplate('mod.txt',
+    '{% macro fill(n) %}{% set n.c = cycler(1, 2) %}{% endmacro %}');
+  Dict.SetTemplate('main.txt',
+    '{% from "mod.txt" import fill %}{% set ns = namespace() %}{{ fill(ns) }}{{ ns.c.next() }}');
+  AssertEquals('1', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestCyclerCreatedInsideImportedMacroSurvivesWithCallersPersistentFrame;
+begin
+  Dict.SetTemplate('mod.txt',
+    '{% macro fill(n) %}{% set n.c = cycler(1, 2) %}{% endmacro %}');
+  Dict.SetTemplate('main.txt',
+    '{% from "mod.txt" import fill %}{% set ns = namespace() %}{{ fill(ns) }}{{ ns.c.next() }}');
+  Ctx.SetVar('x', GingerInt(1));
+  AssertEquals('1', Env.RenderTemplate('main.txt', Ctx));
+end;
+
+procedure TTestGingerRender.TestSelfReferentialNamespaceReprDoesNotRecurseForever;
+begin
+  // Ground-truthed: a namespace holding a reference to itself doesn't
+  // make upstream's own dict-style repr recurse forever either --
+  // "<Namespace {'me': <Namespace {...}>}>", detected re-entry into
+  // the SAME object, not a RecursionError.
+  AssertEquals('<Namespace {''me'': <Namespace {...}>}>', RenderOf(
+    '{% set ns = namespace() %}{% set ns.me = ns %}{{ ns }}'));
+end;
+
+procedure TTestGingerRender.TestMacroMutatesPassedInNamespaceVisibleAfterCall;
+begin
+  // Pins namespace()'s defining reference semantics across a call
+  // boundary: a macro mutating an attribute on a namespace passed in
+  // as an argument mutates the caller's own object, visible after the
+  // macro call returns -- not a copy-in/copy-out parameter.
+  AssertEquals('5', RenderOf(
+    '{% macro bump(n) %}{% set n.x = 5 %}{% endmacro %}' +
+    '{% set ns = namespace(x=0) %}{{ bump(ns) }}{{ ns.x }}'));
 end;
 
 initialization

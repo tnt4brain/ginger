@@ -441,6 +441,7 @@ var
   Node: TGingerTplSet;
   HeaderTokens, ExprTokens: TGingerExprTokenArray;
   StopKW: string;
+  Idx: Integer;
 begin
   HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
   if (High(HeaderTokens) < 1) or (HeaderTokens[0].Kind <> etkName) then
@@ -449,20 +450,37 @@ begin
   Node := TGingerTplSet.Create;
   try
     Node.VarName := HeaderTokens[0].Text;
+    Idx := 1;
 
-    if HeaderTokens[1].Kind = etkEOF then
+    // ADR-0039: {% set name.attr ... %} -- a namespace attribute target.
+    // Only one dot level is accepted, same as real Jinja -- ground-
+    // truthed: "{% set ns.a.b = 2 %}" is a parse error there too
+    // ("expected token 'end of statement block', got '.'"), so a
+    // second "." here falls straight through to the same "expected '='"
+    // Fail below as the NEXT token after the attribute name, matching
+    // that shape closely enough (exact wording isn't pinned by any
+    // test -- this is an error path, not an output value).
+    if (HeaderTokens[Idx].Kind = etkOp) and (HeaderTokens[Idx].Text = '.') then
     begin
-      // {% set name %} Body {% endset %} -- block form
+      if HeaderTokens[Idx + 1].Kind <> etkName then
+        Fail('expected an attribute name after "." in "set"');
+      Node.AttrName := HeaderTokens[Idx + 1].Text;
+      Idx := Idx + 2;
+    end;
+
+    if HeaderTokens[Idx].Kind = etkEOF then
+    begin
+      // {% set name[.attr] %} Body {% endset %} -- block form
       Advance;
       Node.Body := ParseBody(['endset'], StopKW);
       Advance; // consume "endset"
     end
     else
     begin
-      // {% set name = expr %} -- inline form
-      if (HeaderTokens[1].Kind <> etkOp) or (HeaderTokens[1].Text <> '=') then
+      // {% set name[.attr] = expr %} -- inline form
+      if (HeaderTokens[Idx].Kind <> etkOp) or (HeaderTokens[Idx].Text <> '=') then
         Fail('expected "=" after the name in "set"');
-      ExprTokens := Copy(HeaderTokens, 2, Length(HeaderTokens) - 2);
+      ExprTokens := Copy(HeaderTokens, Idx + 1, Length(HeaderTokens) - (Idx + 1));
       Node.Expr := GingerParseExprTokens(ExprTokens);
       Advance; // consume the "set" statement; no end tag in this form
     end;

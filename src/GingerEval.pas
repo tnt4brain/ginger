@@ -432,6 +432,15 @@ begin
           Exit(TGingerCallableFunc(Result.CallableVal)([], [], []));
         Exit(Result);
       end;
+    end
+    else if V.Kind = gvNamespace then
+    begin
+      // ADR-0039: a missing attribute is plain Undefined, not a raise --
+      // ground-truthed: "{{ ns.missing }}" on a freshly created
+      // namespace() renders empty, same lenient shape every other
+      // Undefined access in this codebase already has.
+      Result := V.NamespaceVal.Get(TGingerGetAttr(Node).AttrName, OK);
+      if OK then Exit(Result);
     end;
     Exit(GingerUndefined);
   end;
@@ -471,6 +480,16 @@ begin
       gvDict:
         begin
           Result := GingerDictGet(V, GingerToDisplayString(R), OK);
+          if OK then Exit(Result);
+          Exit(GingerUndefined);
+        end;
+      // ADR-0039: ground-truthed -- "{% set ns = namespace(a=1) %}
+      // {{ ns['a'] }}" prints "1" upstream too. Namespace has no
+      // __getitem__ of its own, so Environment.getitem falls back to
+      // getattr -- same fallback this branch takes here.
+      gvNamespace:
+        begin
+          Result := V.NamespaceVal.Get(GingerToDisplayString(R), OK);
           if OK then Exit(Result);
           Exit(GingerUndefined);
         end;

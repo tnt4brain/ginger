@@ -431,6 +431,145 @@ begin
   raise EGingerEvalError.Create('Ginger: values of these kinds cannot be compared for sorting');
 end;
 
+function GingerCompareForSortMulti(const LKeys, RKeys: TGingerValueArray;
+  CaseSensitive: Boolean): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 0 to High(LKeys) do
+  begin
+    Result := GingerCompareForSort(LKeys[I], RKeys[I], CaseSensitive);
+    if Result <> 0 then Exit;
+  end;
+end;
+
+function IsAllDigits(const S: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := S <> '';
+  for I := 1 to Length(S) do
+    if not (S[I] in ['0'..'9']) then Exit(False);
+end;
+
+// Ground-truthed: upstream splits an attribute path on "." (integer parts
+// looked up as integers, everything else as a string key/attr name) --
+// GingerSplitAttrPath mirrors _prepare_attribute_parts's splitting, minus
+// the int/string typing (GingerAttrPathLookup below decides that per-Kind
+// instead, since Ginger's dict keys are always strings -- ADR-0025).
+function GingerSplitOnChar(const S: string; Sep: Char): TGingerCharArray;
+var
+  Parts: array of string;
+  N: Integer;
+  Start, I: Integer;
+begin
+  SetLength(Parts, 0);
+  N := 0;
+  Start := 1;
+  for I := 1 to Length(S) + 1 do
+    if (I > Length(S)) or (S[I] = Sep) then
+    begin
+      SetLength(Parts, N + 1);
+      Parts[N] := Copy(S, Start, I - Start);
+      Inc(N);
+      Start := I + 1;
+    end;
+  Result := Parts;
+end;
+
+function GingerSplitAttrPath(const AttrPath: string): TGingerCharArray;
+begin
+  Result := GingerSplitOnChar(AttrPath, '.');
+end;
+
+// One path segment of make_attrgetter/environment.getitem's "prefer item"
+// lookup: a purely-numeric segment indexes a list/string by position;
+// otherwise it's a dict key or namespace attribute. Ginger has no general
+// object type, so (unlike upstream's getitem-falls-back-to-getattr) there
+// is nothing further to fall back to for a Kind that doesn't match --
+// Undefined, same as every other out-of-range/wrong-kind access here.
+function GingerAttrPathLookup(const Obj: TGingerValue; const Part: string): TGingerValue;
+var
+  IdxI: Integer;
+  OK: Boolean;
+begin
+  case Obj.Kind of
+    gvList:
+      if IsAllDigits(Part) then
+      begin
+        IdxI := StrToInt(Part);
+        if (IdxI >= 0) and (IdxI <= High(Obj.ListVal)) then Exit(Obj.ListVal[IdxI]);
+      end;
+    gvString:
+      if IsAllDigits(Part) then
+      begin
+        IdxI := StrToInt(Part);
+        if (IdxI >= 0) and (IdxI < Utf8Length(Obj.StrVal)) then
+        begin
+          if Obj.Safe then Exit(GingerSafeStr(Utf8CharAt(Obj.StrVal, IdxI + 1)))
+          else Exit(GingerStr(Utf8CharAt(Obj.StrVal, IdxI + 1)));
+        end;
+      end;
+    gvDict:
+      begin
+        Result := GingerDictGet(Obj, Part, OK);
+        if OK then Exit(Result);
+      end;
+    gvNamespace:
+      begin
+        Result := Obj.NamespaceVal.Get(Part, OK);
+        if OK then Exit(Result);
+      end;
+  end;
+  Result := GingerUndefined;
+end;
+
+// make_attrgetter: walks a dotted path ("address.city") one segment at a
+// time via the "prefer item" lookup above; the "default" substitution (if
+// given and non-None) only applies once, to the FINAL result, matching
+// upstream's attrgetter closure which checks only after the whole path has
+// resolved, not per-segment.
+function GingerApplyAttrPath(const Obj: TGingerValue; const AttrPath: string;
+  HasDefault: Boolean; const Default: TGingerValue): TGingerValue;
+var
+  Parts: TGingerCharArray;
+  I: Integer;
+  Cur: TGingerValue;
+begin
+  Parts := GingerSplitAttrPath(AttrPath);
+  Cur := Obj;
+  for I := 0 to High(Parts) do
+    Cur := GingerAttrPathLookup(Cur, Parts[I]);
+  if HasDefault and (Cur.Kind = gvUndefined) then Cur := Default;
+  Result := Cur;
+end;
+
+// The "attr" filter's single-level, attribute-only lookup ("foo|attr('bar')"
+// works like "foo.bar" but -- ground-truthed -- never falls back to a list/
+// string's numeric-index item lookup the way GingerAttrPathLookup above
+// does for make_attrgetter's dotted paths). Matches upstream's
+// environment.getattr, which only ever reaches Ginger's dict/namespace
+// kinds since Ginger's other kinds have no real attributes at all.
+function GingerAttrOnlyLookup(const Obj: TGingerValue; const Name: string): TGingerValue;
+var
+  OK: Boolean;
+begin
+  case Obj.Kind of
+    gvDict:
+      begin
+        Result := GingerDictGet(Obj, Name, OK);
+        if OK then Exit(Result);
+      end;
+    gvNamespace:
+      begin
+        Result := Obj.NamespaceVal.Get(Name, OK);
+        if OK then Exit(Result);
+      end;
+  end;
+  Result := GingerUndefined;
+end;
+
 { Builtin filters }
 
 // ADR-0022: keeps Safe unconditionally, autoescape or not -- matches
@@ -1178,20 +1317,26 @@ function FilterSum(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
   Bound: TGingerValueArray;
-  Acc: TGingerValue;
+  Acc, Item: TGingerValue;
+  HasAttribute: Boolean;
   I: Integer;
 begin
   // Upstream's do_sum param order is (attribute, start) -- "attribute"
   // comes first positionally, not "start".
   Bound := GingerBindFilterArgs('sum', Args, KwNames, KwValues,
     ['attribute', 'start'], [GingerUndefined, GingerInt(0)]);
-  if not GingerArgAbsent(Bound[0]) then
-    raise EGingerEvalError.Create('Ginger: "sum" with an "attribute" argument is not yet supported');
+  HasAttribute := not GingerArgAbsent(Bound[0]);
   if Value.Kind <> gvList then
     raise EGingerEvalError.Create('Ginger: "sum" requires a list');
   Acc := Bound[1];
   for I := 0 to High(Value.ListVal) do
-    Acc := AddNumeric('sum', Acc, Value.ListVal[I]);
+  begin
+    if HasAttribute then
+      Item := GingerApplyAttrPath(Value.ListVal[I], GingerToDisplayString(Bound[0]), False, GingerUndefined)
+    else
+      Item := Value.ListVal[I];
+    Acc := AddNumeric('sum', Acc, Item);
+  end;
   Result := Acc;
 end;
 
@@ -1204,26 +1349,41 @@ function MinOrMax(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray; WantMax: Boolean): TGingerValue;
 var
   Bound: TGingerValueArray;
-  CaseSensitive: Boolean;
-  Best: TGingerValue;
+  CaseSensitive, HasAttribute: Boolean;
+  AttrPath: string;
+  Best, BestKey, ItemKey: TGingerValue;
   I: Integer;
   Cmp: Integer;
   FilterName: string;
+
+  function KeyOf(const Item: TGingerValue): TGingerValue;
+  begin
+    if HasAttribute then
+      Result := GingerApplyAttrPath(Item, AttrPath, False, GingerUndefined)
+    else
+      Result := Item;
+  end;
+
 begin
   if WantMax then FilterName := 'max' else FilterName := 'min';
   Bound := GingerBindFilterArgs(FilterName, Args, KwNames, KwValues,
     ['case_sensitive', 'attribute'], [GingerBool(False), GingerUndefined]);
-  if not GingerArgAbsent(Bound[1]) then
-    raise EGingerEvalError.CreateFmt('Ginger: "%s" with an "attribute" argument is not yet supported', [FilterName]);
+  HasAttribute := not GingerArgAbsent(Bound[1]);
+  if HasAttribute then AttrPath := GingerToDisplayString(Bound[1]);
   if (Value.Kind <> gvList) or (Length(Value.ListVal) = 0) then
     Exit(GingerUndefined);
   CaseSensitive := GingerIsTruthy(Bound[0]);
   Best := Value.ListVal[0];
+  BestKey := KeyOf(Best);
   for I := 1 to High(Value.ListVal) do
   begin
-    Cmp := GingerCompareForSort(Value.ListVal[I], Best, CaseSensitive);
+    ItemKey := KeyOf(Value.ListVal[I]);
+    Cmp := GingerCompareForSort(ItemKey, BestKey, CaseSensitive);
     if (WantMax and (Cmp > 0)) or ((not WantMax) and (Cmp < 0)) then
+    begin
       Best := Value.ListVal[I];
+      BestKey := ItemKey;
+    end;
   end;
   Result := Best;
 end;
@@ -1249,17 +1409,19 @@ function FilterUnique(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
   Bound: TGingerValueArray;
-  CaseSensitive: Boolean;
+  CaseSensitive, HasAttribute: Boolean;
+  AttrPath: string;
   OutItems: TGingerValueArray;
   SeenKeys: array of string;
   I, J, OutN: Integer;
+  Key: TGingerValue;
   KeyStr: string;
   Found: Boolean;
 begin
   Bound := GingerBindFilterArgs('unique', Args, KwNames, KwValues,
     ['case_sensitive', 'attribute'], [GingerBool(False), GingerUndefined]);
-  if not GingerArgAbsent(Bound[1]) then
-    raise EGingerEvalError.Create('Ginger: "unique" with an "attribute" argument is not yet supported');
+  HasAttribute := not GingerArgAbsent(Bound[1]);
+  if HasAttribute then AttrPath := GingerToDisplayString(Bound[1]);
   if Value.Kind <> gvList then
     raise EGingerEvalError.Create('Ginger: "unique" requires a list');
   CaseSensitive := GingerIsTruthy(Bound[0]);
@@ -1269,10 +1431,14 @@ begin
   OutN := 0;
   for I := 0 to High(Value.ListVal) do
   begin
-    if (Value.ListVal[I].Kind = gvString) and not CaseSensitive then
-      KeyStr := 's:' + Utf8LowerCase(Value.ListVal[I].StrVal)
+    if HasAttribute then
+      Key := GingerApplyAttrPath(Value.ListVal[I], AttrPath, False, GingerUndefined)
     else
-      KeyStr := GingerToReprString(Value.ListVal[I]);
+      Key := Value.ListVal[I];
+    if (Key.Kind = gvString) and not CaseSensitive then
+      KeyStr := 's:' + Utf8LowerCase(Key.StrVal)
+    else
+      KeyStr := GingerToReprString(Key);
     Found := False;
     for J := 0 to High(SeenKeys) do
       if SeenKeys[J] = KeyStr then
@@ -1300,39 +1466,72 @@ end;
 // case-insensitive keys gives "['b','B','A','a']", grouping by key with
 // each group's own original order preserved -- not a plain reverse of
 // the ascending-sorted list).
+// "attribute" also accepts upstream's comma-separated multi-attribute
+// shortcut ("age,name" -- sorts by age, ties broken by name, both same
+// Reverse/CaseSensitive direction), ground-truthed against
+// make_multi_attrgetter: each comma segment is its own dotted path,
+// compared lexicographically left to right (GingerCompareForSortMulti).
 function FilterSort(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
   Bound: TGingerValueArray;
-  Reverse, CaseSensitive, ShouldShift: Boolean;
+  Reverse, CaseSensitive, HasAttribute, ShouldShift: Boolean;
+  AttrPaths: TGingerCharArray;
   Arr: TGingerValueArray;
+  Keys: array of TGingerValueArray;
   I, J: Integer;
   Key: TGingerValue;
+  KeyArr: TGingerValueArray;
   Cmp: Integer;
+
+  function KeyOf(const Item: TGingerValue): TGingerValueArray;
+  var
+    R: TGingerValueArray;
+    N: Integer;
+  begin
+    if HasAttribute then
+    begin
+      SetLength(R, Length(AttrPaths));
+      for N := 0 to High(AttrPaths) do
+        R[N] := GingerApplyAttrPath(Item, AttrPaths[N], False, GingerUndefined);
+    end
+    else
+    begin
+      SetLength(R, 1);
+      R[0] := Item;
+    end;
+    Result := R;
+  end;
+
 begin
   Bound := GingerBindFilterArgs('sort', Args, KwNames, KwValues,
     ['reverse', 'case_sensitive', 'attribute'],
     [GingerBool(False), GingerBool(False), GingerUndefined]);
-  if not GingerArgAbsent(Bound[2]) then
-    raise EGingerEvalError.Create('Ginger: "sort" with an "attribute" argument is not yet supported');
+  HasAttribute := not GingerArgAbsent(Bound[2]);
+  if HasAttribute then AttrPaths := GingerSplitOnChar(GingerToDisplayString(Bound[2]), ',');
   if Value.Kind <> gvList then
     raise EGingerEvalError.Create('Ginger: "sort" requires a list');
   Reverse := GingerIsTruthy(Bound[0]);
   CaseSensitive := GingerIsTruthy(Bound[1]);
   Arr := Copy(Value.ListVal, 0, Length(Value.ListVal));
+  SetLength(Keys, Length(Arr));
+  for I := 0 to High(Arr) do Keys[I] := KeyOf(Arr[I]);
   for J := 1 to High(Arr) do
   begin
     Key := Arr[J];
+    KeyArr := Keys[J];
     I := J - 1;
     while I >= 0 do
     begin
-      Cmp := GingerCompareForSort(Key, Arr[I], CaseSensitive);
+      Cmp := GingerCompareForSortMulti(KeyArr, Keys[I], CaseSensitive);
       if Reverse then ShouldShift := Cmp > 0 else ShouldShift := Cmp < 0;
       if not ShouldShift then Break;
       Arr[I + 1] := Arr[I];
+      Keys[I + 1] := Keys[I];
       Dec(I);
     end;
     Arr[I + 1] := Key;
+    Keys[I + 1] := KeyArr;
   end;
   Result := GingerList(Arr);
 end;
@@ -1525,6 +1724,226 @@ begin
   if (Value.Kind <> gvList) or (Length(Value.ListVal) = 0) then
     Exit(GingerUndefined);
   Result := Value.ListVal[Random(Length(Value.ListVal))];
+end;
+
+// "foo|attr('bar')" -- single-level, attribute-only lookup (GingerAttrOnlyLookup
+// above), never a dotted path and never falling back to a list/string's
+// numeric-index item lookup -- matches do_attr/environment.getattr exactly.
+function FilterAttr(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+begin
+  Bound := GingerBindFilterArgs('attr', Args, KwNames, KwValues, ['name'], [GingerUndefined]);
+  if GingerArgAbsent(Bound[0]) then
+    raise EGingerEvalError.Create('Ginger: "attr" requires a name argument');
+  Result := GingerAttrOnlyLookup(Value, GingerToDisplayString(Bound[0]));
+end;
+
+// Group C only implements map's "attribute=" mode (prepare_map's other
+// branch) -- upstream's "pass a filter name" mode ("|map('lower')") is
+// deliberately deferred to group D alongside select/reject, which need the
+// same by-name filter dispatch. Ground-truthed: prepare_map picks the
+// attribute-mode branch only when NO positional args were given at all
+// (even if "attribute" was also passed by keyword, any positional arg
+// routes to filter-name mode instead) -- an empty "Args" is the same
+// discriminator Ginger uses here.
+function FilterMap(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  HasDefault: Boolean;
+  AttrPath: string;
+  OutItems, Empty: TGingerValueArray;
+  I: Integer;
+begin
+  if Length(Args) > 0 then
+    raise EGingerEvalError.Create('Ginger: "map" with a filter-name argument is not yet supported');
+  Bound := GingerBindFilterArgs('map', Args, KwNames, KwValues,
+    ['attribute', 'default'], [GingerUndefined, GingerNone]);
+  if GingerArgAbsent(Bound[0]) then
+    raise EGingerEvalError.Create('Ginger: "map" requires a filter name or an "attribute" argument');
+  AttrPath := GingerToDisplayString(Bound[0]);
+  HasDefault := Bound[1].Kind <> gvNone;
+  if (Value.Kind <> gvList) or (Length(Value.ListVal) = 0) then
+  begin
+    SetLength(Empty, 0);
+    Exit(GingerList(Empty));
+  end;
+  SetLength(OutItems, Length(Value.ListVal));
+  for I := 0 to High(Value.ListVal) do
+    OutItems[I] := GingerApplyAttrPath(Value.ListVal[I], AttrPath, HasDefault, Bound[1]);
+  Result := GingerList(OutItems);
+end;
+
+// Shared by selectattr/rejectattr: args[0] is the (dotted) attribute path,
+// args[1] (optional) a registered test name, args[2..] that test's own
+// positional args -- exact shape of prepare_select_or_reject's lookup_attr
+// branch. No test given means "truthy", matching upstream's `func = bool`
+// fallback. Ground-truthed: an Undefined/falsy "value" yields an empty
+// list rather than raising ("if value:" guards upstream's whole generator),
+// but a truthy non-list still raises -- Ginger has no general iteration
+// protocol to fall back to the way Python would.
+function SelectOrRejectAttr(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  WantReject: Boolean; const FilterName: string): TGingerValue;
+var
+  AttrPath, TestName: string;
+  TestArgs: TGingerValueArray;
+  TF: TGingerTestFunc;
+  HasTest: Boolean;
+  OutItems, Empty: TGingerValueArray;
+  OutN, I: Integer;
+  AttrVal: TGingerValue;
+  Passed: Boolean;
+begin
+  if Length(KwNames) > 0 then
+    raise EGingerEvalError.CreateFmt('Ginger: "%s" does not support keyword arguments', [FilterName]);
+  if Length(Args) = 0 then
+    raise EGingerEvalError.CreateFmt('Ginger: "%s" requires an attribute name', [FilterName]);
+  AttrPath := GingerToDisplayString(Args[0]);
+  HasTest := Length(Args) > 1;
+  TestArgs := nil;
+  if HasTest then
+  begin
+    TestName := GingerToDisplayString(Args[1]);
+    if not GingerLookupTest(TestName, TF) then
+      raise EGingerEvalError.CreateFmt('Ginger: no test named "%s"', [TestName]);
+    TestArgs := Copy(Args, 2, Length(Args) - 2);
+  end;
+  if Value.Kind = gvUndefined then
+  begin
+    SetLength(Empty, 0);
+    Exit(GingerList(Empty));
+  end;
+  if Value.Kind <> gvList then
+    raise EGingerEvalError.CreateFmt('Ginger: "%s" requires a list', [FilterName]);
+  SetLength(OutItems, Length(Value.ListVal));
+  OutN := 0;
+  for I := 0 to High(Value.ListVal) do
+  begin
+    AttrVal := GingerApplyAttrPath(Value.ListVal[I], AttrPath, False, GingerUndefined);
+    if HasTest then Passed := TF(AttrVal, TestArgs)
+    else Passed := GingerIsTruthy(AttrVal);
+    if WantReject then Passed := not Passed;
+    if Passed then
+    begin
+      OutItems[OutN] := Value.ListVal[I];
+      Inc(OutN);
+    end;
+  end;
+  SetLength(OutItems, OutN);
+  Result := GingerList(OutItems);
+end;
+
+function FilterSelectAttr(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := SelectOrRejectAttr(Value, Args, KwNames, KwValues, False, 'selectattr');
+end;
+
+function FilterRejectAttr(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := SelectOrRejectAttr(Value, Args, KwNames, KwValues, True, 'rejectattr');
+end;
+
+// Ground-truthed against sync_do_groupby: sorts by the attribute (case-
+// insensitive by default, same ignore_case postprocessing as sort/min/max/
+// unique), then collapses consecutive equal-key runs into (grouper, list)
+// pairs -- same 2-element-GingerList pair shape as dictsort/.items()
+// (Ginger has no tuple kind). Case-insensitive mode reports each group's
+// REAL (non-lowercased) key from its first member, not the lowercased sort
+// key -- ground-truthed: cities ["CA","NY","ca"] group under one key
+// spelled "CA" (the first occurrence's own case), not "ca".
+function FilterGroupBy(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  AttrPath: string;
+  HasDefault, CaseSensitive: Boolean;
+  Default: TGingerValue;
+  Arr, SortKeys: TGingerValueArray;
+  I, J, GroupStart: Integer;
+  Cmp: Integer;
+  ElemJ, KeyJ: TGingerValue;
+  Pairs: TGingerValueArray;
+  PairN: Integer;
+  GroupItems: TGingerValueArray;
+  Pair: TGingerValueArray;
+  Grouper: TGingerValue;
+
+  function SortKeyOf(const Item: TGingerValue): TGingerValue;
+  var
+    V: TGingerValue;
+  begin
+    V := GingerApplyAttrPath(Item, AttrPath, HasDefault, Default);
+    if (not CaseSensitive) and (V.Kind = gvString) then V := GingerStr(Utf8LowerCase(V.StrVal));
+    Result := V;
+  end;
+
+begin
+  Bound := GingerBindFilterArgs('groupby', Args, KwNames, KwValues,
+    ['attribute', 'default', 'case_sensitive'],
+    [GingerUndefined, GingerNone, GingerBool(False)]);
+  if GingerArgAbsent(Bound[0]) then
+    raise EGingerEvalError.Create('Ginger: "groupby" requires an attribute argument');
+  AttrPath := GingerToDisplayString(Bound[0]);
+  Default := Bound[1];
+  HasDefault := Default.Kind <> gvNone;
+  CaseSensitive := GingerIsTruthy(Bound[2]);
+  if Value.Kind <> gvList then
+    raise EGingerEvalError.Create('Ginger: "groupby" requires a list');
+
+  Arr := Copy(Value.ListVal, 0, Length(Value.ListVal));
+  SetLength(SortKeys, Length(Arr));
+  for I := 0 to High(Arr) do SortKeys[I] := SortKeyOf(Arr[I]);
+
+  // Stable ascending insertion sort, same strict-shift shape as FilterSort
+  // (Reverse always False here -- groupby always sorts ascending before
+  // collapsing runs); SortKeys already case-folded above, so the
+  // comparator itself always runs case-sensitively.
+  for J := 1 to High(Arr) do
+  begin
+    ElemJ := Arr[J];
+    KeyJ := SortKeys[J];
+    I := J - 1;
+    while I >= 0 do
+    begin
+      Cmp := GingerCompareForSort(KeyJ, SortKeys[I], True);
+      if Cmp >= 0 then Break;
+      Arr[I + 1] := Arr[I];
+      SortKeys[I + 1] := SortKeys[I];
+      Dec(I);
+    end;
+    Arr[I + 1] := ElemJ;
+    SortKeys[I + 1] := KeyJ;
+  end;
+
+  SetLength(Pairs, 0);
+  PairN := 0;
+  GroupStart := 0;
+  I := 0;
+  while I <= High(Arr) do
+  begin
+    if (I = High(Arr)) or (GingerCompareForSort(SortKeys[I + 1], SortKeys[GroupStart], True) <> 0) then
+    begin
+      GroupItems := Copy(Arr, GroupStart, I - GroupStart + 1);
+      if CaseSensitive then
+        Grouper := SortKeys[GroupStart]
+      else
+        Grouper := GingerApplyAttrPath(Arr[GroupStart], AttrPath, HasDefault, Default);
+      SetLength(Pair, 2);
+      Pair[0] := Grouper;
+      Pair[1] := GingerList(GroupItems);
+      SetLength(Pairs, PairN + 1);
+      Pairs[PairN] := GingerList(Pair);
+      Inc(PairN);
+      GroupStart := I + 1;
+    end;
+    Inc(I);
+  end;
+  Result := GingerList(Pairs);
 end;
 
 { Builtin tests }
@@ -1829,6 +2248,11 @@ begin
   GingerRegisterFilter('batch', @FilterBatch);
   GingerRegisterFilter('slice', @FilterSlice);
   GingerRegisterFilter('random', @FilterRandom);
+  GingerRegisterFilter('attr', @FilterAttr);
+  GingerRegisterFilter('map', @FilterMap);
+  GingerRegisterFilter('selectattr', @FilterSelectAttr);
+  GingerRegisterFilter('rejectattr', @FilterRejectAttr);
+  GingerRegisterFilter('groupby', @FilterGroupBy);
 
   GingerRegisterTest('defined', @TestDefined);
   GingerRegisterTest('undefined', @TestUndefined);

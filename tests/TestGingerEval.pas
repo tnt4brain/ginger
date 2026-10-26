@@ -101,7 +101,7 @@ type
     // ADR-0043: filters-parity group B.
     procedure TestFilterSum;
     procedure TestFilterSumWithStartKeyword;
-    procedure TestFilterSumAttributeNotYetSupportedRaises;
+    procedure TestFilterSumWithAttribute;
     procedure TestFilterMinMax;
     procedure TestFilterMinMaxOnEmptyListIsUndefined;
     procedure TestFilterMinCaseInsensitiveByDefault;
@@ -116,6 +116,21 @@ type
     procedure TestFilterSliceWithAndWithoutFill;
     procedure TestFilterRandomOnEmptyListIsUndefined;
     procedure TestFilterRandomReturnsAnElementOfTheList;
+    // ADR-0044: filters-parity group C.
+    procedure TestFilterAttrOnDictAndNamespace;
+    procedure TestFilterAttrNeverFallsBackToItemLookup;
+    procedure TestFilterMapWithAttribute;
+    procedure TestFilterMapWithAttributeDefault;
+    procedure TestFilterSelectAttrNoTestUsesTruthiness;
+    procedure TestFilterRejectAttrNoTestUsesTruthiness;
+    procedure TestFilterSelectAttrWithNamedTest;
+    procedure TestFilterSelectRejectAttrOnEmptyOrUndefinedIsEmpty;
+    procedure TestFilterGroupByReportsFirstOccurrenceCase;
+    procedure TestFilterSortWithAttribute;
+    procedure TestFilterSortWithMultiAttributeBreaksTies;
+    procedure TestFilterMinMaxWithAttribute;
+    procedure TestFilterUniqueWithAttribute;
+    procedure TestFilterSumWithAttributeUndefinedMemberRaises;
   end;
 
 implementation
@@ -835,10 +850,16 @@ begin
   AssertEquals('16', EvalStr('[1, 2, 3]|sum(start=10)'));
 end;
 
-procedure TTestGingerEval.TestFilterSumAttributeNotYetSupportedRaises;
+procedure TTestGingerEval.TestFilterSumWithAttribute;
+begin
+  AssertEquals('80', EvalStr(
+    '[{"name":"Bob","age":30},{"name":"Ann","age":25},{"name":"Cid","age":25}]|sum(attribute="age")'));
+end;
+
+procedure TTestGingerEval.TestFilterSumWithAttributeUndefinedMemberRaises;
 begin
   try
-    EvalStr('[1, 2, 3]|sum(attribute="x")');
+    EvalStr('[{"x":1},{}]|sum(attribute="x")');
     Fail('expected EGingerEvalError');
   except
     on E: EGingerEvalError do ;
@@ -929,6 +950,104 @@ var
 begin
   V := Eval('[1, 2, 3]|random');
   AssertTrue((V.Kind = gvInt) and (V.IntVal >= 1) and (V.IntVal <= 3));
+end;
+
+procedure TTestGingerEval.TestFilterAttrOnDictAndNamespace;
+begin
+  AssertEquals('1', EvalStr('{"a": 1, "b": 2}|attr("a")'));
+  AssertEquals('', EvalStr('{"a": 1}|attr("zz")'));
+end;
+
+// Ground-truthed: "attr" is attribute-only, unlike a dotted make_attrgetter
+// path -- "[1,2]|attr('0')" renders empty (Undefined), it never indexes
+// the list the way "[1,2]|map(attribute='0')" would.
+procedure TTestGingerEval.TestFilterAttrNeverFallsBackToItemLookup;
+begin
+  AssertEquals('', EvalStr('[1, 2]|attr("0")'));
+end;
+
+procedure TTestGingerEval.TestFilterMapWithAttribute;
+begin
+  AssertEquals('Bob,Ann,Cid', EvalStr(
+    '[{"name":"Bob"},{"name":"Ann"},{"name":"Cid"}]|map(attribute="name")|join(",")'));
+  AssertEquals('[5]', EvalStr('[{"a": {"b": 5}}]|map(attribute="a.b")|list'));
+end;
+
+procedure TTestGingerEval.TestFilterMapWithAttributeDefault;
+begin
+  AssertEquals('[1, 0, 3]', EvalStr('[{"x":1}, {}, {"x":3}]|map(attribute="x", default=0)|list'));
+end;
+
+procedure TTestGingerEval.TestFilterSelectAttrNoTestUsesTruthiness;
+begin
+  AssertEquals('Bob,Cid', EvalStr(
+    '[{"name":"Bob","active":true},{"name":"Ann","active":false},{"name":"Cid","active":true}]' +
+    '|selectattr("active")|map(attribute="name")|join(",")'));
+end;
+
+procedure TTestGingerEval.TestFilterRejectAttrNoTestUsesTruthiness;
+begin
+  AssertEquals('Ann', EvalStr(
+    '[{"name":"Bob","active":true},{"name":"Ann","active":false},{"name":"Cid","active":true}]' +
+    '|rejectattr("active")|map(attribute="name")|join(",")'));
+end;
+
+procedure TTestGingerEval.TestFilterSelectAttrWithNamedTest;
+begin
+  AssertEquals('Ann,Cid', EvalStr(
+    '[{"name":"Bob","age":30},{"name":"Ann","age":25},{"name":"Cid","age":25}]' +
+    '|selectattr("age", "equalto", 25)|map(attribute="name")|join(",")'));
+end;
+
+procedure TTestGingerEval.TestFilterSelectRejectAttrOnEmptyOrUndefinedIsEmpty;
+begin
+  AssertEquals('[]', EvalStr('[]|selectattr("x")|list'));
+  AssertEquals('[]', EvalStr('(undefined)|selectattr("x")|list'));
+end;
+
+// Ground-truthed: case-insensitive groupby still reports each group's
+// grouper using the FIRST member's own (real, non-lowercased) spelling --
+// cities ["NY","ca","CA"] group "ca"/"CA" together under the key "ca",
+// not "CA" or a lowercased "ca" sentinel -- and the case-insensitively-
+// equal group sorts before "NY". Each group pair is a 2-element list
+// ([grouper, items]), same convention as dictsort's/.items()'s pairs, so
+// "map(attribute=\"0\")" reads the grouper back out of every pair.
+procedure TTestGingerEval.TestFilterGroupByReportsFirstOccurrenceCase;
+const
+  Users = '[{"name":"Bob","city":"NY"},{"name":"Ann","city":"ca"},{"name":"Cid","city":"CA"}]';
+begin
+  AssertEquals('[''ca'', ''NY'']', EvalStr('(' + Users + '|groupby("city"))|map(attribute="0")|list'));
+  AssertEquals('Ann,Cid', EvalStr(
+    '(' + Users + '|groupby("city"))[0][1]|map(attribute="name")|join(",")'));
+end;
+
+procedure TTestGingerEval.TestFilterSortWithAttribute;
+begin
+  AssertEquals('Cid,Ann,Bob', EvalStr(
+    '[{"name":"Cid","age":25},{"name":"Ann","age":25},{"name":"Bob","age":30}]' +
+    '|sort(attribute="age")|map(attribute="name")|join(",")'));
+end;
+
+procedure TTestGingerEval.TestFilterSortWithMultiAttributeBreaksTies;
+begin
+  AssertEquals('Ann,Cid,Bob', EvalStr(
+    '[{"name":"Cid","age":25},{"name":"Ann","age":25},{"name":"Bob","age":30}]' +
+    '|sort(attribute="age,name")|map(attribute="name")|join(",")'));
+end;
+
+procedure TTestGingerEval.TestFilterMinMaxWithAttribute;
+begin
+  AssertEquals('Ann', EvalStr(
+    '([{"name":"Bob","age":30},{"name":"Ann","age":25}]|min(attribute="age"))["name"]'));
+  AssertEquals('Bob', EvalStr(
+    '([{"name":"Bob","age":30},{"name":"Ann","age":25}]|max(attribute="age"))["name"]'));
+end;
+
+procedure TTestGingerEval.TestFilterUniqueWithAttribute;
+begin
+  AssertEquals('Bob,Ann', EvalStr(
+    '[{"name":"Bob","age":30},{"name":"Ann","age":25},{"name":"Cid","age":25}]' +
+    '|unique(attribute="age")|map(attribute="name")|join(",")'));
 end;
 
 initialization

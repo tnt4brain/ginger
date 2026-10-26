@@ -305,17 +305,16 @@ pass.
   and reachable via `GingerLookupTest` today, but have no filter that
   calls them yet.
 - **Real, pre-existing tag-lexer/parser gap found while porting
-  `test_in` verbatim, NOT fixed here**: upstream parses a dict literal
-  immediately followed by the output tag's closing `}}` with no space
-  (`{{ "foo" is in {"foo": 1}}}`) just fine. The identical text raises
-  `EGingerParseError` ("expected \",\" but found \"\"") in Ginger --
-  and critically, that parse error itself leaks: the heap-block count
-  that stays at the project's standing 0-unfreed invariant for every
-  other parse-error test in the suite does not for this one, meaning
-  some of the AST nodes, tokens, or strings allocated while parsing the
-  nested dict literal are never freed once the exception propagates out
-  of it. Both are real bugs, out of this ADR's scope (lexer/parser, not
-  test-registry), logged here rather than fixed blind -- addressed
-  separately in ADR-0041. `TestUpstreamInTest` above uses a
-  one-space-added, non-verbatim form to keep exercising the actual
-  `is in` dict-membership semantics without hitting either bug.
+  `test_in` verbatim, NOT fixed here, FIXED in ADR-0041**: upstream
+  parses a dict literal immediately followed by the output tag's
+  closing `}}` with no space (`{{ "foo" is in {"foo": 1}}}`) just fine.
+  The identical text raised `EGingerParseError` ("expected \",\" but
+  found \"\"") in Ginger -- and critically, that parse error itself
+  leaked: the heap-block count that stays at the project's standing
+  0-unfreed invariant for every other parse-error test in the suite did
+  not for this one. Both were real bugs, out of this ADR's scope
+  (lexer/parser, not test-registry), logged here rather than fixed
+  blind -- fixed separately in ADR-0041 (a brace-depth-aware tag closer
+  search in `GingerLexer.pas`, plus freeing partially-built AST nodes
+  on the parser's own exception paths). `TestUpstreamInTest` above now
+  uses the true verbatim (no-space) upstream text.

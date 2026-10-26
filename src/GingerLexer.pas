@@ -8,6 +8,8 @@ uses
   SysUtils, Classes;
 
 type
+  EGingerTagLexError = class(Exception);
+
   TGingerTokenKind = (
     tkText,       // literal template text, emitted as-is
     tkOutput,     // raw contents of {{ ... }}
@@ -145,9 +147,47 @@ var
       (Copy(Source, P, Length(Needle)) = Needle);
   end;
 
-  function FindCloser(FromPos: Integer; const Closer: string): Integer;
+  // BraceAware tracks ( [ { nesting (and skips over string-literal
+  // contents, honoring backslash escapes) so that a Closer occurring
+  // inside a nested dict/list/call/tuple literal -- e.g. the "}}" of
+  // "{{ x is in {\"a\": 1}}}" being one character away from the dict
+  // literal's own closing "}" -- is never mistaken for the tag's real
+  // closing delimiter. Comment tags ({# #}) pass BraceAware=False and
+  // keep the old plain-substring search, since their contents are raw
+  // text, never parsed as an expression.
+  function FindCloser(FromPos: Integer; const Closer: string;
+    BraceAware: Boolean): Integer;
+  var
+    P, Depth: Integer;
+    QuoteChar: Char;
   begin
-    Result := Pos(Closer, Source, FromPos);
+    if not BraceAware then
+      Exit(Pos(Closer, Source, FromPos));
+    P := FromPos;
+    Depth := 0;
+    QuoteChar := #0;
+    while P <= Len do
+    begin
+      if QuoteChar <> #0 then
+      begin
+        if Source[P] = '\' then
+          Inc(P)
+        else if Source[P] = QuoteChar then
+          QuoteChar := #0;
+      end
+      else
+      begin
+        if (Depth = 0) and MatchesAt(P, Closer) then
+          Exit(P);
+        case Source[P] of
+          '''', '"': QuoteChar := Source[P];
+          '(', '[', '{': Inc(Depth);
+          ')', ']', '}': if Depth > 0 then Dec(Depth);
+        end;
+      end;
+      Inc(P);
+    end;
+    Result := 0;
   end;
 
   // ADR-0037 TrimBlocks: CurPos sits right after a "%}"/"#}" closer.
@@ -207,7 +247,7 @@ var
   // an operand after "+", not a closing delimiter, so the close side
   // never even looks for it there).
   function ParseTag(const OpenDelim, CloseDelim: string;
-    RecognizePlusBefore, RecognizePlusAfter: Boolean;
+    RecognizePlusBefore, RecognizePlusAfter, BraceAware: Boolean;
     out StripBefore, StripAfter, PlusBefore, PlusAfter: Boolean;
     out ContentStart, ContentEnd, AfterCloser: Integer): Boolean;
   var
@@ -217,7 +257,7 @@ var
     StripBefore := MatchesAt(ContentStart, '-');
     PlusBefore := RecognizePlusBefore and not StripBefore and MatchesAt(ContentStart, '+');
     if StripBefore or PlusBefore then Inc(ContentStart);
-    FoundPos := FindCloser(ContentStart, CloseDelim);
+    FoundPos := FindCloser(ContentStart, CloseDelim, BraceAware);
     if FoundPos = 0 then Exit(False);
     StripAfter := (FoundPos > ContentStart) and (Source[FoundPos - 1] = '-');
     PlusAfter := RecognizePlusAfter and not StripAfter and
@@ -246,9 +286,9 @@ begin
   begin
     if MatchesAt(CurPos, '{{') then
     begin
-      if not ParseTag('{{', '}}', True, False, StripBefore, StripAfter, PlusBefore, PlusAfter,
+      if not ParseTag('{{', '}}', True, False, True, StripBefore, StripAfter, PlusBefore, PlusAfter,
         ContentStart, ContentEnd, AfterCloser) then
-        raise Exception.CreateFmt('Ginger: unterminated "{{" at line %d', [Line]);
+        raise EGingerTagLexError.CreateFmt('Ginger: unterminated "{{" at line %d', [Line]);
       FlushText(CurPos, StripBefore);
       Inner := Copy(Source, ContentStart, ContentEnd - ContentStart);
       Emit(tkOutput, Trim(Inner));
@@ -259,9 +299,9 @@ begin
     end
     else if MatchesAt(CurPos, '{%') then
     begin
-      if not ParseTag('{%', '%}', True, True, StripBefore, StripAfter, PlusBefore, PlusAfter,
+      if not ParseTag('{%', '%}', True, True, True, StripBefore, StripAfter, PlusBefore, PlusAfter,
         ContentStart, ContentEnd, AfterCloser) then
-        raise Exception.CreateFmt('Ginger: unterminated "{%%" at line %d', [Line]);
+        raise EGingerTagLexError.CreateFmt('Ginger: unterminated "{%%" at line %d', [Line]);
       if (not StripBefore) and LstripBlocks and not PlusBefore and
         FindLstripBlocksSpan(WsFrom) then
         FlushText(WsFrom, False)
@@ -279,9 +319,9 @@ begin
     end
     else if MatchesAt(CurPos, '{#') then
     begin
-      if not ParseTag('{#', '#}', True, True, StripBefore, StripAfter, PlusBefore, PlusAfter,
+      if not ParseTag('{#', '#}', True, True, False, StripBefore, StripAfter, PlusBefore, PlusAfter,
         ContentStart, ContentEnd, AfterCloser) then
-        raise Exception.CreateFmt('Ginger: unterminated "{#" at line %d', [Line]);
+        raise EGingerTagLexError.CreateFmt('Ginger: unterminated "{#" at line %d', [Line]);
       if (not StripBefore) and LstripBlocks and not PlusBefore and
         FindLstripBlocksSpan(WsFrom) then
         FlushText(WsFrom, False)

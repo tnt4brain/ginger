@@ -53,6 +53,19 @@ function GingerParseIterableTokens(const Tokens: TGingerExprTokenArray;
 
 implementation
 
+// ADR-0041: frees each already-parsed node in Nodes and clears the array.
+// Used on the exception path of list/dict/tuple literal parsing, where a
+// later malformed item (a missing comma/colon, an unterminated nested
+// literal) must not leave the already-built earlier items orphaned.
+procedure FreeNodeArray(var Nodes: TGingerNodeArray);
+var
+  I: Integer;
+begin
+  for I := 0 to High(Nodes) do
+    Nodes[I].Free;
+  Nodes := nil;
+end;
+
 type
   TParser = class
   private
@@ -166,7 +179,10 @@ function TParser.ParseTop: TGingerNode;
 begin
   Result := ParseTupleOrExpr(False, True);
   if Cur.Kind <> etkEOF then
+  begin
+    Result.Free;
     Fail('unexpected trailing token "' + Cur.Text + '"');
+  end;
 end;
 
 function TParser.ParseTupleOrExpr(ExplicitParens, TopLevel: Boolean;
@@ -195,16 +211,24 @@ var
 begin
   Args := [];
   IsTuple := False;
-  while True do
-  begin
-    if Length(Args) > 0 then ExpectOp(',');
-    if AtTupleEnd then Break;
-    SetLength(Args, Length(Args) + 1);
-    Args[High(Args)] := ParseExpression(WithCondExpr);
-    if CurIsOp(',') then
-      IsTuple := True
-    else
-      Break;
+  try
+    while True do
+    begin
+      if Length(Args) > 0 then ExpectOp(',');
+      if AtTupleEnd then Break;
+      SetLength(Args, Length(Args) + 1);
+      Args[High(Args)] := ParseExpression(WithCondExpr);
+      if CurIsOp(',') then
+        IsTuple := True
+      else
+        Break;
+    end;
+  except
+    // Only the IsTuple=True path (below) hands Args off to a TGingerTuple;
+    // a mid-parse exception here never reaches that hand-off, so the
+    // already-parsed items must be freed on this path or they orphan.
+    FreeNodeArray(Args);
+    raise;
   end;
 
   if not IsTuple then
@@ -230,14 +254,27 @@ begin
   begin
     Advance;
     ThenExpr := Result;
-    TestExpr := ParseOr;
-    if CurIsName('else') then
-    begin
-      Advance;
-      ElseExpr := ParseExpression(); // same note as ParseNot: parens required to recurse
-    end
-    else
-      ElseExpr := nil;
+    TestExpr := nil;
+    ElseExpr := nil;
+    // ThenExpr (the old Result) and, once parsed, TestExpr are held
+    // locally, not yet wrapped into Node, until the end of this
+    // iteration -- a malformed "if"/"else" clause raising from either
+    // ParseOr/ParseExpression call below must free whatever was
+    // already parsed, or it orphans. Nil-initialized above so freeing
+    // an unparsed one is always safe.
+    try
+      TestExpr := ParseOr;
+      if CurIsName('else') then
+      begin
+        Advance;
+        ElseExpr := ParseExpression(); // same note as ParseNot: parens required to recurse
+      end;
+    except
+      ThenExpr.Free;
+      TestExpr.Free;
+      ElseExpr.Free;
+      raise;
+    end;
     Node := TGingerCondExpr.Create;
     Node.Test := TestExpr;
     Node.ThenExpr := ThenExpr;
@@ -257,7 +294,14 @@ begin
     B := TGingerBinary.Create;
     B.Op := 'or';
     B.Left := Result;
-    B.Right := ParseAnd;
+    // B already owns the old Result (B.Left) -- free it (cascading to
+    // free Left) before re-raising if the right operand fails to parse.
+    try
+      B.Right := ParseAnd;
+    except
+      B.Free;
+      raise;
+    end;
     Result := B;
   end;
 end;
@@ -273,7 +317,12 @@ begin
     B := TGingerBinary.Create;
     B.Op := 'and';
     B.Left := Result;
-    B.Right := ParseNot;
+    try
+      B.Right := ParseNot;
+    except
+      B.Free;
+      raise;
+    end;
     Result := B;
   end;
 end;
@@ -289,7 +338,12 @@ begin
     U.Op := 'not';
     // Bare "ParseNot" here (no parens) would read this function's own
     // Result variable instead of recursing - needs the parens to call it.
-    U.Operand := ParseNot();
+    try
+      U.Operand := ParseNot();
+    except
+      U.Free;
+      raise;
+    end;
     Result := U;
   end
   else
@@ -307,43 +361,52 @@ begin
   Left := ParseMath1;
   Ops := [];
   Comparators := [];
-  while True do
-  begin
-    OpName := '';
-    if CurIsOp('==') then OpName := 'eq'
-    else if CurIsOp('!=') then OpName := 'ne'
-    else if CurIsOp('<=') then OpName := 'lte'
-    else if CurIsOp('>=') then OpName := 'gte'
-    else if CurIsOp('<') then OpName := 'lt'
-    else if CurIsOp('>') then OpName := 'gt';
+  // Left and each already-parsed Comparator are held locally, not
+  // wrapped into Cmp, until the loop ends -- a malformed trailing
+  // comparator must free both or they orphan.
+  try
+    while True do
+    begin
+      OpName := '';
+      if CurIsOp('==') then OpName := 'eq'
+      else if CurIsOp('!=') then OpName := 'ne'
+      else if CurIsOp('<=') then OpName := 'lte'
+      else if CurIsOp('>=') then OpName := 'gte'
+      else if CurIsOp('<') then OpName := 'lt'
+      else if CurIsOp('>') then OpName := 'gt';
 
-    if OpName <> '' then
-    begin
-      Advance;
-      SetLength(Ops, Length(Ops) + 1);
-      Ops[High(Ops)] := OpName;
-      SetLength(Comparators, Length(Comparators) + 1);
-      Comparators[High(Comparators)] := ParseMath1;
-    end
-    else if CurIsName('in') then
-    begin
-      Advance;
-      SetLength(Ops, Length(Ops) + 1);
-      Ops[High(Ops)] := 'in';
-      SetLength(Comparators, Length(Comparators) + 1);
-      Comparators[High(Comparators)] := ParseMath1;
-    end
-    else if CurIsName('not') and (PeekTok(1).Kind = etkName) and (PeekTok(1).Text = 'in') then
-    begin
-      Advance;
-      Advance;
-      SetLength(Ops, Length(Ops) + 1);
-      Ops[High(Ops)] := 'notin';
-      SetLength(Comparators, Length(Comparators) + 1);
-      Comparators[High(Comparators)] := ParseMath1;
-    end
-    else
-      Break;
+      if OpName <> '' then
+      begin
+        Advance;
+        SetLength(Ops, Length(Ops) + 1);
+        Ops[High(Ops)] := OpName;
+        SetLength(Comparators, Length(Comparators) + 1);
+        Comparators[High(Comparators)] := ParseMath1;
+      end
+      else if CurIsName('in') then
+      begin
+        Advance;
+        SetLength(Ops, Length(Ops) + 1);
+        Ops[High(Ops)] := 'in';
+        SetLength(Comparators, Length(Comparators) + 1);
+        Comparators[High(Comparators)] := ParseMath1;
+      end
+      else if CurIsName('not') and (PeekTok(1).Kind = etkName) and (PeekTok(1).Text = 'in') then
+      begin
+        Advance;
+        Advance;
+        SetLength(Ops, Length(Ops) + 1);
+        Ops[High(Ops)] := 'notin';
+        SetLength(Comparators, Length(Comparators) + 1);
+        Comparators[High(Comparators)] := ParseMath1;
+      end
+      else
+        Break;
+    end;
+  except
+    Left.Free;
+    FreeNodeArray(Comparators);
+    raise;
   end;
 
   if Length(Ops) = 0 then
@@ -371,7 +434,12 @@ begin
     B := TGingerBinary.Create;
     B.Op := OpName;
     B.Left := Result;
-    B.Right := ParseConcat;
+    try
+      B.Right := ParseConcat;
+    except
+      B.Free;
+      raise;
+    end;
     Result := B;
   end;
 end;
@@ -387,7 +455,12 @@ begin
     B := TGingerBinary.Create;
     B.Op := 'concat';
     B.Left := Result;
-    B.Right := ParseMath2;
+    try
+      B.Right := ParseMath2;
+    except
+      B.Free;
+      raise;
+    end;
     Result := B;
   end;
 end;
@@ -408,7 +481,12 @@ begin
     B := TGingerBinary.Create;
     B.Op := OpName;
     B.Left := Result;
-    B.Right := ParsePow;
+    try
+      B.Right := ParsePow;
+    except
+      B.Free;
+      raise;
+    end;
     Result := B;
   end;
 end;
@@ -424,7 +502,12 @@ begin
     B := TGingerBinary.Create;
     B.Op := 'pow';
     B.Left := Result;
-    B.Right := ParseUnary(True);
+    try
+      B.Right := ParseUnary(True);
+    except
+      B.Free;
+      raise;
+    end;
     Result := B;
   end;
 end;
@@ -443,7 +526,12 @@ begin
     Advance;
     U := TGingerUnary.Create;
     U.Op := 'neg';
-    U.Operand := ParseUnary(False);
+    try
+      U.Operand := ParseUnary(False);
+    except
+      U.Free;
+      raise;
+    end;
     Node := U;
   end
   else if CurIsOp('+') then
@@ -451,12 +539,20 @@ begin
     Advance;
     U := TGingerUnary.Create;
     U.Op := 'pos';
-    U.Operand := ParseUnary(False);
+    try
+      U.Operand := ParseUnary(False);
+    except
+      U.Free;
+      raise;
+    end;
     Node := U;
   end
   else
     Node := ParsePrimary;
 
+  // ParsePostfix and ParseFilterExpr each own their Node parameter from
+  // entry and free it on their own exception path (see the ownership
+  // convention at ParseFilterExpr) -- no wrap needed here.
   Node := ParsePostfix(Node);
   if WithFilter then
     Node := ParseFilterExpr(Node);
@@ -527,7 +623,12 @@ begin
         begin
           Advance;
           Result := ParseTupleOrExpr(True, False);
-          ExpectOp(')');
+          try
+            ExpectOp(')');
+          except
+            Result.Free;
+            raise;
+          end;
         end
         else if CurIsOp('[') then
           Result := ParseListLiteral
@@ -550,21 +651,39 @@ end;
 function TParser.ParsePostfix(Node: TGingerNode): TGingerNode;
 var
   Call: TGingerCall;
+  Tmp: TGingerNode;
 begin
   Result := Node;
-  while True do
-  begin
-    if CurIsOp('.') or CurIsOp('[') then
-      Result := ParseSubscript(Result)
-    else if CurIsOp('(') then
+  // Ownership convention: Result always holds the one node this function
+  // currently owns. Before handing it to a callee that itself owns (and
+  // frees, on its own exception path) the node it's given -- ParseSubscript
+  // -- drop our reference first (Tmp/nil) so a raise there can't be
+  // double-freed by our own except below. Before a risky call that does
+  // NOT take ownership (ParseCallArgs), re-root Result onto the new
+  // wrapper first so our except frees the whole thing, cascading to the
+  // old Result.
+  try
+    while True do
     begin
-      Call := TGingerCall.Create;
-      Call.Callee := Result;
-      Call.Args := ParseCallArgs;
-      Result := Call;
-    end
-    else
-      Break;
+      if CurIsOp('.') or CurIsOp('[') then
+      begin
+        Tmp := Result;
+        Result := nil;
+        Result := ParseSubscript(Tmp);
+      end
+      else if CurIsOp('(') then
+      begin
+        Call := TGingerCall.Create;
+        Call.Callee := Result;
+        Result := Call;
+        Call.Args := ParseCallArgs;
+      end
+      else
+        Break;
+    end;
+  except
+    Result.Free;
+    raise;
   end;
 end;
 
@@ -579,77 +698,84 @@ var
   HasArg: Boolean;
 begin
   Result := Node;
-  while True do
-  begin
-    if CurIsOp('|') then
+  // Ownership convention (see ParsePostfix): Result always holds the one
+  // node this function currently owns. Each branch re-roots Result onto
+  // the new wrapper node BEFORE any further risky call (ExpectName,
+  // ParseCallArgs, ParsePrimary/ParsePostfix for a bare test argument),
+  // so the single except below -- Result.Free -- always frees exactly
+  // the right thing, cascading to whatever operand is already attached,
+  // with no separate per-branch frees to keep in sync (and no risk of
+  // double-freeing against them).
+  try
+    while True do
     begin
-      Advance;
-      FName := ExpectName;
-      while CurIsOp('.') do
+      if CurIsOp('|') then
       begin
         Advance;
-        FName := FName + '.' + ExpectName;
-      end;
-      Filter := TGingerFilter.Create;
-      Filter.Node := Result;
-      Filter.FilterName := FName;
-      if CurIsOp('(') then
-        Filter.Args := ParseCallArgs;
-      Result := Filter;
-    end
-    else if CurIsName('is') then
-    begin
-      Advance;
-      Negated := False;
-      if CurIsName('not') then
-      begin
-        Advance;
-        Negated := True;
-      end;
-      FName := ExpectName;
-      while CurIsOp('.') do
-      begin
-        Advance;
-        FName := FName + '.' + ExpectName;
-      end;
-      Test := TGingerTest.Create;
-      Test.Node := Result;
-      Test.TestName := FName;
-      Test.Negated := Negated;
-      if CurIsOp('(') then
-        Test.Args := ParseCallArgs
-      else
-      begin
-        HasArg := ((Cur.Kind = etkName) or (Cur.Kind = etkString) or
-                    (Cur.Kind = etkInt) or (Cur.Kind = etkFloat) or
-                    CurIsOp('[') or CurIsOp('{')) and
-                   not (CurIsName('else') or CurIsName('or') or CurIsName('and'));
-        if HasArg then
+        Filter := TGingerFilter.Create;
+        Filter.Node := Result;
+        Result := Filter;
+        FName := ExpectName;
+        while CurIsOp('.') do
         begin
-          if CurIsName('is') then
-          begin
-            // Test already owns the node it wraps (Test.Node = the old
-            // Result); freeing Test cascades to free that before raising,
-            // since nothing else holds a reference to either.
-            Test.Free;
-            Fail('you cannot chain multiple tests with "is"');
-          end;
-          ArgNode := ParsePrimary;
-          ArgNode := ParsePostfix(ArgNode);
-          Test.Args.Positional := [ArgNode];
+          Advance;
+          FName := FName + '.' + ExpectName;
         end;
-      end;
-      Result := Test;
-    end
-    else if CurIsOp('(') then
-    begin
-      Call := TGingerCall.Create;
-      Call.Callee := Result;
-      Call.Args := ParseCallArgs;
-      Result := Call;
-    end
-    else
-      Break;
+        Filter.FilterName := FName;
+        if CurIsOp('(') then
+          Filter.Args := ParseCallArgs;
+      end
+      else if CurIsName('is') then
+      begin
+        Advance;
+        Negated := False;
+        if CurIsName('not') then
+        begin
+          Advance;
+          Negated := True;
+        end;
+        FName := ExpectName;
+        while CurIsOp('.') do
+        begin
+          Advance;
+          FName := FName + '.' + ExpectName;
+        end;
+        Test := TGingerTest.Create;
+        Test.Node := Result;
+        Result := Test;
+        Test.TestName := FName;
+        Test.Negated := Negated;
+        if CurIsOp('(') then
+          Test.Args := ParseCallArgs
+        else
+        begin
+          HasArg := ((Cur.Kind = etkName) or (Cur.Kind = etkString) or
+                      (Cur.Kind = etkInt) or (Cur.Kind = etkFloat) or
+                      CurIsOp('[') or CurIsOp('{')) and
+                     not (CurIsName('else') or CurIsName('or') or CurIsName('and'));
+          if HasArg then
+          begin
+            if CurIsName('is') then
+              Fail('you cannot chain multiple tests with "is"');
+            ArgNode := ParsePrimary;
+            ArgNode := ParsePostfix(ArgNode);
+            Test.Args.Positional := [ArgNode];
+          end;
+        end;
+      end
+      else if CurIsOp('(') then
+      begin
+        Call := TGingerCall.Create;
+        Call.Callee := Result;
+        Result := Call;
+        Call.Args := ParseCallArgs;
+      end
+      else
+        Break;
+    end;
+  except
+    Result.Free;
+    raise;
   end;
 end;
 
@@ -686,6 +812,7 @@ begin
     end
     else
     begin
+      Node.Free;
       Fail('expected a name or number after "."');
       Result := nil;
     end;
@@ -694,14 +821,20 @@ begin
   begin
     Advance;
     Items := [];
-    while not CurIsOp(']') do
-    begin
-      if Length(Items) > 0 then ExpectOp(',');
-      if CurIsOp(']') then Break;
-      SetLength(Items, Length(Items) + 1);
-      Items[High(Items)] := ParseSubscribed;
+    try
+      while not CurIsOp(']') do
+      begin
+        if Length(Items) > 0 then ExpectOp(',');
+        if CurIsOp(']') then Break;
+        SetLength(Items, Length(Items) + 1);
+        Items[High(Items)] := ParseSubscribed;
+      end;
+      ExpectOp(']');
+    except
+      Node.Free;
+      FreeNodeArray(Items);
+      raise;
     end;
-    ExpectOp(']');
     if Length(Items) = 1 then
       Idx := Items[0]
     else
@@ -728,27 +861,34 @@ begin
   Stop := nil;
   Step := nil;
 
-  if CurIsOp(':') then
-    Advance
-  else
-  begin
-    Start := ParseExpression;
-    if not CurIsOp(':') then
+  try
+    if CurIsOp(':') then
+      Advance
+    else
     begin
-      Result := Start;
-      Exit;
+      Start := ParseExpression;
+      if not CurIsOp(':') then
+      begin
+        Result := Start;
+        Exit;
+      end;
+      Advance;
     end;
-    Advance;
-  end;
 
-  if not (CurIsOp(':') or CurIsOp(']') or CurIsOp(',')) then
-    Stop := ParseExpression;
+    if not (CurIsOp(':') or CurIsOp(']') or CurIsOp(',')) then
+      Stop := ParseExpression;
 
-  if CurIsOp(':') then
-  begin
-    Advance;
-    if not (CurIsOp(']') or CurIsOp(',')) then
-      Step := ParseExpression;
+    if CurIsOp(':') then
+    begin
+      Advance;
+      if not (CurIsOp(']') or CurIsOp(',')) then
+        Step := ParseExpression;
+    end;
+  except
+    Start.Free;
+    Stop.Free;
+    Step.Free;
+    raise;
   end;
 
   Slice := TGingerSlice.Create;
@@ -767,36 +907,42 @@ begin
   Result.KwNames := [];
   Result.KwValues := [];
   ExpectOp('(');
-  while not CurIsOp(')') do
-  begin
-    if (Length(Result.Positional) > 0) or (Length(Result.KwNames) > 0) then
-      ExpectOp(',');
-    if CurIsOp(')') then Break;
-
-    if CurIsOp('*') or CurIsOp('**') then
-      Fail('*args/**kwargs in a call are not supported yet');
-
-    if (Cur.Kind = etkName) and (PeekTok(1).Kind = etkOp) and (PeekTok(1).Text = '=') then
+  try
+    while not CurIsOp(')') do
     begin
-      KeyName := Cur.Text;
-      Advance; // name
-      Advance; // '='
-      Value := ParseExpression;
-      SetLength(Result.KwNames, Length(Result.KwNames) + 1);
-      Result.KwNames[High(Result.KwNames)] := KeyName;
-      SetLength(Result.KwValues, Length(Result.KwValues) + 1);
-      Result.KwValues[High(Result.KwValues)] := Value;
-    end
-    else
-    begin
-      if Length(Result.KwNames) > 0 then
-        Fail('a positional argument cannot follow a keyword argument');
-      Value := ParseExpression;
-      SetLength(Result.Positional, Length(Result.Positional) + 1);
-      Result.Positional[High(Result.Positional)] := Value;
+      if (Length(Result.Positional) > 0) or (Length(Result.KwNames) > 0) then
+        ExpectOp(',');
+      if CurIsOp(')') then Break;
+
+      if CurIsOp('*') or CurIsOp('**') then
+        Fail('*args/**kwargs in a call are not supported yet');
+
+      if (Cur.Kind = etkName) and (PeekTok(1).Kind = etkOp) and (PeekTok(1).Text = '=') then
+      begin
+        KeyName := Cur.Text;
+        Advance; // name
+        Advance; // '='
+        Value := ParseExpression;
+        SetLength(Result.KwNames, Length(Result.KwNames) + 1);
+        Result.KwNames[High(Result.KwNames)] := KeyName;
+        SetLength(Result.KwValues, Length(Result.KwValues) + 1);
+        Result.KwValues[High(Result.KwValues)] := Value;
+      end
+      else
+      begin
+        if Length(Result.KwNames) > 0 then
+          Fail('a positional argument cannot follow a keyword argument');
+        Value := ParseExpression;
+        SetLength(Result.Positional, Length(Result.Positional) + 1);
+        Result.Positional[High(Result.Positional)] := Value;
+      end;
     end;
+    ExpectOp(')');
+  except
+    FreeNodeArray(Result.Positional);
+    FreeNodeArray(Result.KwValues);
+    raise;
   end;
-  ExpectOp(')');
 end;
 
 function TParser.ParseListLiteral: TGingerNode;
@@ -806,14 +952,19 @@ var
 begin
   ExpectOp('[');
   Items := [];
-  while not CurIsOp(']') do
-  begin
-    if Length(Items) > 0 then ExpectOp(',');
-    if CurIsOp(']') then Break;
-    SetLength(Items, Length(Items) + 1);
-    Items[High(Items)] := ParseExpression;
+  try
+    while not CurIsOp(']') do
+    begin
+      if Length(Items) > 0 then ExpectOp(',');
+      if CurIsOp(']') then Break;
+      SetLength(Items, Length(Items) + 1);
+      Items[High(Items)] := ParseExpression;
+    end;
+    ExpectOp(']');
+  except
+    FreeNodeArray(Items);
+    raise;
   end;
-  ExpectOp(']');
   List := TGingerList.Create;
   List.Items := Items;
   Result := List;
@@ -827,17 +978,23 @@ begin
   ExpectOp('{');
   Keys := [];
   Values := [];
-  while not CurIsOp('}') do
-  begin
-    if Length(Keys) > 0 then ExpectOp(',');
-    if CurIsOp('}') then Break;
-    SetLength(Keys, Length(Keys) + 1);
-    Keys[High(Keys)] := ParseExpression;
-    ExpectOp(':');
-    SetLength(Values, Length(Values) + 1);
-    Values[High(Values)] := ParseExpression;
+  try
+    while not CurIsOp('}') do
+    begin
+      if Length(Keys) > 0 then ExpectOp(',');
+      if CurIsOp('}') then Break;
+      SetLength(Keys, Length(Keys) + 1);
+      Keys[High(Keys)] := ParseExpression;
+      ExpectOp(':');
+      SetLength(Values, Length(Values) + 1);
+      Values[High(Values)] := ParseExpression;
+    end;
+    ExpectOp('}');
+  except
+    FreeNodeArray(Keys);
+    FreeNodeArray(Values);
+    raise;
   end;
-  ExpectOp('}');
   Dict := TGingerDict.Create;
   Dict.Keys := Keys;
   Dict.Values := Values;

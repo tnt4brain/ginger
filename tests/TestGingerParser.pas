@@ -56,9 +56,18 @@ type
     procedure TestSlice;
     // test_implicit_subscribed_tuple
     procedure TestImplicitSubscriptedTuple;
+    // ADR-0041: every character-prefix of a handful of dense
+    // expressions must either parse cleanly or raise a clean
+    // lex/parse error -- never crash (AV/EInvalidPointer), which is
+    // what a double-free or an orphaned-node leak's evil twin looks
+    // like when memory happens to get reused before the leak shows up.
+    procedure TestEveryPrefixOfDenseExpressionsParsesOrRaisesCleanly;
   end;
 
 implementation
+
+uses
+  GingerExprLexer;
 
 procedure TTestGingerParser.TestOperatorPrecedenceMath;
 var
@@ -430,6 +439,36 @@ begin
   finally
     N.Free;
   end;
+end;
+
+procedure TTestGingerParser.TestEveryPrefixOfDenseExpressionsParsesOrRaisesCleanly;
+const
+  Exprs: array[0..4] of string = (
+    '[1, (2, 3), {"k": [4, 5]}][0]',
+    'f(a, b=c)|g(1, x=2) is h(3) if not y else z',
+    'x.y[1:2]["k"] ~ "s" + 1 * -2 ** 3 // 4 % 5',
+    '"foo" is in {"foo": 1} and a < b <= c or d is not e',
+    // a chained, else-less "if" (ParseExpression's condexpr loop running a
+    // second iteration) truncated at EOF -- a shape none of the above
+    // expressions exercise, where ThenExpr/TestExpr must each be nil'd
+    // fresh every iteration or a failing second ParseOr double-frees.
+    'a if b if c else d');
+var
+  I, N: Integer;
+  Node: TGingerNode;
+begin
+  for I := 0 to High(Exprs) do
+    for N := 1 to Length(Exprs[I]) - 1 do
+    begin
+      try
+        Node := GingerParseExpr(Copy(Exprs[I], 1, N));
+        Node.Free;
+      except
+        on E: EAssertionFailedError do raise;
+        on E: EGingerParseError do ; // expected: a truncated expression
+        on E: EGingerLexError do ; // expected: e.g. a truncated string literal
+      end;
+    end;
 end;
 
 initialization

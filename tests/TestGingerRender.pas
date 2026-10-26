@@ -456,6 +456,11 @@ type
     procedure TestUpstreamGreaterThanTest;
     procedure TestUpstreamLessThanTest;
     procedure TestUpstreamInTest;
+    // ADR-0041: a malformed-but-balanced-braces dict literal still
+    // reaches the exact parser error path the earlier }}} lexer bug
+    // used to route templates through; pins the leak fix at the
+    // parser level, independent of the now-fixed lexer bug.
+    procedure TestMalformedDictLiteralInsideIsTestRaisesWithoutLeaking;
   end;
 
 implementation
@@ -4256,8 +4261,20 @@ begin
     '{{ 3 is in ((1, 2)) }}|' +
     '{{ 1 is in [1, 2] }}|' +
     '{{ 3 is in [1, 2] }}|' +
-    '{{ "foo" is in {"foo": 1} }}|' +
-    '{{ "baz" is in {"bar": 1} }}'));
+    '{{ "foo" is in {"foo": 1}}}|' +
+    '{{ "baz" is in {"bar": 1}}}'));
+end;
+
+procedure TTestGingerRender.TestMalformedDictLiteralInsideIsTestRaisesWithoutLeaking;
+begin
+  try
+    RenderOf('{{ "foo" is in {"foo": 1 2} }}');
+    Fail('expected the malformed dict literal to raise a parse error');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      AssertEquals('Ginger: expected "," but found "2"', E.Message);
+  end;
 end;
 
 initialization

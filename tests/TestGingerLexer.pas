@@ -21,6 +21,7 @@ type
     procedure TestComment;
     procedure TestSimpleStatement;
     procedure TestUnterminatedOutput;
+    procedure TestUnterminatedStringInsideOutputTagRaisesUnterminatedTagNotString;
     // ADR-0015: manual whitespace control.
     procedure TestWhitespaceControlStripsBeforeTag;
     procedure TestWhitespaceControlStripsAfterTag;
@@ -43,6 +44,15 @@ type
     procedure TestTrimBlocksKeepsLineNumbersAccurate;
     procedure TestTrimAndLstripBlocksCombined;
     procedure TestTrimBlocksDoesNotDoubleUpWithManualDash;
+    // ADR-0041: brace-depth-aware closer search, closing the gap where a
+    // nested dict/list/tuple/call literal's own "}"/")"/"]" sat one
+    // character away from the tag's real closing delimiter.
+    procedure TestOutputTagClosingDelimiterInsideStringIsNotTreatedAsCloser;
+    procedure TestStatementTagClosingDelimiterInsideStringIsNotTreatedAsCloser;
+    procedure TestOutputTagEscapedQuoteInsideStringDoesNotEndStringEarly;
+    procedure TestCommentClosingDelimiterInsideQuotesEndsCommentAnyway;
+    procedure TestOutputTagImmediatelyFollowedByOpeningBraceOfDictLiteral;
+    procedure TestOutputTagDashWhitespaceControlAfterDictLiteralCloserStillRecognized;
   end;
 
 implementation
@@ -114,13 +124,35 @@ end;
 
 procedure TTestGingerLexer.TestUnterminatedOutput;
 begin
-  // Jinja raises TemplateSyntaxError for "{{ foo" (no closing "}}")
+  // Jinja raises TemplateSyntaxError for "{{ foo" (no closing "}}").
+  // ADR-0041: pins the typed exception class (EGingerTagLexError, not
+  // a bare Exception) -- GingerTemplateParser.pas imports both this
+  // unit and GingerExprLexer.pas, which has its own identically-named
+  // EGingerLexError, so the two must stay distinct classes.
   try
     GingerLex('{{ foo');
     Fail('expected an exception for an unterminated "{{"');
   except
     on E: EAssertionFailedError do raise;
-    on E: Exception do
+    on E: EGingerTagLexError do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerLexer.TestUnterminatedStringInsideOutputTagRaisesUnterminatedTagNotString;
+begin
+  // ADR-0041: the brace-aware closer search tracks quote state to find
+  // the real "}}" -- while still inside an unclosed quote, it never
+  // finds one and the tag itself is reported unterminated, rather than
+  // the string (the message GingerExprLexer's own unterminated-string
+  // check would have given, were the tag-level scan ever to hand it a
+  // range that reaches the expression lexer at all).
+  try
+    GingerLex('{{ "abc }}');
+    Fail('expected an exception for an unterminated string inside "{{"');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: EGingerTagLexError do
       ; // expected
   end;
 end;
@@ -390,6 +422,88 @@ begin
   // own one-newline trim never runs on top of that).
   Tokens := GingerLex('{% if true -%}' + #10 + #10 + #10 + 'X{% endif %}', True, False);
   AssertEquals('token count', 4, Length(Tokens));
+  AssertTrue('kind 1', Tokens[1].Kind = tkText);
+  AssertEquals('text 1', 'X', Tokens[1].Value);
+end;
+
+procedure TTestGingerLexer.TestOutputTagClosingDelimiterInsideStringIsNotTreatedAsCloser;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 env.from_string('{{ "}}" }}').render() == '}}'
+  // -- the "}}" inside the string must not end the tag early.
+  Tokens := GingerLex('{{ "}}" }}');
+  AssertEquals('token count', 2, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkOutput);
+  AssertEquals('expr', '"}}"', Tokens[0].Value);
+end;
+
+procedure TTestGingerLexer.TestStatementTagClosingDelimiterInsideStringIsNotTreatedAsCloser;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 '{% set x = "%}" %}{{ x }}'.render() == '%}'.
+  Tokens := GingerLex('{% set x = "%}" %}');
+  AssertEquals('token count', 2, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkStatement);
+  AssertEquals('stmt', 'set x = "%}"', Tokens[0].Value);
+end;
+
+procedure TTestGingerLexer.TestOutputTagEscapedQuoteInsideStringDoesNotEndStringEarly;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 '{{ "a\"}}" }}'.render() == 'a"}}' -- the
+  // backslash-escaped quote must not end quote-tracking early, or the
+  // literal "}}" right after it would wrongly look like the tag closer.
+  Tokens := GingerLex('{{ "a\"}}" }}');
+  AssertEquals('token count', 2, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkOutput);
+  AssertEquals('expr', '"a\"}}"', Tokens[0].Value);
+end;
+
+procedure TTestGingerLexer.TestCommentClosingDelimiterInsideQuotesEndsCommentAnyway;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 '{# "#}" #}'.render() == '" #}' -- comments
+  // are raw text, never parsed as an expression, so they deliberately
+  // stay non-brace/quote-aware: the comment ends at the FIRST literal
+  // "#}", leaving '" #}' behind as plain text. Pins that BraceAware
+  // stays False for "{# #}" even after the brace-depth fix above.
+  Tokens := GingerLex('{# "#}" #}');
+  AssertEquals('token count', 2, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkText);
+  AssertEquals('text', '" #}', Tokens[0].Value);
+end;
+
+procedure TTestGingerLexer.TestOutputTagImmediatelyFollowedByOpeningBraceOfDictLiteral;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 '{{{"a":1}}}'.render() == "{'a': 1}" --
+  // the real ADR-0041 bug: a dict literal's own closing "}" sitting one
+  // character away from the tag's "}}" used to make the lexer stop one
+  // character too early.
+  Tokens := GingerLex('{{{"a":1}}}');
+  AssertEquals('token count', 2, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkOutput);
+  AssertEquals('expr', '{"a":1}', Tokens[0].Value);
+end;
+
+procedure TTestGingerLexer.TestOutputTagDashWhitespaceControlAfterDictLiteralCloserStillRecognized;
+var
+  Tokens: TGingerTokenArray;
+begin
+  // Ground-truthed: jinja2 '{{ {"a":1}-}}'.render() == "{'a': 1}". Pins
+  // that manual "-" whitespace control immediately after a dict
+  // literal's own closing "}" is still recognized correctly once the
+  // closer search is brace-depth-aware (StripAfter looks at the
+  // character right before the CORRECT "}}", not the dict's own "}").
+  Tokens := GingerLex('{{ {"a":1}-}}X');
+  AssertEquals('token count', 3, Length(Tokens));
+  AssertTrue('kind 0', Tokens[0].Kind = tkOutput);
+  AssertEquals('expr', '{"a":1}', Tokens[0].Value);
   AssertTrue('kind 1', Tokens[1].Kind = tkText);
   AssertEquals('text 1', 'X', Tokens[1].Value);
 end;

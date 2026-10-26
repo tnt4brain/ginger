@@ -77,9 +77,19 @@ type
     procedure TestPlainTextAndOutputMixedIn;
     procedure TestUnclosedIfIsAnError;
     procedure TestStrayEndforIsAnError;
+    // ADR-0041: the expression-level sweep (TestGingerParser.pas) found a
+    // whole leak class that code reading missed. This is the same sweep at
+    // the template layer, which the expression one never reaches (it only
+    // goes through GingerParseExpr/ParseTop) -- for/macro/call/from-import/
+    // set/with header parsing, each of which builds a node across several
+    // sub-parses before handing it to Nodes, has the same shape of risk.
+    procedure TestEveryPrefixOfADenseTemplateParsesOrRaisesCleanly;
   end;
 
 implementation
+
+uses
+  GingerParser, GingerLexer, GingerExprLexer;
 
 procedure TTestGingerTemplateParser.TestSimpleIf;
 var
@@ -569,6 +579,50 @@ begin
     on E: Exception do
       ; // expected
   end;
+end;
+
+procedure TTestGingerTemplateParser.TestEveryPrefixOfADenseTemplateParsesOrRaisesCleanly;
+const
+  Tpls: array[0..2] of string = (
+    '{% for a, b in x|f(1) if a recursive %}{{ a }}{% else %}{% endfor %}' +
+    '{% macro m(p=1, q=[2]) %}{{ caller(1) }}{% endmacro %}' +
+    '{% call(x) m(1) %}{{ x }}{% endcall %}' +
+    '{% from "t" import a as b, c %}' +
+    '{% set n = {"k": (1, 2)} %}' +
+    '{% with w = 1 %}{{ w }}{% endwith %}',
+    // if/elif/else, block, autoescape, include, import -- the expression
+    // sweep never reaches any of these (it only goes through
+    // GingerParseExpr/ParseTop), and the first version of this sweep
+    // didn't cover them either; code reading alone has twice already
+    // missed a real leak this ADR found, so it is in the sweep, not just
+    // read.
+    '{% if a %}x{% elif b|f(1) %}y{% else %}z{% endif %}' +
+    '{% block q %}{{ super() }}{% endblock %}' +
+    '{% autoescape true %}{{ v }}{% endautoescape %}' +
+    '{% include "i" %}' +
+    '{% import "m" as mm %}',
+    // "{% extends %}" must be the first tag -- a separate template, since
+    // it is a structurally different (and separately implemented) entry
+    // point in GingerParseTemplate from the other two above.
+    '{% extends "base" %}{% block b %}{{ x }}{% endblock %}');
+var
+  I, N: Integer;
+  Nodes: TGingerTplNodeArray;
+begin
+  for I := 0 to High(Tpls) do
+    for N := 1 to Length(Tpls[I]) - 1 do
+    begin
+      try
+        Nodes := GingerParseTemplate(Copy(Tpls[I], 1, N));
+        FreeTplNodes(Nodes);
+      except
+        on E: EAssertionFailedError do raise;
+        on E: EGingerTemplateParseError do ; // expected: a truncated header/body
+        on E: EGingerParseError do ; // expected: a truncated expression
+        on E: EGingerLexError do ; // expected: a truncated string literal
+        on E: EGingerTagLexError do ; // expected: an unterminated tag
+      end;
+    end;
 end;
 
 initialization

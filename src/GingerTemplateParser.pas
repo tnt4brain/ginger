@@ -233,7 +233,16 @@ begin
         tkOutput:
           begin
             OutputNode := TGingerTplOutput.Create;
-            OutputNode.Expr := GingerParseExpr(Cur.Value);
+            // Created before Append -- a malformed "{{ ... }}" expression
+            // raises from GingerParseExpr before OutputNode is ever
+            // appended to Nodes, so the outer except's FreeTplNodes(Nodes)
+            // can't reach it; free it here directly or it orphans.
+            try
+              OutputNode.Expr := GingerParseExpr(Cur.Value);
+            except
+              OutputNode.Free;
+              raise;
+            end;
             Append(OutputNode);
             Advance;
           end;
@@ -414,6 +423,12 @@ begin
       Fail('unexpected "' + AfterTest[0].Text + '" in a "for" loop header');
 
     Body := ParseBody(['else', 'endfor'], StopKW);
+    // Re-root onto Node.Body immediately -- ElseBody's own parse below can
+    // still raise (e.g. truncated right after "{% else %}", before
+    // "endfor"), and at that point Body is otherwise just a local var: the
+    // outer except's Node.Free would never reach it, orphaning it (and
+    // everything it holds) if it weren't already Node's.
+    Node.Body := Body;
     if StopKW = 'else' then
     begin
       Advance;
@@ -423,7 +438,6 @@ begin
       ElseBody := [];
     Advance; // consume "endfor"
 
-    Node.Body := Body;
     Node.ElseBody := ElseBody;
   except
     // Node already owns whatever of Iterable/Body/ElseBody got assigned

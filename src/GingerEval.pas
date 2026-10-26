@@ -40,19 +40,8 @@ begin
     KwValues[I] := GingerEvalExpr(Args.KwValues[I], Ctx);
 end;
 
-// Python-semantics floor division: rounds toward negative infinity, unlike
-// Pascal's `div`/`/` which truncate toward zero. See ADR-0004.
-function PyFloorDiv(A, B: Double): Double;
-begin
-  Result := Floor(A / B);
-end;
-
-// Python-semantics modulo: result takes the sign of the divisor B, unlike
-// Pascal's `mod` which takes the sign of the dividend. See ADR-0004.
-function PyMod(A, B: Double): Double;
-begin
-  Result := A - PyFloorDiv(A, B) * B;
-end;
+// PyFloorDiv/PyMod moved to GingerValue.pas (ADR-0040) for sharing with
+// GingerFilters.pas's even/odd/divisibleby tests; still used here as-is.
 
 // Safe-propagating concatenation (ADR-0021), matching Python markupsafe's
 // own Markup.__add__/__radd__: if either side is already Safe, the
@@ -141,15 +130,28 @@ begin
     Exit(GingerFloat(LF * RF));
   end
   else if Op = 'div' then
-    Exit(GingerFloat(LF / RF))
+  begin
+    // ADR-0040: ground-truthed "9 / 0" raises ZeroDivisionError upstream --
+    // left to FPC this would raise EZeroDivide/EDivByZero instead, the
+    // wrong exception class for callers expecting EGingerEvalError.
+    if RF = 0 then
+      raise EGingerEvalError.Create('Ginger: division by zero');
+    Exit(GingerFloat(LF / RF));
+  end
   else if Op = 'floordiv' then
   begin
-    if BothInt then Exit(GingerInt(Trunc(PyFloorDiv(LF, RF))));
+    if RF = 0 then
+      raise EGingerEvalError.Create('Ginger: integer division or modulo by zero');
+    // ADR-0040: exact Int64 arithmetic when both operands are int --
+    // routing through LF/RF (Double) loses precision above 2^53.
+    if BothInt then Exit(GingerInt(PyFloorDivInt(L.IntVal, R.IntVal)));
     Exit(GingerFloat(PyFloorDiv(LF, RF)));
   end
   else if Op = 'mod' then
   begin
-    if BothInt then Exit(GingerInt(Trunc(PyMod(LF, RF))));
+    if RF = 0 then
+      raise EGingerEvalError.Create('Ginger: integer division or modulo by zero');
+    if BothInt then Exit(GingerInt(PyModInt(L.IntVal, R.IntVal)));
     Exit(GingerFloat(PyMod(LF, RF)));
   end
   else if Op = 'pow' then
@@ -166,73 +168,16 @@ begin
   raise EGingerEvalError.Create('Ginger: unsupported binary operator "' + Op + '"');
 end;
 
-function CompareNumeric(const L, R: TGingerValue; out Cmp: Integer): Boolean;
-var
-  LF, RF: Double;
-begin
-  Result := (L.Kind in [gvInt, gvFloat, gvBool]) and (R.Kind in [gvInt, gvFloat, gvBool]);
-  if not Result then Exit;
-  LF := GingerNumAsFloat(L);
-  RF := GingerNumAsFloat(R);
-  if LF < RF then Cmp := -1
-  else if LF > RF then Cmp := 1
-  else Cmp := 0;
-end;
-
+// eq/ne/in/notin/lt/lte/gt/gte all delegate to GingerValue.pas (ADR-0040),
+// which GingerFilters.pas's "is" tests (eq/ne/lt/le/gt/ge/in) now share.
 function EvalCompareOne(const Op: string; const L, R: TGingerValue): Boolean;
-var
-  Cmp, I: Integer;
-  Found: Boolean;
 begin
   if Op = 'eq' then Exit(GingerValuesEqual(L, R));
   if Op = 'ne' then Exit(not GingerValuesEqual(L, R));
-
-  if Op = 'in' then
-  begin
-    case R.Kind of
-      gvString: Exit((L.Kind = gvString) and ((L.StrVal = '') or (Pos(L.StrVal, R.StrVal) > 0)));
-      gvList:
-        begin
-          for I := 0 to High(R.ListVal) do
-            if GingerValuesEqual(L, R.ListVal[I]) then Exit(True);
-          Exit(False);
-        end;
-      gvDict:
-        begin
-          GingerDictGet(R, GingerToDisplayString(L), Found);
-          Exit(Found);
-        end;
-    else
-      Exit(False);
-    end;
-  end;
-  if Op = 'notin' then Exit(not EvalCompareOne('in', L, R));
-
-  if Op = 'lt' then
-  begin
-    if CompareNumeric(L, R, Cmp) then Exit(Cmp < 0);
-    if (L.Kind = gvString) and (R.Kind = gvString) then Exit(L.StrVal < R.StrVal);
-    raise EGingerEvalError.Create('Ginger: "<" not supported between these value kinds');
-  end;
-  if Op = 'lte' then
-  begin
-    if CompareNumeric(L, R, Cmp) then Exit(Cmp <= 0);
-    if (L.Kind = gvString) and (R.Kind = gvString) then Exit(L.StrVal <= R.StrVal);
-    raise EGingerEvalError.Create('Ginger: "<=" not supported between these value kinds');
-  end;
-  if Op = 'gt' then
-  begin
-    if CompareNumeric(L, R, Cmp) then Exit(Cmp > 0);
-    if (L.Kind = gvString) and (R.Kind = gvString) then Exit(L.StrVal > R.StrVal);
-    raise EGingerEvalError.Create('Ginger: ">" not supported between these value kinds');
-  end;
-  if Op = 'gte' then
-  begin
-    if CompareNumeric(L, R, Cmp) then Exit(Cmp >= 0);
-    if (L.Kind = gvString) and (R.Kind = gvString) then Exit(L.StrVal >= R.StrVal);
-    raise EGingerEvalError.Create('Ginger: ">=" not supported between these value kinds');
-  end;
-
+  if Op = 'in' then Exit(GingerValueIn(L, R));
+  if Op = 'notin' then Exit(not GingerValueIn(L, R));
+  if (Op = 'lt') or (Op = 'lte') or (Op = 'gt') or (Op = 'gte') then
+    Exit(GingerCompareOrder(Op, L, R));
   raise EGingerEvalError.Create('Ginger: unsupported comparison operator "' + Op + '"');
 end;
 

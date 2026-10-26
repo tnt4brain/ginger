@@ -397,14 +397,245 @@ begin
   Result := Value.Kind = gvNone;
 end;
 
+// ADR-0040: ground-truthed against real Jinja -- even/odd/divisibleby use
+// plain `%`, so they work on any number (int/float/bool), not just gvInt
+// (e.g. "4.0 is even" is True upstream); a non-number raises, matching
+// upstream's TypeError on "'x' is even".
+function RequireNumberForModTest(const Value: TGingerValue; const TestName: string): TGingerValue;
+begin
+  if not (Value.Kind in [gvInt, gvFloat, gvBool]) then
+    raise EGingerEvalError.Create('Ginger: "' + TestName + '" requires a number');
+  Result := Value;
+end;
+
+// Exact Int64 arithmetic when both operands are int/bool (avoids losing
+// precision above 2^53 by routing through Double, the way PyMod would) --
+// only floats (where PyMod's rounding is unavoidable anyway) go through it.
+// "Target" lets "odd" ask for "A % 2 == 1" directly (ground-truthed:
+// upstream's test_odd is literally "value % 2 == 1", NOT "not even" --
+// they agree for every int, but "3.5 is odd" is False upstream, same as
+// "3.5 is even", because 3.5 % 2 == 1.5, neither 0 nor 1).
+function ModEquals(const A, B: TGingerValue; Target: Integer): Boolean;
+var
+  AI, BI: Int64;
+begin
+  // Ground-truthed: "9 is divisibleby 0" (and the float-operand forms)
+  // raise ZeroDivisionError upstream -- checked once, before dispatching
+  // to either arithmetic path. Left to FPC's own zero-divide behavior
+  // this would still raise (EZeroDivide/EDivByZero, confirmed by
+  // mutation testing), but as the wrong exception class -- callers
+  // expect EGingerEvalError, same contract every other "is"/filter
+  // error in this unit already follows.
+  if GingerNumAsFloat(B) = 0 then
+    raise EGingerEvalError.Create('Ginger: integer division or modulo by zero');
+  if (A.Kind in [gvInt, gvBool]) and (B.Kind in [gvInt, gvBool]) then
+  begin
+    if A.Kind = gvInt then AI := A.IntVal else AI := Ord(A.BoolVal);
+    if B.Kind = gvInt then BI := B.IntVal else BI := Ord(B.BoolVal);
+    Exit(PyModInt(AI, BI) = Target);
+  end;
+  Result := PyMod(GingerNumAsFloat(A), GingerNumAsFloat(B)) = Target;
+end;
+
 function TestEven(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
 begin
-  Result := (Value.Kind = gvInt) and (Value.IntVal mod 2 = 0);
+  Result := ModEquals(RequireNumberForModTest(Value, 'even'), GingerInt(2), 0);
 end;
 
 function TestOdd(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
 begin
-  Result := (Value.Kind = gvInt) and (Value.IntVal mod 2 <> 0);
+  Result := ModEquals(RequireNumberForModTest(Value, 'odd'), GingerInt(2), 1);
+end;
+
+function TestDivisibleBy(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  if Length(Args) < 1 then
+    raise EGingerEvalError.Create('Ginger: "divisibleby" requires one argument');
+  Result := ModEquals(RequireNumberForModTest(Value, 'divisibleby'),
+    RequireNumberForModTest(Args[0], 'divisibleby'), 0);
+end;
+
+function TestBoolean(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := Value.Kind = gvBool;
+end;
+
+function TestFalseValue(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := (Value.Kind = gvBool) and not Value.BoolVal;
+end;
+
+function TestTrueValue(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := (Value.Kind = gvBool) and Value.BoolVal;
+end;
+
+function TestInteger(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := Value.Kind = gvInt;
+end;
+
+function TestFloatValue(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := Value.Kind = gvFloat;
+end;
+
+function TestNumber(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := Value.Kind in [gvInt, gvFloat, gvBool];
+end;
+
+function TestStringValue(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := Value.Kind = gvString;
+end;
+
+// ADR-0040: a gvNamespace is deliberately NOT a mapping -- ground-truthed
+// already in ADR-0039 (Namespace has no Mapping base at all).
+function TestMapping(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := Value.Kind = gvDict;
+end;
+
+// ADR-0040: ground-truthed -- upstream's default Undefined defines
+// __call__ (raising when actually called, same shape as __getitem__
+// above), so "is callable" is True for it too.
+function TestCallableValue(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := Value.Kind in [gvCallable, gvUndefined];
+end;
+
+function TestEscaped(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := Value.Safe;
+end;
+
+// ADR-0040: ground-truthed -- upstream's default Undefined defines
+// __len__ (0) and a (raising-when-called, but present) __getitem__, so
+// test_sequence's attribute-only probe passes for it too; gvNone/plain
+// numbers are not sequences.
+function TestSequence(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := Value.Kind in [gvString, gvList, gvDict, gvUndefined];
+end;
+
+// ADR-0040: ground-truthed -- default Undefined's __iter__ yields nothing
+// rather than raising, so it IS iterable; gvNone is not.
+function TestIterable(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  Result := Value.Kind in [gvString, gvList, gvDict, gvUndefined];
+end;
+
+// ADR-0040: "is lower"/"is upper" mean Python's str.islower()/.isupper() --
+// true only when every CASED character already has that case AND at
+// least one cased character exists ("123" is lower -> False, ground-
+// truthed). Reusing Utf8UpperCase/Utf8LowerCase (no new per-character
+// cased-letter check needed): a string already in the target case maps
+// to itself, and "has at least one cased character" is equivalent to
+// "mapping to the OTHER case would actually change it".
+function TestLower(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+var
+  S: string;
+begin
+  S := GingerToDisplayString(Value);
+  Result := (Utf8LowerCase(S) = S) and (Utf8UpperCase(S) <> S);
+end;
+
+function TestUpper(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+var
+  S: string;
+begin
+  S := GingerToDisplayString(Value);
+  Result := (Utf8UpperCase(S) = S) and (Utf8LowerCase(S) <> S);
+end;
+
+// ADR-0040: real object identity for namespace (ADR-0039's one genuine
+// reference kind). For every other kind Ginger has no stable identity to
+// compare (ints/strings/lists are copied by value, and even CPython's
+// own small-int/short-string caching that "sameas" normally exploits is
+// an implementation detail, not a language guarantee), so this falls
+// back to SAME-KIND value equality -- documented deviation. The kind
+// check (not just GingerValuesEqual) is load-bearing: GingerValuesEqual
+// cross-compares numerically (int/float/bool), which would make
+// "0 is sameas false" True -- ground-truthed as False upstream, the
+// canonical point of this test ("foo.attr is sameas false" exists
+// precisely to tell False apart from 0).
+function TestSameAs(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  if Length(Args) < 1 then
+    raise EGingerEvalError.Create('Ginger: "sameas" requires one argument');
+  if (Value.Kind = gvNamespace) and (Args[0].Kind = gvNamespace) then
+    Exit(Value.NamespaceVal = Args[0].NamespaceVal);
+  if Value.Kind <> Args[0].Kind then Exit(False);
+  Result := GingerValuesEqual(Value, Args[0]);
+end;
+
+function TestFilterExists(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+var
+  F: TGingerFilterFunc;
+  EF: TGingerEvalCtxFilterFunc;
+begin
+  Result := (Value.Kind = gvString) and
+    (GingerLookupFilter(Value.StrVal, F) or GingerLookupEvalCtxFilter(Value.StrVal, EF));
+end;
+
+function TestTestExists(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+var
+  TF: TGingerTestFunc;
+begin
+  Result := (Value.Kind = gvString) and GingerLookupTest(Value.StrVal, TF);
+end;
+
+// eq/ne/gt/ge/lt/le -- share GingerValuesEqual/GingerCompareOrder with the
+// "<"/">"/"=="/"!=" binary operators (ADR-0040), so "is eq"/"==" never
+// diverges from "==" itself.
+function TestEq(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  if Length(Args) < 1 then
+    raise EGingerEvalError.Create('Ginger: "eq" requires one argument');
+  Result := GingerValuesEqual(Value, Args[0]);
+end;
+
+function TestNe(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  if Length(Args) < 1 then
+    raise EGingerEvalError.Create('Ginger: "ne" requires one argument');
+  Result := not GingerValuesEqual(Value, Args[0]);
+end;
+
+function TestGt(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  if Length(Args) < 1 then
+    raise EGingerEvalError.Create('Ginger: "gt" requires one argument');
+  Result := GingerCompareOrder('gt', Value, Args[0]);
+end;
+
+function TestGe(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  if Length(Args) < 1 then
+    raise EGingerEvalError.Create('Ginger: "ge" requires one argument');
+  Result := GingerCompareOrder('gte', Value, Args[0]);
+end;
+
+function TestLt(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  if Length(Args) < 1 then
+    raise EGingerEvalError.Create('Ginger: "lt" requires one argument');
+  Result := GingerCompareOrder('lt', Value, Args[0]);
+end;
+
+function TestLe(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  if Length(Args) < 1 then
+    raise EGingerEvalError.Create('Ginger: "le" requires one argument');
+  Result := GingerCompareOrder('lte', Value, Args[0]);
+end;
+
+function TestIn(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
+begin
+  if Length(Args) < 1 then
+    raise EGingerEvalError.Create('Ginger: "in" requires one argument');
+  Result := GingerValueIn(Value, Args[0]);
 end;
 
 var
@@ -434,6 +665,44 @@ begin
   GingerRegisterTest('none', @TestNone);
   GingerRegisterTest('even', @TestEven);
   GingerRegisterTest('odd', @TestOdd);
+  GingerRegisterTest('divisibleby', @TestDivisibleBy);
+  GingerRegisterTest('boolean', @TestBoolean);
+  GingerRegisterTest('false', @TestFalseValue);
+  GingerRegisterTest('true', @TestTrueValue);
+  GingerRegisterTest('integer', @TestInteger);
+  GingerRegisterTest('float', @TestFloatValue);
+  GingerRegisterTest('number', @TestNumber);
+  GingerRegisterTest('string', @TestStringValue);
+  GingerRegisterTest('mapping', @TestMapping);
+  GingerRegisterTest('callable', @TestCallableValue);
+  GingerRegisterTest('escaped', @TestEscaped);
+  GingerRegisterTest('sequence', @TestSequence);
+  GingerRegisterTest('iterable', @TestIterable);
+  GingerRegisterTest('lower', @TestLower);
+  GingerRegisterTest('upper', @TestUpper);
+  GingerRegisterTest('sameas', @TestSameAs);
+  GingerRegisterTest('filter', @TestFilterExists);
+  GingerRegisterTest('test', @TestTestExists);
+  GingerRegisterTest('eq', @TestEq);
+  GingerRegisterTest('equalto', @TestEq);
+  GingerRegisterTest('ne', @TestNe);
+  GingerRegisterTest('gt', @TestGt);
+  GingerRegisterTest('greaterthan', @TestGt);
+  GingerRegisterTest('ge', @TestGe);
+  GingerRegisterTest('lt', @TestLt);
+  GingerRegisterTest('lessthan', @TestLt);
+  GingerRegisterTest('le', @TestLe);
+  GingerRegisterTest('in', @TestIn);
+  // ADR-0040: the symbol aliases from upstream's TESTS dict -- ground-
+  // truthed that select()/selectattr() look tests up by these names too
+  // ("[1,2,3,4]|select('>', 2)|list" -> [3, 4]), not just "compiler-
+  // internal" comparison operators as first assumed.
+  GingerRegisterTest('==', @TestEq);
+  GingerRegisterTest('!=', @TestNe);
+  GingerRegisterTest('>', @TestGt);
+  GingerRegisterTest('>=', @TestGe);
+  GingerRegisterTest('<', @TestLt);
+  GingerRegisterTest('<=', @TestLe);
 end;
 
 end.

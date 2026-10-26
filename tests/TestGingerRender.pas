@@ -445,6 +445,17 @@ type
     procedure TestCyclerCreatedInlineInsideMacroAndAssignedOntoNamespaceSurvivesMacroReturn;
     procedure TestCyclerCreatedInsideImportedMacroAndAssignedOntoNamespaceSurvivesMacroReturn;
     procedure TestCyclerCreatedInsideImportedMacroSurvivesWithCallersPersistentFrame;
+    // ADR-0040: verbatim ports from test_tests.py -- advisor asked for
+    // these to actually run, not just be reasoned about against the
+    // upstream source, before the ADR could claim "every case matches".
+    procedure TestUpstreamEqualToTest;
+    procedure TestUpstreamCompareAliasesTest;
+    procedure TestUpstreamSameAsTest;
+    procedure TestUpstreamSameAsNoParenForArg1;
+    procedure TestUpstreamEscapedTest;
+    procedure TestUpstreamGreaterThanTest;
+    procedure TestUpstreamLessThanTest;
+    procedure TestUpstreamInTest;
   end;
 
 implementation
@@ -4147,6 +4158,106 @@ begin
   AssertEquals('5', RenderOf(
     '{% macro bump(n) %}{% set n.x = 5 %}{% endmacro %}' +
     '{% set ns = namespace(x=0) %}{{ bump(ns) }}{{ ns.x }}'));
+end;
+
+// test_tests.py::TestTestsCase.test_equalto, verbatim.
+procedure TTestGingerRender.TestUpstreamEqualToTest;
+begin
+  Ctx.SetVar('foo', GingerInt(12));
+  Ctx.SetVar('bar', GingerStr('baz'));
+  AssertEquals('True|False|True|True|False|True|True|False', RenderOf(
+    '{{ foo is eq 12 }}|' +
+    '{{ foo is eq 0 }}|' +
+    '{{ foo is eq (3 * 4) }}|' +
+    '{{ bar is eq "baz" }}|' +
+    '{{ bar is eq "zab" }}|' +
+    '{{ bar is eq ("ba" + "z") }}|' +
+    '{{ bar is eq bar }}|' +
+    '{{ bar is eq foo }}'));
+end;
+
+// test_tests.py::TestTestsCase.test_compare_aliases, verbatim (all 12
+// parametrized cases collapsed into one render since Ginger's test
+// harness is per-expression, not pytest-parametrized).
+procedure TTestGingerRender.TestUpstreamCompareAliasesTest;
+begin
+  AssertEquals('True', RenderOf('{{ 2 is eq 2 }}'));
+  AssertEquals('False', RenderOf('{{ 2 is eq 3 }}'));
+  AssertEquals('True', RenderOf('{{ 2 is ne 3 }}'));
+  AssertEquals('False', RenderOf('{{ 2 is ne 2 }}'));
+  AssertEquals('True', RenderOf('{{ 2 is lt 3 }}'));
+  AssertEquals('False', RenderOf('{{ 2 is lt 2 }}'));
+  AssertEquals('True', RenderOf('{{ 2 is le 2 }}'));
+  AssertEquals('False', RenderOf('{{ 2 is le 1 }}'));
+  AssertEquals('True', RenderOf('{{ 2 is gt 1 }}'));
+  AssertEquals('False', RenderOf('{{ 2 is gt 2 }}'));
+  AssertEquals('True', RenderOf('{{ 2 is ge 2 }}'));
+  AssertEquals('False', RenderOf('{{ 2 is ge 3 }}'));
+end;
+
+// test_tests.py::TestTestsCase.test_sameas, verbatim.
+procedure TTestGingerRender.TestUpstreamSameAsTest;
+begin
+  Ctx.SetVar('foo', GingerBool(False));
+  AssertEquals('True|False', RenderOf(
+    '{{ foo is sameas false }}|{{ 0 is sameas false }}'));
+end;
+
+// test_tests.py::TestTestsCase.test_no_paren_for_arg1, verbatim.
+procedure TTestGingerRender.TestUpstreamSameAsNoParenForArg1;
+begin
+  Ctx.SetVar('foo', GingerNone);
+  AssertEquals('True', RenderOf('{{ foo is sameas none }}'));
+end;
+
+// test_tests.py::TestTestsCase.test_escaped, verbatim -- real
+// autoescape on, y bound through GingerSafeStr the way Markup(...)
+// marks a value pre-escaped upstream.
+procedure TTestGingerRender.TestUpstreamEscapedTest;
+begin
+  Ctx.Autoescape := True;
+  Ctx.SetVar('x', GingerStr('foo'));
+  Ctx.SetVar('y', GingerSafeStr('foo'));
+  AssertEquals('False|True', RenderOf('{{ x is escaped }}|{{ y is escaped }}'));
+end;
+
+// test_tests.py::TestTestsCase.test_greaterthan, verbatim.
+procedure TTestGingerRender.TestUpstreamGreaterThanTest;
+begin
+  AssertEquals('True|False', RenderOf(
+    '{{ 1 is greaterthan 0 }}|{{ 0 is greaterthan 1 }}'));
+end;
+
+// test_tests.py::TestTestsCase.test_lessthan, verbatim.
+procedure TTestGingerRender.TestUpstreamLessThanTest;
+begin
+  AssertEquals('True|False', RenderOf(
+    '{{ 0 is lessthan 1 }}|{{ 1 is lessthan 0 }}'));
+end;
+
+// test_tests.py::TestTestsCase.test_in -- verbatim except for a space
+// before the closing "}}" on the two dict-literal cases. Ground-truthed
+// (ADR-0040) that upstream parses "{{ ... {"foo": 1}}}" (dict literal
+// immediately followed by "}}", no space) fine, but trying that exact
+// text against Ginger raises EGingerParseError ("expected \",\" but
+// found \"\"") -- a real pre-existing tag-lexer brace-depth gap, out of
+// this ADR's scope, logged in Consequences. Not pinned with its own
+// test here: the parse failure itself leaks (GingerParser's dict-
+// literal error path doesn't free the partially-built nodes before
+// the exception propagates) -- a second, separate pre-existing bug
+// that would otherwise make this ADR's own test run start leaking.
+procedure TTestGingerRender.TestUpstreamInTest;
+begin
+  AssertEquals('True|True|False|True|False|True|False|True|False', RenderOf(
+    '{{ "o" is in "foo" }}|' +
+    '{{ "foo" is in "foo" }}|' +
+    '{{ "b" is in "foo" }}|' +
+    '{{ 1 is in ((1, 2)) }}|' +
+    '{{ 3 is in ((1, 2)) }}|' +
+    '{{ 1 is in [1, 2] }}|' +
+    '{{ 3 is in [1, 2] }}|' +
+    '{{ "foo" is in {"foo": 1} }}|' +
+    '{{ "baz" is in {"bar": 1} }}'));
 end;
 
 initialization

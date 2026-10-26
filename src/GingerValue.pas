@@ -134,7 +134,24 @@ function GingerDictGet(const D: TGingerValue; const Key: string; out Found: Bool
 function GingerDictSet(const D: TGingerValue; const Key: string; const Value: TGingerValue): TGingerValue;
 
 function GingerNumAsFloat(const V: TGingerValue): Double;
+// Exact Int64 reading of a gvInt/gvBool -- ADR-0040, see GingerValuesEqual.
+function GingerNumAsInt(const V: TGingerValue): Int64;
 function GingerValuesEqual(const A, B: TGingerValue): Boolean;
+
+// ADR-0040: moved here from GingerEval.pas (which already depends on
+// GingerFilters.pas) so GingerFilters.pas's "is" tests -- even/odd/
+// divisibleby/eq/ne/lt/le/gt/ge/in -- can share these exact semantics
+// without creating a GingerFilters -> GingerEval circular dependency.
+function PyFloorDiv(A, B: Double): Double;
+function PyMod(A, B: Double): Double;
+// Exact Int64 floor-division/modulo (ADR-0040) -- for "//"/"%" on two
+// actual gvInt operands, which must not lose precision above 2^53 the
+// way routing through Double would (see PyFloorDiv's own comment).
+function PyFloorDivInt(A, B: Int64): Int64;
+function PyModInt(A, B: Int64): Int64;
+function GingerCompareNumeric(const L, R: TGingerValue; out Cmp: Integer): Boolean;
+function GingerCompareOrder(const Op: string; const L, R: TGingerValue): Boolean;
+function GingerValueIn(const L, R: TGingerValue): Boolean;
 
 implementation
 
@@ -444,6 +461,13 @@ begin
   end;
 end;
 
+function GingerNumAsInt(const V: TGingerValue): Int64;
+begin
+  if V.Kind = gvInt then Result := V.IntVal
+  else if V.Kind = gvBool then Result := Ord(V.BoolVal)
+  else Result := 0;
+end;
+
 function GingerValuesEqual(const A, B: TGingerValue): Boolean;
 var
   I: Integer;
@@ -453,6 +477,15 @@ begin
   // Python's "1 == 1.0 == True" numeric cross-equality.
   if (A.Kind in [gvInt, gvFloat, gvBool]) and (B.Kind in [gvInt, gvFloat, gvBool]) then
   begin
+    // ADR-0040: exact Int64 when both sides are int/bool -- routing
+    // through Double loses precision above 2^53, e.g. ground-truthed
+    // "9007199254740993 == 9007199254740992" is False upstream, but
+    // both values round to the same Double.
+    if (A.Kind in [gvInt, gvBool]) and (B.Kind in [gvInt, gvBool]) then
+    begin
+      Result := GingerNumAsInt(A) = GingerNumAsInt(B);
+      Exit;
+    end;
     Result := GingerNumAsFloat(A) = GingerNumAsFloat(B);
     Exit;
   end;
@@ -494,6 +527,122 @@ begin
     // same content); a namespace compared against itself (or an alias
     // bound to the same object) is True.
     gvNamespace: Result := A.NamespaceVal = B.NamespaceVal;
+  else
+    Result := False;
+  end;
+end;
+
+// Python-semantics floor division: rounds toward negative infinity, unlike
+// Pascal's `div`/`/` which truncate toward zero. See ADR-0004.
+// ADR-0040: NOT `Floor(A / B)` -- Math.Floor's result lands in a 32-bit
+// Integer in objfpc mode, silently wrapping for any quotient at or beyond
+// 2^31 (e.g. "10000000000 // 3" came back -961633963 instead of
+// 3333333333, exactly 2^32 off). Int() stays a Double throughout.
+function PyFloorDiv(A, B: Double): Double;
+var
+  Q: Double;
+begin
+  Q := A / B;
+  Result := Int(Q);
+  if Result > Q then Result := Result - 1;
+end;
+
+// Python-semantics modulo: result takes the sign of the divisor B, unlike
+// Pascal's `mod` which takes the sign of the dividend. See ADR-0004.
+function PyMod(A, B: Double): Double;
+begin
+  Result := A - PyFloorDiv(A, B) * B;
+end;
+
+function PyFloorDivInt(A, B: Int64): Int64;
+begin
+  Result := A div B;
+  if ((A mod B) <> 0) and ((A < 0) <> (B < 0)) then Dec(Result);
+end;
+
+function PyModInt(A, B: Int64): Int64;
+begin
+  Result := A - PyFloorDivInt(A, B) * B;
+end;
+
+function GingerCompareNumeric(const L, R: TGingerValue; out Cmp: Integer): Boolean;
+var
+  LF, RF: Double;
+  LI, RI: Int64;
+begin
+  Result := (L.Kind in [gvInt, gvFloat, gvBool]) and (R.Kind in [gvInt, gvFloat, gvBool]);
+  if not Result then Exit;
+  // ADR-0040: exact Int64 when both sides are int/bool -- same precision
+  // concern as GingerValuesEqual above.
+  if (L.Kind in [gvInt, gvBool]) and (R.Kind in [gvInt, gvBool]) then
+  begin
+    LI := GingerNumAsInt(L);
+    RI := GingerNumAsInt(R);
+    if LI < RI then Cmp := -1
+    else if LI > RI then Cmp := 1
+    else Cmp := 0;
+    Exit;
+  end;
+  LF := GingerNumAsFloat(L);
+  RF := GingerNumAsFloat(R);
+  if LF < RF then Cmp := -1
+  else if LF > RF then Cmp := 1
+  else Cmp := 0;
+end;
+
+function GingerCompareOrderOpSymbol(const Op: string): string;
+begin
+  if Op = 'lt' then Exit('<');
+  if Op = 'lte' then Exit('<=');
+  if Op = 'gt' then Exit('>');
+  if Op = 'gte' then Exit('>=');
+  Result := Op;
+end;
+
+function GingerCompareOrder(const Op: string; const L, R: TGingerValue): Boolean;
+var
+  Cmp: Integer;
+begin
+  if GingerCompareNumeric(L, R, Cmp) then
+  begin
+    if Op = 'lt' then Exit(Cmp < 0);
+    if Op = 'lte' then Exit(Cmp <= 0);
+    if Op = 'gt' then Exit(Cmp > 0);
+    if Op = 'gte' then Exit(Cmp >= 0);
+  end;
+  if (L.Kind = gvString) and (R.Kind = gvString) then
+  begin
+    if Op = 'lt' then Exit(L.StrVal < R.StrVal);
+    if Op = 'lte' then Exit(L.StrVal <= R.StrVal);
+    if Op = 'gt' then Exit(L.StrVal > R.StrVal);
+    if Op = 'gte' then Exit(L.StrVal >= R.StrVal);
+  end;
+  raise EGingerEvalError.Create('Ginger: "' + GingerCompareOrderOpSymbol(Op) +
+    '" not supported between these value kinds');
+end;
+
+function GingerValueIn(const L, R: TGingerValue): Boolean;
+var
+  I: Integer;
+  Found: Boolean;
+begin
+  case R.Kind of
+    gvString: Result := (L.Kind = gvString) and ((L.StrVal = '') or (Pos(L.StrVal, R.StrVal) > 0));
+    gvList:
+      begin
+        Result := False;
+        for I := 0 to High(R.ListVal) do
+          if GingerValuesEqual(L, R.ListVal[I]) then
+          begin
+            Result := True;
+            Break;
+          end;
+      end;
+    gvDict:
+      begin
+        GingerDictGet(R, GingerToDisplayString(L), Found);
+        Result := Found;
+      end;
   else
     Result := False;
   end;

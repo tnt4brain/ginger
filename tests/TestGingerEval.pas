@@ -70,6 +70,34 @@ type
     procedure TestLargeIntEqualityAndOrderingStayExact;
     procedure TestLargeIntFloorDivAndModBothIntPathStaysExact;
     procedure TestOddWorksOnNegativeIntegers;
+    // ADR-0042: filters-parity group A.
+    procedure TestFilterDefaultBooleanAcceptedPositionally;
+    procedure TestFilterAbs;
+    procedure TestFilterIntParsesWithBaseAndFallsBackThroughFloat;
+    procedure TestFilterIntDefaultOnUnparseable;
+    procedure TestFilterFloat;
+    procedure TestFilterString;
+    procedure TestFilterTrim;
+    procedure TestFilterCenter;
+    procedure TestFilterIndentDefaultSkipsFirstAndBlank;
+    procedure TestFilterIndentFirstAndBlank;
+    procedure TestFilterReverseListAndDict;
+    procedure TestFilterListOnStringDictUndefined;
+    procedure TestFilterTruncate;
+    procedure TestFilterFileSizeFormat;
+    procedure TestFilterWordCount;
+    procedure TestFilterWordCountEmDashIsNotAWordCharacter;
+    procedure TestFilterIntOverflowRaises;
+    procedure TestFilterIntFloatFallbackOverflowRaises;
+    // ADR-0042: Safe/Undefined edge cases flagged by review.
+    procedure TestFilterIntFloatFileSizeFormatRaiseOnUndefined;
+    procedure TestFilterReverseOnUndefinedIsEmpty;
+    procedure TestFilterTrimCodepointAwareNotByteAware;
+    procedure TestFilterFileSizeFormatOnNumericString;
+    // ADR-0042: binder error paths.
+    procedure TestBinderTooManyPositionalArgsRaises;
+    procedure TestBinderUnknownKeywordRaises;
+    procedure TestBinderDuplicateArgumentRaises;
   end;
 
 implementation
@@ -561,6 +589,220 @@ procedure TTestGingerEval.TestOddWorksOnNegativeIntegers;
 begin
   AssertEquals('True', EvalStr('-3 is odd'));
   AssertEquals('False', EvalStr('-3 is even'));
+end;
+
+// ADR-0042: ground-truthed -- "false|default('no', true)" must be 'no'.
+// The original FilterDefault only ever read "boolean" by keyword, so this
+// failed before the GingerBindFilterArgs fix.
+procedure TTestGingerEval.TestFilterDefaultBooleanAcceptedPositionally;
+begin
+  AssertEquals('no', EvalStr('false|default("no", true)'));
+  AssertEquals('present', EvalStr('"present"|default("x", true)'));
+end;
+
+procedure TTestGingerEval.TestFilterAbs;
+begin
+  AssertEquals('5', EvalStr('-5|abs'));
+  AssertEquals('5.5', EvalStr('5.5|abs'));
+end;
+
+procedure TTestGingerEval.TestFilterIntParsesWithBaseAndFallsBackThroughFloat;
+begin
+  AssertEquals('42', EvalStr('"42"|int'));
+  AssertEquals('26', EvalStr('"1A"|int(0, 16)'));
+  AssertEquals('42', EvalStr('"42.23"|int'));
+  AssertEquals('10', EvalStr('"1010"|int(0, 2)'));
+end;
+
+procedure TTestGingerEval.TestFilterIntDefaultOnUnparseable;
+begin
+  AssertEquals('99', EvalStr('"abc"|int(99)'));
+end;
+
+procedure TTestGingerEval.TestFilterFloat;
+begin
+  AssertEquals('3.5', EvalStr('"3.5"|float'));
+  AssertEquals('9.5', EvalStr('"abc"|float(9.5)'));
+end;
+
+procedure TTestGingerEval.TestFilterString;
+begin
+  AssertEquals('5', EvalStr('5|string'));
+end;
+
+procedure TTestGingerEval.TestFilterTrim;
+begin
+  AssertEquals('hi', EvalStr('"  hi  "|trim'));
+  AssertEquals('hi', EvalStr('"xxhixx"|trim("x")'));
+end;
+
+procedure TTestGingerEval.TestFilterCenter;
+begin
+  AssertEquals('  hi  ', EvalStr('"hi"|center(6)'));
+end;
+
+procedure TTestGingerEval.TestFilterIndentDefaultSkipsFirstAndBlank;
+begin
+  AssertEquals('a'#10'  b'#10#10'  c', EvalStr('"a' + #10 + 'b' + #10 + #10 + 'c"|indent(2)'));
+end;
+
+procedure TTestGingerEval.TestFilterIndentFirstAndBlank;
+begin
+  AssertEquals('  a'#10'  b'#10'  '#10'  c',
+    EvalStr('"a' + #10 + 'b' + #10 + #10 + 'c"|indent(2, true, true)'));
+end;
+
+procedure TTestGingerEval.TestFilterReverseListAndDict;
+begin
+  AssertEquals('[3, 2, 1]', EvalStr('[1, 2, 3]|reverse|list'));
+  AssertEquals('[''b'', ''a'']', EvalStr('{"a": 1, "b": 2}|reverse|list'));
+end;
+
+procedure TTestGingerEval.TestFilterListOnStringDictUndefined;
+begin
+  AssertEquals('[''a'', ''b'', ''c'']', EvalStr('"abc"|list'));
+  AssertEquals('[]', EvalStr('{}|list'));
+  AssertEquals('[1, 2]', EvalStr('[1, 2]|list'));
+end;
+
+procedure TTestGingerEval.TestFilterTruncate;
+begin
+  AssertEquals('foo...', EvalStr('"foo bar baz qux"|truncate(9)'));
+  AssertEquals('foo ba...', EvalStr('"foo bar baz qux"|truncate(9, True)'));
+  AssertEquals('foo bar...', EvalStr('"foo bar baz qux"|truncate(11, False, "...", 0)'));
+end;
+
+procedure TTestGingerEval.TestFilterFileSizeFormat;
+begin
+  AssertEquals('100 Bytes', EvalStr('100|filesizeformat'));
+  AssertEquals('1 Byte', EvalStr('1|filesizeformat'));
+  AssertEquals('300.0 kB', EvalStr('300000|filesizeformat'));
+  AssertEquals('293.0 KiB', EvalStr('300000|filesizeformat(true)'));
+end;
+
+procedure TTestGingerEval.TestFilterWordCount;
+begin
+  AssertEquals('3', EvalStr('"foo bar baz"|wordcount'));
+end;
+
+const
+  // "привет" / "мир" as explicit UTF-8 byte-escape literals (same
+  // convention as TestGingerRender.pas's PRIVET), em-dash is U+2014.
+  PRIVET_ = #$D0#$BF + #$D1#$80 + #$D0#$B8 + #$D0#$B2 + #$D0#$B5 + #$D1#$82;
+  MIR_ = #$D0#$BC + #$D0#$B8 + #$D1#$80;
+  EMDASH_ = #$E2#$80#$94;
+
+// Ground-truthed: "Привет — мир"|wordcount == 2 upstream, not 3 -- the
+// em-dash (even spaced) must not be treated as a word character, unlike
+// the earlier "any non-ASCII byte is a word character" approximation.
+procedure TTestGingerEval.TestFilterWordCountEmDashIsNotAWordCharacter;
+begin
+  AssertEquals('2', EvalStr('"' + PRIVET_ + ' ' + EMDASH_ + ' ' + MIR_ + '"|wordcount'));
+end;
+
+// Python ints are arbitrary precision; Ginger's are Int64. A literal
+// beyond that range raises explicitly rather than silently wrapping.
+procedure TTestGingerEval.TestFilterIntOverflowRaises;
+begin
+  try
+    EvalStr('"99999999999999999999"|int');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+procedure TTestGingerEval.TestFilterIntFloatFallbackOverflowRaises;
+begin
+  try
+    EvalStr('"99999999999999999999.5"|int');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+// Ground-truthed: real Jinja's int(Undefined())/float(Undefined())/
+// float(Undefined()) (the last via do_filesizeformat) all raise
+// UndefinedError, unlike most other group-A filters where Undefined
+// quietly renders empty.
+procedure TTestGingerEval.TestFilterIntFloatFileSizeFormatRaiseOnUndefined;
+begin
+  try
+    EvalStr('missing_name|int');
+    Fail('expected EGingerEvalError from |int');
+  except
+    on E: EGingerEvalError do ;
+  end;
+  try
+    EvalStr('missing_name|float');
+    Fail('expected EGingerEvalError from |float');
+  except
+    on E: EGingerEvalError do ;
+  end;
+  try
+    EvalStr('missing_name|filesizeformat');
+    Fail('expected EGingerEvalError from |filesizeformat');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+// Ground-truthed: upstream's default Undefined has __len__==0 and
+// __getitem__, so reversed() on it yields nothing rather than raising.
+procedure TTestGingerEval.TestFilterReverseOnUndefinedIsEmpty;
+begin
+  AssertEquals('[]', EvalStr('missing_name|reverse|list'));
+end;
+
+// Ground-truthed: "hiЫ"|trim("«") must stay "hiЫ" unchanged -- "Ы"
+// (#$D0#$AB) and "«" (#$C2#$AB) are unrelated codepoints that happen to
+// share a trailing byte; a byte-wise trim would wrongly strip it and
+// corrupt the UTF-8.
+procedure TTestGingerEval.TestFilterTrimCodepointAwareNotByteAware;
+const
+  SOFT_SIGN_UPPER = #$D0#$AB; // "Ы"
+  LEFT_GUILLEMET = #$C2#$AB; // "«"
+begin
+  AssertEquals('hi' + SOFT_SIGN_UPPER, EvalStr('"hi' + SOFT_SIGN_UPPER + '"|trim("' + LEFT_GUILLEMET + '")'));
+end;
+
+// Ground-truthed: do_filesizeformat calls float(value), so a numeric
+// string must parse the same way |float does ("1000"|filesizeformat
+// -> "1.0 kB"), not fall back to GingerNumAsFloat's "0 for a string" path.
+procedure TTestGingerEval.TestFilterFileSizeFormatOnNumericString;
+begin
+  AssertEquals('1.0 kB', EvalStr('"1000"|filesizeformat'));
+end;
+
+procedure TTestGingerEval.TestBinderTooManyPositionalArgsRaises;
+begin
+  try
+    EvalStr('"hi"|center(1, 2)');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+procedure TTestGingerEval.TestBinderUnknownKeywordRaises;
+begin
+  try
+    EvalStr('"hi"|center(width=5, bogus=1)');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+procedure TTestGingerEval.TestBinderDuplicateArgumentRaises;
+begin
+  try
+    EvalStr('"hi"|center(5, width=5)');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
 end;
 
 initialization

@@ -259,6 +259,15 @@ type
     procedure TestAutoescapeUpperPreservesSafety;
     procedure TestAutoescapeLowerPreservesSafety;
     procedure TestAutoescapeJoinEscapesSeparatorAndItems;
+    // ADR-0042: filters-parity group A -- Safe/autoescape interactions.
+    procedure TestAutoescapeForceEscapeDoubleEscapesAlreadySafe;
+    procedure TestAutoescapeReplaceSafeOldMatchesLiterally;
+    procedure TestAutoescapeReplaceSafeNewEscapesWhenSubjectUnsafe;
+    procedure TestAutoescapeReplaceSafeSubjectEscapesUnsafeNew;
+    procedure TestAutoescapeReplacePlainEscapesAtOutputNotAtFilter;
+    procedure TestReplaceCountLimitsOccurrencesAndNegativeMeansAll;
+    procedure TestAutoescapeTrimCenterIndentTruncatePreserveSafety;
+    procedure TestAutoescapeTruncateUnchangedSafeInputDoesNotDoubleEscape;
     procedure TestAutoescapeTagVolatile;
     procedure TestAutoescapeLiteralNestedInsideVolatileStaysVolatile;
     procedure TestAutoescapeTagRestoresFlagWhenBodyRaises;
@@ -2501,6 +2510,90 @@ begin
   // the separator itself was never marked Safe.
   AssertEquals('<a>&lt;hr&gt;<b>',
     RenderOf('{{ ["<a>"|safe, "<b>"|safe]|join("<hr>") }}'));
+end;
+
+// do_forceescape always re-escapes the literal text, even when the input
+// is already Safe -- deliberately double-escapes, matching upstream's
+// own docstring ("will probably double escape variables").
+procedure TTestGingerRender.TestAutoescapeForceEscapeDoubleEscapesAlreadySafe;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('&lt;b&gt;', RenderOf('{{ ("<b>"|safe)|forceescape }}'));
+  AssertEquals('&lt;b&gt;', RenderOf('{{ "<b>"|forceescape }}'));
+end;
+
+// Ground-truthed: the "old"/search argument of |replace is never escaped,
+// even when the subject is Safe -- it must match the literal, unescaped
+// text, or a search for "<" would never find anything inside Safe HTML.
+procedure TTestGingerRender.TestAutoescapeReplaceSafeOldMatchesLiterally;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('aX', RenderOf('{{ ("a<b>"|safe)|replace("<b>", "X") }}'));
+  AssertEquals('aXb>', RenderOf('{{ ("a<b>"|safe)|replace("<", "X") }}'));
+end;
+
+// Ground-truthed: a Safe "new" forces the subject through escape() (even
+// though the subject itself was never marked Safe), and the already-Safe
+// replacement text is inserted literally, unescaped.
+procedure TTestGingerRender.TestAutoescapeReplaceSafeNewEscapesWhenSubjectUnsafe;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('<b>i', RenderOf('{{ "hi"|replace("h", "<b>"|safe) }}'));
+end;
+
+// Ground-truthed: a Safe subject with a plain (non-Safe) "new" escapes
+// just the replacement text, keeping the rest of the subject's own text
+// (and its Safe flag) untouched -- this is the case that most directly
+// pins Markup.replace()'s own per-argument escaping, not do_replace's.
+procedure TTestGingerRender.TestAutoescapeReplaceSafeSubjectEscapesUnsafeNew;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('&lt;b&gt;i', RenderOf('{{ ("hi"|safe)|replace("h", "<b>") }}'));
+end;
+
+// Ground-truthed: when neither the subject nor either argument is Safe,
+// |replace itself never escapes anything -- the result stays plain and
+// gets escaped once, at the {{ }} output site, same as any other string.
+procedure TTestGingerRender.TestAutoescapeReplacePlainEscapesAtOutputNotAtFilter;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('&lt;b&gt;i', RenderOf('{{ "hi"|replace("h", "<b>") }}'));
+  Ctx.Autoescape := False;
+  AssertEquals('<b>i', RenderOf('{{ "hi"|replace("h", "<b>") }}'));
+end;
+
+// Ground-truthed: a non-negative count replaces only that many leftmost
+// occurrences; count omitted (or negative) replaces every occurrence,
+// matching Python's str.replace(old, new, -1).
+procedure TTestGingerRender.TestReplaceCountLimitsOccurrencesAndNegativeMeansAll;
+begin
+  AssertEquals('XXaaargh', RenderOf('{{ "aaaaargh"|replace("a", "X", 2) }}'));
+  AssertEquals('XXXXXrgh', RenderOf('{{ "aaaaargh"|replace("a", "X", -1) }}'));
+end;
+
+// Ground-truthed: Markup.strip()/center()/indent() all stay Markup, so a
+// Safe subject stays Safe (renders unescaped) through each of these,
+// same as |upper/|lower/|reverse above -- the original versions of these
+// four filters always returned a plain (non-Safe) GingerStr, which would
+// have double-escaped a Safe input instead.
+procedure TTestGingerRender.TestAutoescapeTrimCenterIndentTruncatePreserveSafety;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('<b>', RenderOf('{{ ("  <b>  "|safe)|trim }}'));
+  AssertEquals('   <b>    ', RenderOf('{{ ("<b>"|safe)|center(10) }}'));
+  AssertEquals('a<b>', RenderOf('{{ ("a<b>"|safe)|indent(2) }}'));
+end;
+
+// Ground-truthed: a Safe input short enough that |truncate returns it
+// completely unchanged stays Safe -- this is the "most common idiom"
+// case flagged in review: {{ body|safe|truncate(200) }} must not
+// double-escape when nothing was actually cut. A Safe input that DOES
+// get cut also stays Safe through the cut + appended "...".
+procedure TTestGingerRender.TestAutoescapeTruncateUnchangedSafeInputDoesNotDoubleEscape;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('<b>', RenderOf('{{ ("<b>"|safe)|truncate(200) }}'));
+  AssertEquals('foo...', RenderOf('{{ ("foo bar baz qux <b>"|safe)|truncate(9) }}'));
 end;
 
 procedure TTestGingerRender.TestAutoescapeExactEntities;

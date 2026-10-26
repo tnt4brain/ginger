@@ -5,7 +5,7 @@ unit GingerFilters;
 interface
 
 uses
-  SysUtils, GingerValue, GingerUtf8;
+  SysUtils, Math, GingerValue, GingerUtf8;
 
 type
   TGingerFilterFunc = function(const Value: TGingerValue;
@@ -127,6 +127,270 @@ begin
   Result := False;
 end;
 
+// ADR-0042: shared positional+keyword argument binder for filters that
+// take more than the implicit Value -- maps Args/KwNames/KwValues onto
+// ParamNames (in declared order), falling back to Defaults, and raises
+// the same way Python's own argument binding does: too many positional
+// arguments, an unknown keyword name, or a name given both positionally
+// and by keyword. Every group-A filter below goes through this instead
+// of hand-rolling its own KwNames scan (which is how FilterDefault's
+// "boolean" bug -- only ever read by keyword, never Args[1] -- happened
+// in the first place).
+function GingerBindFilterArgs(const FilterName: string;
+  const Args: TGingerValueArray; const KwNames: array of string;
+  const KwValues: TGingerValueArray; const ParamNames: array of string;
+  const Defaults: TGingerValueArray): TGingerValueArray;
+var
+  I, J, Idx: Integer;
+  Filled: array of Boolean;
+begin
+  if Length(Args) > Length(ParamNames) then
+    raise EGingerEvalError.CreateFmt(
+      'Ginger: "%s" takes at most %d argument(s)', [FilterName, Length(ParamNames)]);
+  SetLength(Result, Length(ParamNames));
+  SetLength(Filled, Length(ParamNames));
+  for I := 0 to High(ParamNames) do
+    Result[I] := Defaults[I];
+  for I := 0 to High(Args) do
+  begin
+    Result[I] := Args[I];
+    Filled[I] := True;
+  end;
+  for I := 0 to High(KwNames) do
+  begin
+    Idx := -1;
+    for J := 0 to High(ParamNames) do
+      if ParamNames[J] = KwNames[I] then
+      begin
+        Idx := J;
+        Break;
+      end;
+    if Idx < 0 then
+      raise EGingerEvalError.CreateFmt(
+        'Ginger: "%s" got an unexpected keyword argument "%s"', [FilterName, KwNames[I]]);
+    if Filled[Idx] then
+      raise EGingerEvalError.CreateFmt(
+        'Ginger: "%s" got multiple values for argument "%s"', [FilterName, KwNames[I]]);
+    if I <= High(KwValues) then
+    begin
+      Result[Idx] := KwValues[I];
+      Filled[Idx] := True;
+    end;
+  end;
+end;
+
+// Python-style int(s, base) for the subset do_int actually needs: optional
+// surrounding whitespace, a single leading sign, an explicit base-marking
+// prefix (0x/0o/0b) only when it matches the requested base (or when
+// Base=0, which also picks the base from the prefix, defaulting to 10
+// with none) and digits for any base 2..36. Underscores between digits
+// are accepted the way Python 3's int() accepts them. Does NOT attempt
+// Python's "no prefix but base=0 and leading 0" octal-literal edge case
+// (Python itself rejects bare "010" with base 0) -- out of scope for
+// do_int, which never calls int(s, 0) with a literal leading zero like that.
+function TryPythonIntParse(S: string; Base: Integer; out V: Int64): Boolean;
+var
+  Neg, HasDigits: Boolean;
+  I, Digit: Integer;
+  C: Char;
+begin
+  Result := False;
+  S := Trim(S);
+  if S = '' then Exit;
+  I := 1;
+  Neg := False;
+  if (S[1] = '+') or (S[1] = '-') then
+  begin
+    Neg := S[1] = '-';
+    Inc(I);
+  end;
+  if Base = 0 then
+  begin
+    if (I + 1 <= Length(S)) and (S[I] = '0') and (UpCase(S[I + 1]) = 'X') then
+    begin Base := 16; Inc(I, 2); end
+    else if (I + 1 <= Length(S)) and (S[I] = '0') and (UpCase(S[I + 1]) = 'O') then
+    begin Base := 8; Inc(I, 2); end
+    else if (I + 1 <= Length(S)) and (S[I] = '0') and (UpCase(S[I + 1]) = 'B') then
+    begin Base := 2; Inc(I, 2); end
+    else
+      Base := 10;
+  end
+  else if (Base = 16) and (I + 1 <= Length(S)) and (S[I] = '0') and (UpCase(S[I + 1]) = 'X') then
+    Inc(I, 2)
+  else if (Base = 8) and (I + 1 <= Length(S)) and (S[I] = '0') and (UpCase(S[I + 1]) = 'O') then
+    Inc(I, 2)
+  else if (Base = 2) and (I + 1 <= Length(S)) and (S[I] = '0') and (UpCase(S[I + 1]) = 'B') then
+    Inc(I, 2);
+
+  V := 0;
+  HasDigits := False;
+  while I <= Length(S) do
+  begin
+    C := S[I];
+    if (C = '_') and HasDigits then
+    begin
+      Inc(I);
+      Continue;
+    end;
+    if C in ['0'..'9'] then Digit := Ord(C) - Ord('0')
+    else if C in ['a'..'z'] then Digit := Ord(C) - Ord('a') + 10
+    else if C in ['A'..'Z'] then Digit := Ord(C) - Ord('A') + 10
+    else Exit(False);
+    if Digit >= Base then Exit(False);
+    // Overflow guard: Python ints are arbitrary precision, this codebase's
+    // are not (Int64) -- raise explicitly rather than silently wrapping.
+    if V > (High(Int64) - Digit) div Base then
+      raise EGingerEvalError.Create('Ginger: "int" literal exceeds the supported 64-bit integer range');
+    V := V * Base + Digit;
+    HasDigits := True;
+    Inc(I);
+  end;
+  if not HasDigits then Exit(False);
+  if Neg then V := -V;
+  Result := True;
+end;
+
+function TryPythonFloatParse(const S: string; out V: Double): Boolean;
+var
+  FS: TFormatSettings;
+begin
+  FS := DefaultFormatSettings;
+  FS.DecimalSeparator := '.';
+  FS.ThousandSeparator := #0;
+  Result := TryStrToFloat(Trim(S), V, FS);
+end;
+
+// Codepoint-aware (ADR-0025 convention): Chars is split into whole
+// characters via Utf8SplitChars and stripping compares whole characters,
+// not bytes -- byte-wise Pos() would falsely match a continuation byte
+// that happens to equal a byte inside a different multi-byte Chars
+// character, corrupting the UTF-8 (ground-truthed: "hiЫ"|trim("«") must
+// stay "hiЫ" unchanged -- "Ы" and "«" are unrelated codepoints that
+// happen to share a trailing byte).
+function TrimCharsBoth(const S, Chars: string): string;
+var
+  SChars, CharsChars: TGingerCharArray;
+  StartI, EndI, I: Integer;
+  Found: Boolean;
+begin
+  SChars := Utf8SplitChars(S);
+  CharsChars := Utf8SplitChars(Chars);
+  StartI := 0;
+  EndI := High(SChars);
+  repeat
+    Found := False;
+    if StartI > EndI then Break;
+    for I := 0 to High(CharsChars) do
+      if SChars[StartI] = CharsChars[I] then
+      begin
+        Found := True;
+        Break;
+      end;
+    if Found then Inc(StartI);
+  until not Found;
+  repeat
+    Found := False;
+    if EndI < StartI then Break;
+    for I := 0 to High(CharsChars) do
+      if SChars[EndI] = CharsChars[I] then
+      begin
+        Found := True;
+        Break;
+      end;
+    if Found then Dec(EndI);
+  until not Found;
+  Result := '';
+  for I := StartI to EndI do Result := Result + SChars[I];
+end;
+
+// Splits on bare "\n" only, like the rest of this codebase's known,
+// documented deviation from upstream's Unicode-aware str.splitlines()
+// (no \r handling) -- then drops a single trailing empty element the
+// way splitlines() drops the "line" that would follow a final newline,
+// without dropping genuine empty lines in the middle of the text.
+function SplitLinesOnLF(const S: string): TGingerCharArray;
+var
+  Parts: TGingerCharArray;
+  StartI, I, Cnt: Integer;
+begin
+  Cnt := 0;
+  SetLength(Parts, 0);
+  StartI := 1;
+  for I := 1 to Length(S) do
+    if S[I] = #10 then
+    begin
+      SetLength(Parts, Cnt + 1);
+      Parts[Cnt] := Copy(S, StartI, I - StartI);
+      Inc(Cnt);
+      StartI := I + 1;
+    end;
+  SetLength(Parts, Cnt + 1);
+  Parts[Cnt] := Copy(S, StartI, Length(S) - StartI + 1);
+  if (Length(Parts) > 0) and (Parts[High(Parts)] = '') then
+    SetLength(Parts, Length(Parts) - 1);
+  Result := Parts;
+end;
+
+// do_wordcount's upstream regex is "\w+" under Python's Unicode-aware re
+// (any Unicode letter/digit/underscore counts as a word character). This
+// codebase has no general Unicode category table (GingerUtf8's helpers
+// classify for case folding, not general word-ness), so a non-ASCII
+// character counts as a word character UNLESS it's in this small,
+// explicit deny-list of common punctuation/dash/quote/space codepoints
+// that are NOT \w upstream -- ground-truthed against a real Jinja render
+// ("Привет — мир"|wordcount == 2, not 3: the earlier "any non-ASCII byte
+// is a word character" approximation wrongly joined the em-dash onto a
+// word). Still not a full Unicode category table -- an uncommon
+// punctuation mark outside this list is a documented, accepted deviation.
+function IsWordByte(B: Byte): Boolean; inline;
+begin
+  Result := ((B >= Ord('0')) and (B <= Ord('9'))) or
+            ((B >= Ord('A')) and (B <= Ord('Z'))) or
+            ((B >= Ord('a')) and (B <= Ord('z'))) or
+            (B = Ord('_'));
+end;
+
+function IsWordChar(const Ch: string): Boolean;
+var
+  WS: UnicodeString;
+  Cp: Cardinal;
+begin
+  if Length(Ch) = 1 then Exit(IsWordByte(Ord(Ch[1])));
+  WS := Utf8ToUnicodeString(Ch);
+  if WS = '' then Exit(True);
+  Cp := Ord(WS[1]);
+  case Cp of
+    $00A0, $00AB, $00BB, $2010..$2015, $2018..$201F, $2022, $2026: Exit(False);
+  else
+    Exit(True);
+  end;
+end;
+
+// Count-bounded string replace: Count < 0 replaces every occurrence
+// (matching Python's str.replace(old, new, -1)); Count >= 0 replaces at
+// most that many, left to right. OldS = '' is left as a no-op rather than
+// reproducing Python's char-interleaving insert behavior for an empty
+// search string -- not exercised by do_replace's own ground-truthed cases.
+function ReplaceCount(const S, OldS, NewS: string; Count: Integer): string;
+var
+  P: Integer;
+  Remaining: string;
+begin
+  if OldS = '' then Exit(S);
+  if Count < 0 then Exit(StringReplace(S, OldS, NewS, [rfReplaceAll]));
+  Result := '';
+  Remaining := S;
+  while Count > 0 do
+  begin
+    P := Pos(OldS, Remaining);
+    if P = 0 then Break;
+    Result := Result + Copy(Remaining, 1, P - 1) + NewS;
+    Delete(Remaining, 1, P - 1 + Length(OldS));
+    Dec(Count);
+  end;
+  Result := Result + Remaining;
+end;
+
 { Builtin filters }
 
 // ADR-0022: keeps Safe unconditionally, autoescape or not -- matches
@@ -190,24 +454,19 @@ begin
   Result := GingerStr(Utf8Title(GingerToDisplayString(Value), Locale, TitlecaseWords));
 end;
 
+// ADR-0042: now goes through GingerBindFilterArgs, so "boolean" can be
+// given positionally (Args[1], e.g. "{{ false|default('no', true) }}")
+// as well as by keyword -- the original version only ever read it from
+// KwNames, ground-truthed as wrong against a real Jinja render.
 function FilterDefault(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
-  FallbackIsBoolean: Boolean;
-  I: Integer;
+  Bound: TGingerValueArray;
 begin
-  FallbackIsBoolean := False;
-  for I := 0 to High(KwNames) do
-    if (KwNames[I] = 'boolean') and (I <= High(KwValues)) then
-      FallbackIsBoolean := GingerIsTruthy(KwValues[I]);
-
-  if (Value.Kind = gvUndefined) or (FallbackIsBoolean and not GingerIsTruthy(Value)) then
-  begin
-    if Length(Args) > 0 then
-      Result := Args[0]
-    else
-      Result := GingerStr('');
-  end
+  Bound := GingerBindFilterArgs('default', Args, KwNames, KwValues,
+    ['default_value', 'boolean'], [GingerStr(''), GingerBool(False)]);
+  if (Value.Kind = gvUndefined) or (GingerIsTruthy(Bound[1]) and not GingerIsTruthy(Value)) then
+    Result := Bound[0]
   else
     Result := Value;
 end;
@@ -378,6 +637,484 @@ begin
       S := S + GingerEscapeHtml(Parts[I]).StrVal;
   end;
   Result := GingerSafeStr(S);
+end;
+
+function FilterAbs(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  case Value.Kind of
+    gvInt: Result := GingerInt(Abs(Value.IntVal));
+    gvFloat: Result := GingerFloat(Abs(Value.FloatVal));
+    gvBool: Result := GingerInt(Ord(Value.BoolVal));
+  else
+    raise EGingerEvalError.Create('Ginger: "abs" requires a number');
+  end;
+end;
+
+// Mirrors do_int: for a string, parse with the given base (default 10 --
+// the base does NOT auto-detect a 0x/0o/0b prefix unless it matches, or
+// Base=0 is passed explicitly); on failure fall through to float-parse
+// then Trunc ("42.23"|int -> 42, the "quirk" upstream's own docstring
+// names); any other failure, or an unsupported Value kind, returns the
+// (possibly positional-or-keyword, via the binder) default. Ground-
+// truthed: Undefined raises (matches real Jinja -- int(Undefined())
+// invokes Undefined's overridden __int__, which always raises), unlike
+// most other group-A filters where Undefined quietly renders empty.
+// Values outside Int64's range (Python ints are arbitrary precision;
+// this codebase's are not) raise explicitly rather than silently
+// wrapping or truncating garbage -- a documented, accepted deviation.
+function FilterInt(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  BaseV: Integer;
+  IV: Int64;
+  FV: Double;
+begin
+  if Value.Kind = gvUndefined then
+    raise EGingerEvalError.Create('Ginger: "int" requires a defined value');
+  Bound := GingerBindFilterArgs('int', Args, KwNames, KwValues,
+    ['default', 'base'], [GingerInt(0), GingerInt(10)]);
+  BaseV := GingerNumAsInt(Bound[1]);
+
+  if Value.Kind = gvString then
+  begin
+    if TryPythonIntParse(Value.StrVal, BaseV, IV) then Exit(GingerInt(IV));
+    if TryPythonFloatParse(Value.StrVal, FV) then
+    begin
+      if (FV > 9.2e18) or (FV < -9.2e18) then
+        raise EGingerEvalError.Create('Ginger: "int" literal exceeds the supported 64-bit integer range');
+      Exit(GingerInt(Trunc(FV)));
+    end;
+    Exit(Bound[0]);
+  end;
+  case Value.Kind of
+    gvInt: Exit(Value);
+    gvBool: Exit(GingerInt(Ord(Value.BoolVal)));
+    gvFloat: Exit(GingerInt(Trunc(Value.FloatVal)));
+  else
+    Exit(Bound[0]);
+  end;
+end;
+
+function FilterFloat(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  FV: Double;
+begin
+  if Value.Kind = gvUndefined then
+    raise EGingerEvalError.Create('Ginger: "float" requires a defined value');
+  Bound := GingerBindFilterArgs('float', Args, KwNames, KwValues,
+    ['default'], [GingerFloat(0.0)]);
+  case Value.Kind of
+    gvInt: Exit(GingerFloat(Value.IntVal));
+    gvBool: Exit(GingerFloat(Ord(Value.BoolVal)));
+    gvFloat: Exit(Value);
+    gvString:
+      if TryPythonFloatParse(Value.StrVal, FV) then Exit(GingerFloat(FV)) else Exit(Bound[0]);
+  else
+    Exit(Bound[0]);
+  end;
+end;
+
+function FilterString(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  if Value.Kind = gvString then
+    Result := Value
+  else
+    Result := GingerStr(GingerToDisplayString(Value));
+end;
+
+// Ground-truthed: a Safe subject stays Safe through |trim (Markup.strip()
+// returns Markup), same as |upper/|lower/|reverse above.
+function FilterTrim(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  S, Trimmed: string;
+  Safe: Boolean;
+begin
+  Bound := GingerBindFilterArgs('trim', Args, KwNames, KwValues,
+    ['chars'], [GingerUndefined]);
+  S := GingerToDisplayString(Value);
+  Safe := (Value.Kind = gvString) and Value.Safe;
+  if Bound[0].Kind = gvUndefined then
+    Trimmed := SysUtils.Trim(S)
+  else
+    Trimmed := TrimCharsBoth(S, GingerToDisplayString(Bound[0]));
+  if Safe then Result := GingerSafeStr(Trimmed) else Result := GingerStr(Trimmed);
+end;
+
+// Exact port of CPython's str.center() padding formula (left gets the
+// smaller half on an odd margin, biased by width's own parity) -- ground-
+// truthed against a real Jinja render. Codepoint-aware via Utf8Length so
+// e.g. Cyrillic text centers correctly; padding itself is plain ASCII
+// spaces, same as upstream's center().
+function FilterCenter(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  S: string;
+  Width, SLen, Marg, Left, Right: Integer;
+  Safe: Boolean;
+begin
+  Bound := GingerBindFilterArgs('center', Args, KwNames, KwValues,
+    ['width'], [GingerInt(80)]);
+  Width := GingerNumAsInt(Bound[0]);
+  S := GingerToDisplayString(Value);
+  Safe := (Value.Kind = gvString) and Value.Safe;
+  SLen := Utf8Length(S);
+  if SLen >= Width then
+  begin
+    if Safe then Exit(GingerSafeStr(S)) else Exit(GingerStr(S));
+  end;
+  Marg := Width - SLen;
+  Left := (Marg div 2) + (Marg and Width and 1);
+  Right := Marg - Left;
+  S := StringOfChar(' ', Left) + S + StringOfChar(' ', Right);
+  if Safe then Result := GingerSafeStr(S) else Result := GingerStr(S);
+end;
+
+// Mirrors do_indent: a trailing "\n" is appended first (upstream's own
+// "quirk...for splitlines"), lines are indented except the first (unless
+// First) and blank ones (unless Blank), then joined back on "\n". Uses
+// SplitLinesOnLF's documented \n-only deviation, same as the rest of this
+// codebase.
+function FilterIndent(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  Indention, S, Rv: string;
+  First, Blank: Boolean;
+  Lines: TGingerCharArray;
+  I: Integer;
+begin
+  Bound := GingerBindFilterArgs('indent', Args, KwNames, KwValues,
+    ['width', 'first', 'blank'], [GingerInt(4), GingerBool(False), GingerBool(False)]);
+  if Bound[0].Kind = gvString then
+    Indention := Bound[0].StrVal
+  else
+    Indention := StringOfChar(' ', GingerNumAsInt(Bound[0]));
+  First := GingerIsTruthy(Bound[1]);
+  Blank := GingerIsTruthy(Bound[2]);
+
+  S := GingerToDisplayString(Value) + #10;
+  Lines := SplitLinesOnLF(S);
+
+  if Length(Lines) = 0 then
+    Rv := ''
+  else if Blank then
+  begin
+    Rv := Lines[0];
+    for I := 1 to High(Lines) do
+      Rv := Rv + #10 + Indention + Lines[I];
+  end
+  else
+  begin
+    Rv := Lines[0];
+    for I := 1 to High(Lines) do
+    begin
+      Rv := Rv + #10;
+      if Lines[I] <> '' then
+        Rv := Rv + Indention + Lines[I]
+      else
+        Rv := Rv + Lines[I];
+    end;
+  end;
+
+  if First then Rv := Indention + Rv;
+  if (Value.Kind = gvString) and Value.Safe then
+    Result := GingerSafeStr(Rv)
+  else
+    Result := GingerStr(Rv);
+end;
+
+function FilterReverse(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Chars: TGingerCharArray;
+  I, N: Integer;
+  S: string;
+  NewList: TGingerValueArray;
+  NewKeys: array of string;
+  NewVals: TGingerValueArray;
+begin
+  case Value.Kind of
+    gvString:
+    begin
+      Chars := Utf8SplitChars(Value.StrVal);
+      S := '';
+      for I := High(Chars) downto 0 do S := S + Chars[I];
+      if Value.Safe then Exit(GingerSafeStr(S)) else Exit(GingerStr(S));
+    end;
+    gvList:
+    begin
+      N := Length(Value.ListVal);
+      SetLength(NewList, N);
+      for I := 0 to N - 1 do NewList[I] := Value.ListVal[N - 1 - I];
+      Exit(GingerList(NewList));
+    end;
+    gvDict:
+    begin
+      N := Length(Value.DictKeys);
+      SetLength(NewKeys, N);
+      SetLength(NewVals, N);
+      for I := 0 to N - 1 do
+      begin
+        NewKeys[I] := Value.DictKeys[N - 1 - I];
+        NewVals[I] := Value.DictVals[N - 1 - I];
+      end;
+      Result := Value;
+      Result.DictKeys := NewKeys;
+      Result.DictVals := NewVals;
+    end;
+    // Ground-truthed: upstream's default Undefined has __len__/__getitem__,
+    // so reversed() on it yields nothing rather than raising -- "reverse"
+    // on Undefined is empty, matching |list on Undefined above.
+    gvUndefined: Result := GingerList([]);
+  else
+    raise EGingerEvalError.Create('Ginger: "reverse" requires a string, list, or dict');
+  end;
+end;
+
+function FilterList(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Chars: TGingerCharArray;
+  I: Integer;
+  Items: TGingerValueArray;
+begin
+  case Value.Kind of
+    gvString:
+    begin
+      Chars := Utf8SplitChars(Value.StrVal);
+      SetLength(Items, Length(Chars));
+      for I := 0 to High(Chars) do Items[I] := GingerStr(Chars[I]);
+      Result := GingerList(Items);
+    end;
+    gvList: Result := GingerList(Copy(Value.ListVal, 0, Length(Value.ListVal)));
+    gvDict:
+    begin
+      SetLength(Items, Length(Value.DictKeys));
+      for I := 0 to High(Value.DictKeys) do Items[I] := GingerStr(Value.DictKeys[I]);
+      Result := GingerList(Items);
+    end;
+    gvUndefined: Result := GingerList([]);
+  else
+    raise EGingerEvalError.Create('Ginger: "list" requires an iterable');
+  end;
+end;
+
+// Mirrors do_forceescape: unconditionally re-escapes the literal display
+// text, even when Value is already Safe -- deliberately double-escapes,
+// matching upstream's own docstring ("will probably double escape").
+function FilterForceEscape(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := GingerEscapeHtml(GingerToDisplayString(Value));
+end;
+
+// Mirrors do_truncate (with upstream's current default leeway of 5, not
+// the older 0). Codepoint-aware cut via Utf8SplitChars; killwords=false
+// backtracks to the last ASCII space in the cut region (rsplit(' ',1)[0]
+// semantics -- keep the whole cut if no space is found), byte-scanning for
+// ' ' is UTF-8-safe since a space byte never appears inside a multi-byte
+// codepoint.
+function FilterTruncate(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  LengthP, Leeway, SLen, CutLen, I, P: Integer;
+  KillWords, Safe: Boolean;
+  EndStr, S, Cut: string;
+  Chars: TGingerCharArray;
+begin
+  Bound := GingerBindFilterArgs('truncate', Args, KwNames, KwValues,
+    ['length', 'killwords', 'end', 'leeway'],
+    [GingerInt(255), GingerBool(False), GingerStr('...'), GingerInt(5)]);
+  LengthP := GingerNumAsInt(Bound[0]);
+  KillWords := GingerIsTruthy(Bound[1]);
+  EndStr := GingerToDisplayString(Bound[2]);
+  Leeway := GingerNumAsInt(Bound[3]);
+
+  S := GingerToDisplayString(Value);
+  Safe := (Value.Kind = gvString) and Value.Safe;
+  Chars := Utf8SplitChars(S);
+  SLen := Length(Chars);
+
+  // Ground-truthed: a Safe subject that fits unchanged stays Safe (no
+  // truncation happened at all, so nothing to escape), and a Safe
+  // subject that IS cut also stays Safe through the cut + appended end
+  // marker -- mirrors Markup slicing/rsplit/"+" all staying Markup.
+  if SLen <= LengthP + Leeway then
+  begin
+    if Safe then Exit(GingerSafeStr(S)) else Exit(GingerStr(S));
+  end;
+
+  CutLen := LengthP - Utf8Length(EndStr);
+  if CutLen < 0 then CutLen := 0;
+
+  Cut := '';
+  for I := 0 to CutLen - 1 do
+    if I < SLen then Cut := Cut + Chars[I];
+
+  if not KillWords then
+  begin
+    P := 0;
+    for I := Length(Cut) downto 1 do
+      if Cut[I] = ' ' then
+      begin
+        P := I;
+        Break;
+      end;
+    if P > 0 then Cut := Copy(Cut, 1, P - 1);
+  end;
+
+  if Safe then
+    Result := GingerSafeStr(Cut + EndStr)
+  else
+    Result := GingerStr(Cut + EndStr);
+end;
+
+// Exact port of do_filesizeformat's decimal/binary prefix-table algorithm.
+function FilterFileSizeFormat(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  Binary: Boolean;
+  Bytes, Base, UnitV: Double;
+  Prefixes: array[0..7] of string;
+  I: Integer;
+  FS: TFormatSettings;
+begin
+  if Value.Kind = gvUndefined then
+    raise EGingerEvalError.Create('Ginger: "filesizeformat" requires a defined value');
+  Bound := GingerBindFilterArgs('filesizeformat', Args, KwNames, KwValues,
+    ['binary'], [GingerBool(False)]);
+  Binary := GingerIsTruthy(Bound[0]);
+  FS := DefaultFormatSettings;
+  FS.DecimalSeparator := '.';
+  // Ground-truthed: upstream calls float(value), so a numeric STRING
+  // ("1000"|filesizeformat -> "1.0 kB") must parse the same way |float
+  // does, not go through GingerNumAsFloat (which only handles already-
+  // numeric kinds).
+  if Value.Kind = gvString then
+  begin
+    if not TryPythonFloatParse(Value.StrVal, Bytes) then
+      raise EGingerEvalError.Create('Ginger: "filesizeformat" requires a number');
+  end
+  else
+    Bytes := GingerNumAsFloat(Value);
+  if Binary then
+  begin
+    Base := 1024;
+    Prefixes[0] := 'KiB'; Prefixes[1] := 'MiB'; Prefixes[2] := 'GiB'; Prefixes[3] := 'TiB';
+    Prefixes[4] := 'PiB'; Prefixes[5] := 'EiB'; Prefixes[6] := 'ZiB'; Prefixes[7] := 'YiB';
+  end
+  else
+  begin
+    Base := 1000;
+    Prefixes[0] := 'kB'; Prefixes[1] := 'MB'; Prefixes[2] := 'GB'; Prefixes[3] := 'TB';
+    Prefixes[4] := 'PB'; Prefixes[5] := 'EB'; Prefixes[6] := 'ZB'; Prefixes[7] := 'YB';
+  end;
+
+  if Bytes = 1 then Exit(GingerStr('1 Byte'));
+  if Bytes < Base then Exit(GingerStr(IntToStr(Trunc(Bytes)) + ' Bytes'));
+
+  UnitV := 0;
+  for I := 0 to 7 do
+  begin
+    UnitV := Power(Base, I + 2);
+    if Bytes < UnitV then
+      Exit(GingerStr(FormatFloat('0.0', Base * Bytes / UnitV, FS) + ' ' + Prefixes[I]));
+  end;
+  Result := GingerStr(FormatFloat('0.0', Base * Bytes / UnitV, FS) + ' ' + Prefixes[7]);
+end;
+
+function FilterWordCount(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Chars: TGingerCharArray;
+  I, Count: Integer;
+  InWord: Boolean;
+begin
+  Chars := Utf8SplitChars(GingerToDisplayString(Value));
+  Count := 0;
+  InWord := False;
+  for I := 0 to High(Chars) do
+  begin
+    if IsWordChar(Chars[I]) then
+    begin
+      if not InWord then
+      begin
+        Inc(Count);
+        InWord := True;
+      end;
+    end
+    else
+      InWord := False;
+  end;
+  Result := GingerInt(Count);
+end;
+
+// ADR-0042: registered as an eval-ctx filter -- mirrors do_replace exactly,
+// including the real Markup.replace() auto-escaping semantics it relies
+// on (ground-truthed against a real Jinja render under autoescape, not
+// inferred from the source alone): the "old"/search text is always used
+// literally, never escaped; the "new"/replacement text gets HTML-escaped
+// only when the result is going to be Safe and "new" isn't already Safe
+// itself; "s" is forced through escape() (becoming Safe) when "old" is
+// Safe, or "new" is Safe while "s" itself isn't -- otherwise s's own
+// Safe flag (and un-escaped text) just passes through.
+function FilterReplace(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  OldV, NewV, CountV: TGingerValue;
+  OldSafe, NewSafe, SSafe, Condition, ResultSafe: Boolean;
+  SText, OldText, NewText, ResultText: string;
+  Count: Integer;
+begin
+  Bound := GingerBindFilterArgs('replace', Args, KwNames, KwValues,
+    ['old', 'new', 'count'], [GingerUndefined, GingerUndefined, GingerUndefined]);
+  OldV := Bound[0];
+  NewV := Bound[1];
+  CountV := Bound[2];
+  if CountV.Kind = gvUndefined then Count := -1 else Count := GingerNumAsInt(CountV);
+
+  if not Autoescape then
+  begin
+    ResultText := ReplaceCount(GingerToDisplayString(Value), GingerToDisplayString(OldV),
+      GingerToDisplayString(NewV), Count);
+    Exit(GingerStr(ResultText));
+  end;
+
+  OldSafe := (OldV.Kind = gvString) and OldV.Safe;
+  NewSafe := (NewV.Kind = gvString) and NewV.Safe;
+  SSafe := (Value.Kind = gvString) and Value.Safe;
+  Condition := OldSafe or (NewSafe and not SSafe);
+  ResultSafe := Condition or SSafe;
+
+  if Condition then
+    SText := GingerEscapeHtml(GingerToDisplayString(Value)).StrVal
+  else
+    SText := GingerToDisplayString(Value);
+
+  OldText := GingerToDisplayString(OldV);
+
+  if ResultSafe and not NewSafe then
+    NewText := GingerEscapeHtml(GingerToDisplayString(NewV)).StrVal
+  else
+    NewText := GingerToDisplayString(NewV);
+
+  ResultText := ReplaceCount(SText, OldText, NewText, Count);
+  if ResultSafe then
+    Result := GingerSafeStr(ResultText)
+  else
+    Result := GingerStr(ResultText);
 end;
 
 { Builtin tests }
@@ -659,6 +1396,20 @@ begin
   GingerRegisterFilter('safe', @FilterSafe);
   GingerRegisterFilter('escape', @FilterEscape);
   GingerRegisterFilter('e', @FilterEscape);
+  GingerRegisterFilter('abs', @FilterAbs);
+  GingerRegisterFilter('int', @FilterInt);
+  GingerRegisterFilter('float', @FilterFloat);
+  GingerRegisterFilter('string', @FilterString);
+  GingerRegisterFilter('trim', @FilterTrim);
+  GingerRegisterFilter('center', @FilterCenter);
+  GingerRegisterFilter('indent', @FilterIndent);
+  GingerRegisterFilter('reverse', @FilterReverse);
+  GingerRegisterFilter('list', @FilterList);
+  GingerRegisterFilter('forceescape', @FilterForceEscape);
+  GingerRegisterFilter('truncate', @FilterTruncate);
+  GingerRegisterFilter('filesizeformat', @FilterFileSizeFormat);
+  GingerRegisterFilter('wordcount', @FilterWordCount);
+  GingerRegisterEvalCtxFilter('replace', @FilterReplace);
 
   GingerRegisterTest('defined', @TestDefined);
   GingerRegisterTest('undefined', @TestUndefined);

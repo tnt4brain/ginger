@@ -152,18 +152,27 @@ without a documented reason.
 
 ### Deliberate divergences (opt-in)
 
-A couple of behaviors depart from upstream Jinja2 on purpose, gated
+A handful of behaviors depart from upstream Jinja2 on purpose, gated
 behind an explicit opt-in so a template that doesn't ask for them
 behaves exactly like real Jinja:
 
 - `Ctx.TitlecaseWords` — the `title` filter uses true Unicode
-  titlecasing (e.g. for digraphs) instead of a plain uppercase-first
-  rule, only when set.
-- `Ctx.Locale = 'nl'` — applies Dutch "ij" digraph capitalization
-  rules to `title`/`capitalize`, only for that locale.
+  titlecasing instead of a plain uppercase-first rule, only when set.
+  This also covers the Latin digraphs used in Serbian/Croatian
+  orthography (dž/lj/nj) and Czech/Slovak dz, each mapped to its own
+  distinct titlecase codepoint rather than plain uppercase — no
+  separate locale needed, since these are specific precomposed
+  codepoints, not a language-wide rule.
+- `Ctx.Locale = 'tr'` / `'az'` — Turkish/Azeri "dotted/dotless I"
+  casing exceptions (plain ASCII `I`/`i` map differently than
+  Unicode's locale-independent default).
+- `Ctx.Locale = 'lt'` — Lithuanian casing exceptions (dot-above
+  preservation/removal around accented letters).
+- `Ctx.Locale = 'nl'` — Dutch "ij" digraph capitalization rules for
+  `title`/`capitalize`.
 
-See the relevant ADRs under `docs/adr/` for the ground-truthed details
-of each.
+See the relevant ADRs under `docs/adr/` (ADR-0027 through ADR-0031)
+for the ground-truthed details of each.
 
 ## Integrating with a web framework: mORMot2 / Brook
 

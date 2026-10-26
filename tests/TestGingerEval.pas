@@ -139,6 +139,27 @@ type
     procedure TestFilterSelectWithTestArgument;
     procedure TestFilterMapWithFilterName;
     procedure TestFilterMapWithFilterNameAndArgument;
+    // ADR-0046: filters-parity group E.
+    procedure TestFilterRoundCommonOnFloat;
+    procedure TestFilterRoundCeilAndFloor;
+    procedure TestFilterRoundCommonOnIntIsNoOp;
+    procedure TestFilterRoundCeilPromotesIntToFloat;
+    procedure TestFilterRoundInvalidMethodRaises;
+    procedure TestFilterFormatPositional;
+    procedure TestFilterFormatLiteralPercent;
+    procedure TestFilterFormatKeywordArgsRaises;
+    procedure TestFilterToJsonScalarsAndCollections;
+    procedure TestFilterToJsonSortsDictKeys;
+    procedure TestFilterToJsonEscapesHtmlUnsafeChars;
+    procedure TestFilterToJsonNonAsciiEscapesAsUnicode;
+    procedure TestFilterToJsonIndent;
+    procedure TestFilterToJsonUndefinedRaises;
+    procedure TestFilterUrlEncodeString;
+    procedure TestFilterUrlEncodeDict;
+    procedure TestFilterUrlEncodePlainListRaises;
+    procedure TestFilterXmlAttrSkipsNoneAndUndefined;
+    procedure TestFilterXmlAttrInvalidKeyRaises;
+    procedure TestFilterStripTagsCollapsesWhitespace;
   end;
 
 implementation
@@ -1092,6 +1113,155 @@ end;
 procedure TTestGingerEval.TestFilterMapWithFilterNameAndArgument;
 begin
   AssertEquals('[''a'', ''b'']', EvalStr('["  a ", " b  "]|map("trim")|list'));
+end;
+
+procedure TTestGingerEval.TestFilterRoundCommonOnFloat;
+begin
+  AssertEquals('43.0', EvalStr('42.55|round'));
+  AssertEquals('42.5', EvalStr('42.55|round(1)'));
+  AssertEquals('2.0', EvalStr('2.5|round'));
+end;
+
+procedure TTestGingerEval.TestFilterRoundCeilAndFloor;
+begin
+  AssertEquals('42.5', EvalStr('42.55|round(1, "floor")'));
+  AssertEquals('42.6', EvalStr('42.55|round(1, "ceil")'));
+end;
+
+procedure TTestGingerEval.TestFilterRoundCommonOnIntIsNoOp;
+begin
+  AssertEquals('1', EvalStr('1|round'));
+  AssertEquals('1', EvalStr('1|round(2)'));
+end;
+
+procedure TTestGingerEval.TestFilterRoundCeilPromotesIntToFloat;
+begin
+  AssertEquals('1.0', EvalStr('1|round(0, "ceil")'));
+end;
+
+procedure TTestGingerEval.TestFilterRoundInvalidMethodRaises;
+begin
+  try
+    EvalStr('1|round(0, "bogus")');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+procedure TTestGingerEval.TestFilterFormatPositional;
+begin
+  AssertEquals('Hello, World!', EvalStr('"%s, %s!"|format("Hello", "World")'));
+  AssertEquals('3 items', EvalStr('"%d items"|format(3)'));
+end;
+
+procedure TTestGingerEval.TestFilterFormatLiteralPercent;
+begin
+  AssertEquals('100%', EvalStr('"100%%"|format()'));
+end;
+
+procedure TTestGingerEval.TestFilterFormatKeywordArgsRaises;
+begin
+  try
+    EvalStr('"%(x)s"|format(x=1)');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+procedure TTestGingerEval.TestFilterToJsonScalarsAndCollections;
+begin
+  AssertEquals('[1, "a", 2.5]', EvalStr('[1, "a", 2.5]|tojson'));
+  AssertEquals('{}', EvalStr('{}|tojson'));
+  AssertEquals('null', EvalStr('none|tojson'));
+  AssertEquals('true', EvalStr('true|tojson'));
+end;
+
+// Ground-truthed: tojson sorts dict keys alphabetically by default
+// (environment.policies["json.dumps_kwargs"] defaults to
+// {"sort_keys": True}), regardless of insertion order.
+procedure TTestGingerEval.TestFilterToJsonSortsDictKeys;
+begin
+  AssertEquals('{"a": 1, "b": 2}', EvalStr('{"b": 2, "a": 1}|tojson'));
+end;
+
+// Ground-truthed: tojson escapes <, >, &, and ' as </>/&/
+// ' even though plain JSON doesn't require it -- the extra pass
+// htmlsafe_json_dumps applies on top of plain json.dumps, so the result is
+// safe to embed inside an HTML <script> tag.
+procedure TTestGingerEval.TestFilterToJsonEscapesHtmlUnsafeChars;
+var
+  BSlash: string;
+begin
+  BSlash := Chr(92);
+  AssertEquals('"a' + BSlash + 'u003cb' + BSlash + 'u003e' + BSlash + 'u0026c' + BSlash + 'u0027d"',
+    EvalStr('"a<b>&c''d"|tojson'));
+end;
+
+procedure TTestGingerEval.TestFilterToJsonNonAsciiEscapesAsUnicode;
+var
+  BSlash: string;
+begin
+  BSlash := Chr(92);
+  AssertEquals('"' + BSlash + 'u043f' + BSlash + 'u0440' + BSlash + 'u0438' + BSlash + 'u0432' +
+    BSlash + 'u0435' + BSlash + 'u0442"', EvalStr('"привет"|tojson'));
+end;
+
+procedure TTestGingerEval.TestFilterToJsonIndent;
+begin
+  AssertEquals('[' + Chr(10) + '  1,' + Chr(10) + '  2' + Chr(10) + ']',
+    EvalStr('[1, 2]|tojson(indent=2)'));
+end;
+
+procedure TTestGingerEval.TestFilterToJsonUndefinedRaises;
+begin
+  try
+    EvalStr('(undefined)|tojson');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+procedure TTestGingerEval.TestFilterUrlEncodeString;
+begin
+  AssertEquals('a%20b/c', EvalStr('"a b/c"|urlencode'));
+end;
+
+procedure TTestGingerEval.TestFilterUrlEncodeDict;
+begin
+  AssertEquals('class=my', EvalStr('{"class": "my"}|urlencode'));
+end;
+
+procedure TTestGingerEval.TestFilterUrlEncodePlainListRaises;
+begin
+  try
+    EvalStr('["a", "b"]|urlencode');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+procedure TTestGingerEval.TestFilterXmlAttrSkipsNoneAndUndefined;
+begin
+  AssertEquals(' class="my" id="x"', EvalStr('{"class": "my", "missing": none, "id": "x"}|xmlattr'));
+end;
+
+procedure TTestGingerEval.TestFilterXmlAttrInvalidKeyRaises;
+begin
+  try
+    EvalStr('{"bad key": "x"}|xmlattr');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
+end;
+
+procedure TTestGingerEval.TestFilterStripTagsCollapsesWhitespace;
+begin
+  AssertEquals('hi there', EvalStr('"<b>hi</b>  <i>there</i>"|striptags'));
 end;
 
 initialization

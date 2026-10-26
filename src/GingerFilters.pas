@@ -2053,6 +2053,540 @@ begin
   Result := GingerList(Pairs);
 end;
 
+// Increments a digit string ("999" -> "1000") -- used by GingerRoundCommon
+// to round a decimal string up by one unit in its last kept place.
+function GingerIncrementDigitString(const S: string): string;
+var
+  Digits: string;
+  I: Integer;
+  Carry: Boolean;
+begin
+  Digits := S;
+  Carry := True;
+  I := Length(Digits);
+  while (I >= 1) and Carry do
+  begin
+    if Digits[I] = '9' then
+      Digits[I] := '0'
+    else
+    begin
+      Digits[I] := Chr(Ord(Digits[I]) + 1);
+      Carry := False;
+    end;
+    Dec(I);
+  end;
+  if Carry then
+    Digits := '1' + Digits;
+  Result := Digits;
+end;
+
+// Ground-truthed against do_round: "common" on an int input returns that
+// SAME int unchanged, at any precision (Python's round(int, n) is a no-op) --
+// only "ceil"/"floor" promote an int to a float, since they always divide
+// (true division is always float in Python 3, even int/int).
+//
+// "common" must match Python's round(), which is a *correctly-rounded*
+// decimal rounding of the Double's true binary value, with round-half-
+// to-even tie-breaking -- genuinely harder than either obvious shortcut:
+// - A naive scale/Round/unscale through floating point (X * 10^precision,
+//   then Round) FAILS: 42.55|round(1) must give 42.5, because the nearest
+//   Double to the literal 42.55 is actually 42.549999999999997... --
+//   just below the decimal midpoint. But multiplying that Double by 10
+//   (even widened to FPC's "Extended", which is just Double again on
+//   x86_64) lands EXACTLY on 425.5, a clean tie that erases the very
+//   sub-ulp information needed to see which side of the midpoint the
+//   true value is on, and Round()'s tie-break then picks the wrong side.
+// - Reading digits straight out of FormatFloat (no manual tie handling)
+//   fails the *other* way: FormatFloat itself rounds half-away-from-zero,
+//   not half-to-even, so 2.5|round gives 3 instead of Python's 2.
+// The fix: format X with many MORE decimal digits than requested
+// (Precision + 25 -- comfortably past a Double's ~17 significant-digit
+// precision), so the extra digits reveal whether the true value sits
+// exactly on the rounding boundary or merely close to it (42.55's extra
+// digits trail off as ...49999999999999715..., clearly below the
+// boundary; 2.5's extra digits are all exactly zero, a genuine tie).
+// Only a genuine tie (the digit right after the kept precision is '5'
+// and every digit after THAT is '0') gets round-half-to-even; any other
+// case rounds toward whichever side the extra digits actually point to.
+function GingerRoundCommon(X: Double; Precision: Integer): Double;
+const
+  ExtraDigits = 25;
+var
+  S, IntPart, FracPart, AllDigits: string;
+  FS: TFormatSettings;
+  DotPos, KeepLen, I: Integer;
+  RoundUp, Negative: Boolean;
+  LastKept: Char;
+begin
+  if Precision < 0 then
+    // Negative precision (round to tens/hundreds/...): no direct
+    // FormatFloat spec for this, fall back to the scale/Round/unscale
+    // approach -- an accepted, documented gap, since no ground-truthed
+    // test exercises this path and it is far less exposed to the
+    // representation-error edge the precision>=0 path above had to fix.
+    Exit(Round(X * IntPower(10, Precision)) / IntPower(10, Precision));
+
+  Negative := X < 0;
+  FS := DefaultFormatSettings;
+  FS.DecimalSeparator := '.';
+  FS.ThousandSeparator := #0;
+  S := FormatFloat('0.' + StringOfChar('0', Precision + ExtraDigits), Abs(X), FS);
+  DotPos := Pos('.', S);
+  IntPart := Copy(S, 1, DotPos - 1);
+  FracPart := Copy(S, DotPos + 1, Length(S) - DotPos);
+
+  KeepLen := Precision;
+  RoundUp := False;
+  if KeepLen < Length(FracPart) then
+  begin
+    if FracPart[KeepLen + 1] > '5' then
+      RoundUp := True
+    else if FracPart[KeepLen + 1] = '5' then
+    begin
+      RoundUp := False;
+      for I := KeepLen + 2 to Length(FracPart) do
+        if FracPart[I] <> '0' then
+        begin
+          RoundUp := True;
+          Break;
+        end;
+      if not RoundUp then
+      begin
+        // Genuine tie: round-half-to-even on the last kept digit.
+        if KeepLen = 0 then
+          LastKept := IntPart[Length(IntPart)]
+        else
+          LastKept := FracPart[KeepLen];
+        RoundUp := (Ord(LastKept) - Ord('0')) mod 2 <> 0;
+      end;
+    end;
+  end;
+
+  AllDigits := IntPart + Copy(FracPart, 1, KeepLen);
+  if RoundUp then
+    AllDigits := GingerIncrementDigitString(AllDigits);
+
+  if KeepLen = 0 then
+    S := AllDigits
+  else
+    S := Copy(AllDigits, 1, Length(AllDigits) - KeepLen) + '.' +
+      Copy(AllDigits, Length(AllDigits) - KeepLen + 1, KeepLen);
+  Result := StrToFloat(S, FS);
+  if Negative then
+    Result := -Result;
+end;
+
+function FilterRound(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  Precision: Integer;
+  Method: string;
+  X, Scale: Double;
+begin
+  Bound := GingerBindFilterArgs('round', Args, KwNames, KwValues,
+    ['precision', 'method'], [GingerInt(0), GingerStr('common')]);
+  Precision := GingerNumAsInt(Bound[0]);
+  Method := GingerToDisplayString(Bound[1]);
+  if not ((Method = 'common') or (Method = 'ceil') or (Method = 'floor')) then
+    raise EGingerEvalError.Create('Ginger: "round" method must be common, ceil or floor');
+  if not (Value.Kind in [gvInt, gvFloat, gvBool]) then
+    raise EGingerEvalError.Create('Ginger: "round" requires a number');
+  if (Method = 'common') and (Value.Kind in [gvInt, gvBool]) then
+    Exit(GingerInt(GingerNumAsInt(Value)));
+  X := GingerNumAsFloat(Value);
+  if Method = 'common' then
+    Exit(GingerFloat(GingerRoundCommon(X, Precision)));
+  Scale := IntPower(10, Precision);
+  if Method = 'ceil' then
+    Result := GingerFloat(Ceil(X * Scale) / Scale)
+  else
+    Result := GingerFloat(Floor(X * Scale) / Scale);
+end;
+
+// Printf-style "%s, %s!"|format(a, b) -- ground-truthed against do_format.
+// Documented, accepted subset: only %s/%r (display text), %d/%i (integer),
+// %f (fixed 6-decimal, printf's own default precision), and a literal %%
+// are supported; named "%(key)s" substitution (Python's dict-keyed mode)
+// is not implemented at all -- raises explicitly rather than silently
+// mishandling it, since upstream's keyword-argument mode needs it.
+function FilterFormat(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  S, Out_: string;
+  I, ArgIdx: Integer;
+  Spec: Char;
+begin
+  if Length(KwNames) > 0 then
+    raise EGingerEvalError.Create('Ginger: "format" with keyword ("%(name)s") arguments is not yet supported');
+  S := GingerToDisplayString(Value);
+  Out_ := '';
+  ArgIdx := 0;
+  I := 1;
+  while I <= Length(S) do
+  begin
+    if (S[I] = '%') and (I < Length(S)) then
+    begin
+      Spec := S[I + 1];
+      if Spec = '%' then
+      begin
+        Out_ := Out_ + '%';
+        Inc(I, 2);
+        Continue;
+      end;
+      if ArgIdx > High(Args) then
+        raise EGingerEvalError.Create('Ginger: "format" not enough arguments');
+      case Spec of
+        's', 'r': Out_ := Out_ + GingerToDisplayString(Args[ArgIdx]);
+        'd', 'i': Out_ := Out_ + IntToStr(GingerNumAsInt(Args[ArgIdx]));
+        'f': Out_ := Out_ + FormatFloat('0.000000', GingerNumAsFloat(Args[ArgIdx]));
+      else
+        raise EGingerEvalError.CreateFmt('Ginger: "format" unsupported format spec "%%%s"', [Spec]);
+      end;
+      Inc(ArgIdx);
+      Inc(I, 2);
+    end
+    else
+    begin
+      Out_ := Out_ + S[I];
+      Inc(I);
+    end;
+  end;
+  Result := GingerStr(Out_);
+end;
+
+// JSON string-escaping, ground-truthed against htmlsafe_json_dumps: plain
+// json.dumps's own escapes (quote/backslash/control chars), PLUS every
+// non-ASCII codepoint as \uXXXX (ensure_ascii=True, json.dumps's default --
+// Utf8ToUnicodeString's UTF-16 code units are exactly what \uXXXX wants, so
+// an astral codepoint's surrogate pair falls out for free), PLUS the extra
+// HTML-unsafe-character pass htmlsafe_json_dumps applies on top of plain
+// JSON (<, >, &, ' as </>/&/' -- JSON itself doesn't
+// require escaping any of these, but rendering raw JSON inside an HTML
+// <script> tag does).
+function GingerJsonEscapeString(const S: string): string;
+const
+  BSlash = Chr(92);
+var
+  WS: UnicodeString;
+  I: Integer;
+  Code: Word;
+begin
+  WS := Utf8ToUnicodeString(S);
+  Result := '"';
+  for I := 1 to Length(WS) do
+  begin
+    Code := Ord(WS[I]);
+    case Code of
+      34: Result := Result + BSlash + '"';
+      92: Result := Result + BSlash + BSlash;
+      8: Result := Result + BSlash + 'b';
+      9: Result := Result + BSlash + 't';
+      10: Result := Result + BSlash + 'n';
+      12: Result := Result + BSlash + 'f';
+      13: Result := Result + BSlash + 'r';
+      Ord('<'): Result := Result + BSlash + 'u003c';
+      Ord('>'): Result := Result + BSlash + 'u003e';
+      Ord('&'): Result := Result + BSlash + 'u0026';
+      39: Result := Result + BSlash + 'u0027';
+    else
+      if (Code < 32) or (Code > 126) then
+        Result := Result + BSlash + 'u' + LowerCase(IntToHex(Code, 4))
+      else
+        Result := Result + Chr(Code);
+    end;
+  end;
+  Result := Result + '"';
+end;
+
+// Joins pre-rendered JSON member strings the same way json.dumps(indent=N)
+// does: each member on its own line, indented by (Depth+1)*Indent spaces,
+// the closing bracket back at Depth*Indent -- or, with no indent, Python's
+// default compact ", "/": " separators (already baked into each member
+// string by the caller for ": ").
+function GingerJsonJoin(const Parts: array of string; OpenCh, CloseCh: Char;
+  Indent, Depth: Integer): string;
+var
+  I: Integer;
+  Pad, PadInner: string;
+begin
+  if Length(Parts) = 0 then
+  begin
+    Result := OpenCh + CloseCh;
+    Exit;
+  end;
+  if Indent > 0 then
+  begin
+    Pad := StringOfChar(' ', Indent * Depth);
+    PadInner := StringOfChar(' ', Indent * (Depth + 1));
+    Result := OpenCh + #10;
+    for I := 0 to High(Parts) do
+    begin
+      Result := Result + PadInner + Parts[I];
+      if I < High(Parts) then Result := Result + ',';
+      Result := Result + #10;
+    end;
+    Result := Result + Pad + CloseCh;
+  end
+  else
+  begin
+    Result := OpenCh;
+    for I := 0 to High(Parts) do
+    begin
+      if I > 0 then Result := Result + ', ';
+      Result := Result + Parts[I];
+    end;
+    Result := Result + CloseCh;
+  end;
+end;
+
+// Ground-truthed against htmlsafe_json_dumps/do_tojson: list order is
+// insertion order, but dict/object order is NOT -- do_tojson merges
+// environment.policies["json.dumps_kwargs"], which DEFAULTS to
+// {"sort_keys": True} (jinja2.defaults.DEFAULT_POLICIES), onto the
+// json.dumps() call, so a dict's keys come out alphabetically sorted
+// unless the policy is changed -- confirmed by an actual Jinja render
+// ({'b':2,'a':1}|tojson -> '{"a": 1, "b": 2}'), not assumed from
+// json.dumps' own (unsorted-by-default) behavior. Ginger has no
+// environment-policies mechanism, so this always sorts, matching the
+// upstream *default* rather than making the policy itself configurable.
+// Undefined has no JSON representation upstream either
+// (json.dumps(Undefined()) raises TypeError) -- raises here too, rather
+// than inventing a lenient "renders as null/empty" convention the way most
+// other filters do for Undefined.
+function GingerToJson(const V: TGingerValue; Indent, Depth: Integer): string;
+var
+  I, J: Integer;
+  Parts: array of string;
+  Order: array of Integer;
+  Tmp: Integer;
+begin
+  case V.Kind of
+    gvUndefined:
+      raise EGingerEvalError.Create('Ginger: "tojson" cannot serialize an undefined value');
+    gvNone: Result := 'null';
+    gvBool: if V.BoolVal then Result := 'true' else Result := 'false';
+    gvInt: Result := IntToStr(V.IntVal);
+    gvFloat: Result := GingerToDisplayString(V);
+    gvString: Result := GingerJsonEscapeString(V.StrVal);
+    gvList:
+      begin
+        SetLength(Parts, Length(V.ListVal));
+        for I := 0 to High(V.ListVal) do
+          Parts[I] := GingerToJson(V.ListVal[I], Indent, Depth + 1);
+        Result := GingerJsonJoin(Parts, '[', ']', Indent, Depth);
+      end;
+    gvDict:
+      begin
+        SetLength(Order, Length(V.DictKeys));
+        for I := 0 to High(Order) do Order[I] := I;
+        for I := 0 to High(Order) - 1 do
+          for J := 0 to High(Order) - 1 - I do
+            if V.DictKeys[Order[J]] > V.DictKeys[Order[J + 1]] then
+            begin
+              Tmp := Order[J];
+              Order[J] := Order[J + 1];
+              Order[J + 1] := Tmp;
+            end;
+        SetLength(Parts, Length(V.DictKeys));
+        for I := 0 to High(Order) do
+          Parts[I] := GingerJsonEscapeString(V.DictKeys[Order[I]]) + ': ' +
+            GingerToJson(V.DictVals[Order[I]], Indent, Depth + 1);
+        Result := GingerJsonJoin(Parts, '{', '}', Indent, Depth);
+      end;
+  else
+    raise EGingerEvalError.Create('Ginger: "tojson" cannot serialize this value');
+  end;
+end;
+
+// Eval-ctx (needs Autoescape, ADR-0022 precedent) purely to decide whether
+// the result is marked Safe -- ground-truthed: do_tojson always wraps its
+// result in Markup regardless of eval_ctx.autoescape in upstream's own
+// source (pass_eval_context + unconditional "return htmlsafe_json_dumps")
+// -- but Ginger's "{{ output }}" only skips escaping a Safe value when
+// Autoescape is already on, so marking it Safe when Autoescape is off would
+// have no effect either way; Autoescape still gates it explicitly here to
+// keep the "Safe is meaningless outside autoescape" invariant the rest of
+// this codebase already relies on (ADR-0021).
+function FilterToJson(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  Indent: Integer;
+  S: string;
+begin
+  Bound := GingerBindFilterArgs('tojson', Args, KwNames, KwValues, ['indent'], [GingerUndefined]);
+  if GingerArgAbsent(Bound[0]) then Indent := 0
+  else Indent := GingerNumAsInt(Bound[0]);
+  S := GingerToJson(Value, Indent, 0);
+  if Autoescape then Result := GingerSafeStr(S) else Result := GingerStr(S);
+end;
+
+// UTF-8-byte-wise percent-encoding (ADR-0025's existing byte-level
+// convention for autoescape's own GingerEscapeHtml) -- operating on raw
+// UTF-8 bytes naturally reproduces url_quote's own charset='utf-8'
+// behavior (e.g. a Cyrillic character becomes %D0%BF, its own two UTF-8
+// bytes each percent-encoded) without decoding codepoints first.
+function GingerUrlQuote(const S: string; ForQs: Boolean): string;
+var
+  I: Integer;
+  C: Char;
+begin
+  Result := '';
+  for I := 1 to Length(S) do
+  begin
+    C := S[I];
+    if C in ['A'..'Z', 'a'..'z', '0'..'9', '-', '_', '.', '~'] then
+      Result := Result + C
+    else if (not ForQs) and (C = '/') then
+      Result := Result + C
+    else if ForQs and (C = ' ') then
+      Result := Result + '+'
+    else
+      Result := Result + '%' + UpperCase(IntToHex(Ord(C), 2));
+  end;
+end;
+
+// Ground-truthed against do_urlencode: a plain string is quoted directly
+// (keeping "/" unescaped, ForQs=False); a dict or a list of [key, value]
+// pairs becomes a "&"-joined query string (both sides percent-encoded with
+// "/" escaped and spaces as "+", ForQs=True) -- a plain (non-pair) list
+// raises upstream too (tried to unpack a bare item as (k, v)), so Ginger
+// raises explicitly rather than silently misreading it.
+function FilterUrlEncode(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  S: string;
+  I: Integer;
+  Pair: TGingerValueArray;
+begin
+  if Length(Args) > 0 then
+    raise EGingerEvalError.Create('Ginger: "urlencode" takes no positional arguments');
+  if Value.Kind = gvDict then
+  begin
+    S := '';
+    for I := 0 to High(Value.DictKeys) do
+    begin
+      if I > 0 then S := S + '&';
+      S := S + GingerUrlQuote(Value.DictKeys[I], True) + '=' +
+        GingerUrlQuote(GingerToDisplayString(Value.DictVals[I]), True);
+    end;
+    Exit(GingerStr(S));
+  end;
+  if Value.Kind = gvList then
+  begin
+    S := '';
+    for I := 0 to High(Value.ListVal) do
+    begin
+      if (Value.ListVal[I].Kind <> gvList) or (Length(Value.ListVal[I].ListVal) <> 2) then
+        raise EGingerEvalError.Create('Ginger: "urlencode" list items must be [key, value] pairs');
+      Pair := Value.ListVal[I].ListVal;
+      if I > 0 then S := S + '&';
+      S := S + GingerUrlQuote(GingerToDisplayString(Pair[0]), True) + '=' +
+        GingerUrlQuote(GingerToDisplayString(Pair[1]), True);
+    end;
+    Exit(GingerStr(S));
+  end;
+  Result := GingerStr(GingerUrlQuote(GingerToDisplayString(Value), False));
+end;
+
+// Eval-ctx (needs Autoescape, same reasoning as "join"/"tojson") -- builds
+// key="value" pairs from a dict, skipping a None/Undefined VALUE entirely
+// (ground-truthed, not every falsy value -- a value of 0 or "" is kept).
+// Rejects a key containing space/"/"/">"/"=" the same way do_xmlattr's
+// ValueError does (never silently drop or mangle an attacker-influenced
+// key). Both the key and the value go through GingerEscapeHtml.
+function FilterXmlAttr(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
+var
+  Bound: TGingerValueArray;
+  Autospace: Boolean;
+  S, Key: string;
+  I: Integer;
+begin
+  Bound := GingerBindFilterArgs('xmlattr', Args, KwNames, KwValues, ['autospace'], [GingerBool(True)]);
+  Autospace := GingerIsTruthy(Bound[0]);
+  if Value.Kind <> gvDict then
+    raise EGingerEvalError.Create('Ginger: "xmlattr" requires a dict');
+  S := '';
+  for I := 0 to High(Value.DictKeys) do
+  begin
+    if Value.DictVals[I].Kind in [gvNone, gvUndefined] then Continue;
+    Key := Value.DictKeys[I];
+    if (Pos(' ', Key) > 0) or (Pos('/', Key) > 0) or (Pos('>', Key) > 0) or (Pos('=', Key) > 0) then
+      raise EGingerEvalError.CreateFmt('Ginger: invalid character in attribute name: "%s"', [Key]);
+    if S <> '' then S := S + ' ';
+    // Value, not Key, can arrive as an already-Safe string (e.g. a value
+    // that passed through |escape earlier) -- escaping it again here would
+    // double-escape, unlike upstream's idempotent markupsafe escape(). Same
+    // Safe-aware check as FilterEscape.
+    if (Value.DictVals[I].Kind = gvString) and Value.DictVals[I].Safe then
+      S := S + GingerEscapeHtml(Key).StrVal + '="' + Value.DictVals[I].StrVal + '"'
+    else
+      S := S + GingerEscapeHtml(Key).StrVal + '="' +
+        GingerEscapeHtml(GingerToDisplayString(Value.DictVals[I])).StrVal + '"';
+  end;
+  if Autospace and (S <> '') then S := ' ' + S;
+  if Autoescape then Result := GingerSafeStr(S) else Result := GingerStr(S);
+end;
+
+// Ground-truthed against Markup.striptags: strips every "<...>" tag
+// (unclosed tags/comments are NOT special-cased here, unlike upstream's
+// own "<!--...-->"-aware scan -- a documented, accepted gap, since a plain
+// "<" without a matching ">" is a rare input) and collapses any run of
+// whitespace to a single space, trimming the ends. Upstream also HTML-
+// unescapes entities afterwards (Markup.unescape()) -- not implemented
+// here, another accepted gap; the result is always plain (never Safe),
+// matching striptags's own "-> str" return type.
+function FilterStripTags(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  S, Stripped, Out_: string;
+  I: Integer;
+  InTag, LastWasSpace: Boolean;
+  C: Char;
+begin
+  if (Length(Args) > 0) or (Length(KwNames) > 0) then
+    raise EGingerEvalError.Create('Ginger: "striptags" takes no arguments');
+  S := GingerToDisplayString(Value);
+  Stripped := '';
+  InTag := False;
+  for I := 1 to Length(S) do
+  begin
+    C := S[I];
+    if InTag then
+    begin
+      if C = '>' then InTag := False;
+    end
+    else if C = '<' then InTag := True
+    else Stripped := Stripped + C;
+  end;
+  Out_ := '';
+  LastWasSpace := True;
+  for I := 1 to Length(Stripped) do
+  begin
+    C := Stripped[I];
+    if C in [' ', #9, #10, #13, #12] then
+    begin
+      if not LastWasSpace then
+      begin
+        Out_ := Out_ + ' ';
+        LastWasSpace := True;
+      end;
+    end
+    else
+    begin
+      Out_ := Out_ + C;
+      LastWasSpace := False;
+    end;
+  end;
+  if (Length(Out_) > 0) and (Out_[Length(Out_)] = ' ') then
+    SetLength(Out_, Length(Out_) - 1);
+  Result := GingerStr(Out_);
+end;
+
 { Builtin tests }
 
 function TestDefined(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
@@ -2362,6 +2896,12 @@ begin
   GingerRegisterFilter('selectattr', @FilterSelectAttr);
   GingerRegisterFilter('rejectattr', @FilterRejectAttr);
   GingerRegisterFilter('groupby', @FilterGroupBy);
+  GingerRegisterFilter('round', @FilterRound);
+  GingerRegisterFilter('format', @FilterFormat);
+  GingerRegisterEvalCtxFilter('tojson', @FilterToJson);
+  GingerRegisterFilter('urlencode', @FilterUrlEncode);
+  GingerRegisterEvalCtxFilter('xmlattr', @FilterXmlAttr);
+  GingerRegisterFilter('striptags', @FilterStripTags);
 
   GingerRegisterTest('defined', @TestDefined);
   GingerRegisterTest('undefined', @TestUndefined);

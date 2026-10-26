@@ -131,6 +131,14 @@ type
     procedure TestFilterMinMaxWithAttribute;
     procedure TestFilterUniqueWithAttribute;
     procedure TestFilterSumWithAttributeUndefinedMemberRaises;
+    // ADR-0045: filters-parity group D.
+    procedure TestFilterSelectWithTest;
+    procedure TestFilterRejectWithTest;
+    procedure TestFilterSelectNoTestUsesTruthiness;
+    procedure TestFilterSelectRejectOnEmptyOrUndefinedIsEmpty;
+    procedure TestFilterSelectWithTestArgument;
+    procedure TestFilterMapWithFilterName;
+    procedure TestFilterMapWithFilterNameAndArgument;
   end;
 
 implementation
@@ -1048,6 +1056,42 @@ begin
   AssertEquals('Bob,Ann', EvalStr(
     '[{"name":"Bob","age":30},{"name":"Ann","age":25},{"name":"Cid","age":25}]' +
     '|unique(attribute="age")|map(attribute="name")|join(",")'));
+end;
+
+procedure TTestGingerEval.TestFilterSelectWithTest;
+begin
+  AssertEquals('[1, 3, 5]', EvalStr('[1, 2, 3, 4, 5]|select("odd")|list'));
+end;
+
+procedure TTestGingerEval.TestFilterRejectWithTest;
+begin
+  AssertEquals('[2, 4]', EvalStr('[1, 2, 3, 4, 5]|reject("odd")|list'));
+end;
+
+procedure TTestGingerEval.TestFilterSelectNoTestUsesTruthiness;
+begin
+  AssertEquals('[1, 2, ''x'']', EvalStr('[0, 1, 2, "", "x"]|select|list'));
+end;
+
+procedure TTestGingerEval.TestFilterSelectRejectOnEmptyOrUndefinedIsEmpty;
+begin
+  AssertEquals('[]', EvalStr('[]|select|list'));
+  AssertEquals('[]', EvalStr('(undefined)|select|list'));
+end;
+
+procedure TTestGingerEval.TestFilterSelectWithTestArgument;
+begin
+  AssertEquals('[2, 3]', EvalStr('[1, 2, 3]|select("gt", 1)|list'));
+end;
+
+procedure TTestGingerEval.TestFilterMapWithFilterName;
+begin
+  AssertEquals('[''A'', ''B'', ''C'']', EvalStr('["a", "B", "c"]|map("upper")|list'));
+end;
+
+procedure TTestGingerEval.TestFilterMapWithFilterNameAndArgument;
+begin
+  AssertEquals('[''a'', ''b'']', EvalStr('["  a ", " b  "]|map("trim")|list'));
 end;
 
 initialization

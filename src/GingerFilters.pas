@@ -1748,31 +1748,74 @@ end;
 // (even if "attribute" was also passed by keyword, any positional arg
 // routes to filter-name mode instead) -- an empty "Args" is the same
 // discriminator Ginger uses here.
+// Dispatches a filter by name the same way GingerEval.pas's TGingerFilter
+// AST node does: eval-ctx filters (which need Autoescape/Locale/
+// TitlecaseWords) are tried first, then the plain registry -- same
+// preference order as call_filter's own eval-ctx-first dispatch. Shared by
+// FilterMap's filter-name mode (the only caller today).
+function GingerDispatchFilterByName(const Name: string; const V: TGingerValue;
+  const Args: TGingerValueArray; const KwNames: array of string;
+  const KwValues: TGingerValueArray; Autoescape: Boolean; const Locale: string;
+  TitlecaseWords: Boolean): TGingerValue;
+var
+  FilterFunc: TGingerFilterFunc;
+  EvalCtxFilterFunc: TGingerEvalCtxFilterFunc;
+begin
+  if GingerLookupEvalCtxFilter(Name, EvalCtxFilterFunc) then
+    Exit(EvalCtxFilterFunc(V, Args, KwNames, KwValues, Autoescape, Locale, TitlecaseWords));
+  if GingerLookupFilter(Name, FilterFunc) then
+    Exit(FilterFunc(V, Args, KwNames, KwValues));
+  raise EGingerEvalError.Create('Ginger: no filter named "' + Name + '"');
+end;
+
+// Registered as an eval-ctx filter (ADR-0044) purely so the filter-name
+// mode below can dispatch to an eval-ctx filter like "replace"/"join" with
+// the right Autoescape/Locale/TitlecaseWords -- the attribute-mode branch
+// ignores all three. Ground-truthed: prepare_map picks attribute mode only
+// when NO positional argument was given at all (even with "attribute"
+// also passed by keyword, any positional argument routes to filter-name
+// mode instead) -- "Length(Args) > 0" is the same discriminator here.
+// Also ground-truthed: "if value:" guards upstream's whole generator, so a
+// falsy/Undefined "value" renders an empty list even with no filter name
+// or "attribute" given at all -- the falsy check runs before any argument
+// validation, not after.
 function FilterMap(const Value: TGingerValue; const Args: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
 var
   Bound: TGingerValueArray;
   HasDefault: Boolean;
-  AttrPath: string;
-  OutItems, Empty: TGingerValueArray;
+  AttrPath, MapFilterName: string;
+  RestArgs, OutItems, Empty: TGingerValueArray;
   I: Integer;
 begin
-  if Length(Args) > 0 then
-    raise EGingerEvalError.Create('Ginger: "map" with a filter-name argument is not yet supported');
-  Bound := GingerBindFilterArgs('map', Args, KwNames, KwValues,
-    ['attribute', 'default'], [GingerUndefined, GingerNone]);
-  if GingerArgAbsent(Bound[0]) then
-    raise EGingerEvalError.Create('Ginger: "map" requires a filter name or an "attribute" argument');
-  AttrPath := GingerToDisplayString(Bound[0]);
-  HasDefault := Bound[1].Kind <> gvNone;
-  if (Value.Kind <> gvList) or (Length(Value.ListVal) = 0) then
+  if not GingerIsTruthy(Value) then
   begin
     SetLength(Empty, 0);
     Exit(GingerList(Empty));
   end;
+  if Value.Kind <> gvList then
+    raise EGingerEvalError.Create('Ginger: "map" requires a list');
   SetLength(OutItems, Length(Value.ListVal));
-  for I := 0 to High(Value.ListVal) do
-    OutItems[I] := GingerApplyAttrPath(Value.ListVal[I], AttrPath, HasDefault, Bound[1]);
+  if Length(Args) = 0 then
+  begin
+    Bound := GingerBindFilterArgs('map', Args, KwNames, KwValues,
+      ['attribute', 'default'], [GingerUndefined, GingerNone]);
+    if GingerArgAbsent(Bound[0]) then
+      raise EGingerEvalError.Create('Ginger: "map" requires a filter name or an "attribute" argument');
+    AttrPath := GingerToDisplayString(Bound[0]);
+    HasDefault := Bound[1].Kind <> gvNone;
+    for I := 0 to High(Value.ListVal) do
+      OutItems[I] := GingerApplyAttrPath(Value.ListVal[I], AttrPath, HasDefault, Bound[1]);
+  end
+  else
+  begin
+    MapFilterName := GingerToDisplayString(Args[0]);
+    RestArgs := Copy(Args, 1, Length(Args) - 1);
+    for I := 0 to High(Value.ListVal) do
+      OutItems[I] := GingerDispatchFilterByName(MapFilterName, Value.ListVal[I], RestArgs,
+        KwNames, KwValues, Autoescape, Locale, TitlecaseWords);
+  end;
   Result := GingerList(OutItems);
 end;
 
@@ -1846,6 +1889,70 @@ function FilterRejectAttr(const Value: TGingerValue; const Args: TGingerValueArr
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
   Result := SelectOrRejectAttr(Value, Args, KwNames, KwValues, True, 'rejectattr');
+end;
+
+// select/reject: same shape as selectattr/rejectattr but test the item
+// itself (prepare_select_or_reject's lookup_attr=False branch -- transfunc
+// is identity, no attribute lookup at all). args[0] (optional) is a
+// registered test name, args[1..] that test's own positional args; no
+// test given falls back to the item's own truthiness.
+function SelectOrReject(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  WantReject: Boolean; const FilterName: string): TGingerValue;
+var
+  TestName: string;
+  TestArgs: TGingerValueArray;
+  TF: TGingerTestFunc;
+  HasTest: Boolean;
+  OutItems, Empty: TGingerValueArray;
+  OutN, I: Integer;
+  Passed: Boolean;
+begin
+  if Length(KwNames) > 0 then
+    raise EGingerEvalError.CreateFmt('Ginger: "%s" does not support keyword arguments', [FilterName]);
+  HasTest := Length(Args) > 0;
+  TestArgs := nil;
+  if HasTest then
+  begin
+    TestName := GingerToDisplayString(Args[0]);
+    if not GingerLookupTest(TestName, TF) then
+      raise EGingerEvalError.CreateFmt('Ginger: no test named "%s"', [TestName]);
+    TestArgs := Copy(Args, 1, Length(Args) - 1);
+  end;
+  if not GingerIsTruthy(Value) then
+  begin
+    SetLength(Empty, 0);
+    Exit(GingerList(Empty));
+  end;
+  if Value.Kind <> gvList then
+    raise EGingerEvalError.CreateFmt('Ginger: "%s" requires a list', [FilterName]);
+  SetLength(OutItems, Length(Value.ListVal));
+  OutN := 0;
+  for I := 0 to High(Value.ListVal) do
+  begin
+    if HasTest then Passed := TF(Value.ListVal[I], TestArgs)
+    else Passed := GingerIsTruthy(Value.ListVal[I]);
+    if WantReject then Passed := not Passed;
+    if Passed then
+    begin
+      OutItems[OutN] := Value.ListVal[I];
+      Inc(OutN);
+    end;
+  end;
+  SetLength(OutItems, OutN);
+  Result := GingerList(OutItems);
+end;
+
+function FilterSelect(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := SelectOrReject(Value, Args, KwNames, KwValues, False, 'select');
+end;
+
+function FilterReject(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := SelectOrReject(Value, Args, KwNames, KwValues, True, 'reject');
 end;
 
 // Ground-truthed against sync_do_groupby: sorts by the attribute (case-
@@ -2249,7 +2356,9 @@ begin
   GingerRegisterFilter('slice', @FilterSlice);
   GingerRegisterFilter('random', @FilterRandom);
   GingerRegisterFilter('attr', @FilterAttr);
-  GingerRegisterFilter('map', @FilterMap);
+  GingerRegisterEvalCtxFilter('map', @FilterMap);
+  GingerRegisterFilter('select', @FilterSelect);
+  GingerRegisterFilter('reject', @FilterReject);
   GingerRegisterFilter('selectattr', @FilterSelectAttr);
   GingerRegisterFilter('rejectattr', @FilterRejectAttr);
   GingerRegisterFilter('groupby', @FilterGroupBy);

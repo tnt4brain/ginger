@@ -104,6 +104,13 @@ type
     procedure TestSetNormal;
     // TestSet.test_block
     procedure TestSetBlock;
+    // ADR-0050: tuple-target "{% set %}" -- ground-truthed against real
+    // Jinja for each RHS shape it accepts/rejects.
+    procedure TestSetTupleTargetFromTupleLiteral;
+    procedure TestSetTupleTargetFromListExpr;
+    procedure TestSetTupleTargetTooManyValuesRaises;
+    procedure TestSetTupleTargetTooFewValuesRaises;
+    procedure TestSetTupleTargetOnNonIterableRaises;
     // Set inside "if" leaks out (no new scope); set inside "for" does not.
     procedure TestSetLeaksFromIf;
     procedure TestSetDoesNotLeakFromFor;
@@ -927,6 +934,62 @@ end;
 procedure TTestGingerRender.TestSetBlock;
 begin
   AssertEquals('42', RenderOf('{% set foo %}42{% endset %}{{ foo }}'));
+end;
+
+procedure TTestGingerRender.TestSetTupleTargetFromTupleLiteral;
+begin
+  // Ground-truthed: {% set a, b = 1, 2 %}{{ a }}-{{ b }} renders '1-2'.
+  AssertEquals('1-2', RenderOf('{% set a, b = 1, 2 %}{{ a }}-{{ b }}'));
+end;
+
+procedure TTestGingerRender.TestSetTupleTargetFromListExpr;
+begin
+  // Ground-truthed: a list literal unpacks the same way a bare tuple does.
+  AssertEquals('1-2', RenderOf('{% set a, b = [1, 2] %}{{ a }}-{{ b }}'));
+end;
+
+procedure TTestGingerRender.TestSetTupleTargetTooManyValuesRaises;
+begin
+  // Ground-truthed: real Jinja raises "too many values to unpack" here.
+  // Narrowly catches EGingerEvalError (a RENDER-time failure, from
+  // BindForLoopTargets) -- not just any Exception, so a parser
+  // regression that wrongly rejects this template at parse time would
+  // show up as a test ERROR here, not a silent pass.
+  try
+    RenderOf('{% set a, b = 1, 2, 3 %}');
+    Fail('expected unpacking 3 values into 2 names to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: EGingerEvalError do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestSetTupleTargetTooFewValuesRaises;
+begin
+  // Ground-truthed: real Jinja raises "not enough values to unpack" here.
+  try
+    RenderOf('{% set a, b = [1] %}');
+    Fail('expected unpacking 1 value into 2 names to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: EGingerEvalError do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestSetTupleTargetOnNonIterableRaises;
+begin
+  // Ground-truthed: real Jinja raises "cannot unpack non-iterable int
+  // object" here.
+  try
+    RenderOf('{% set a, b = 5 %}');
+    Fail('expected unpacking a plain int into 2 names to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: EGingerEvalError do
+      ; // expected
+  end;
 end;
 
 procedure TTestGingerRender.TestSetLeaksFromIf;

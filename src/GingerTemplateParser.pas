@@ -98,6 +98,27 @@ begin
   Result := -1;
 end;
 
+// ADR-0050: locates the top-level "=" marking the end of a "set"
+// statement's target list -- not "==" (a distinct op token, never
+// matched here) and not an "=" nested inside a call/list/dict literal
+// on either side.
+function FindTopLevelEquals(const Tokens: TGingerExprTokenArray): Integer;
+var
+  I, Depth: Integer;
+begin
+  Depth := 0;
+  for I := 0 to High(Tokens) - 1 do
+  begin
+    if Tokens[I].Kind = etkOp then
+    begin
+      if TextIsOneOf(Tokens[I].Text, ['(', '[', '{']) then Inc(Depth)
+      else if TextIsOneOf(Tokens[I].Text, [')', ']', '}']) then Dec(Depth)
+      else if (Depth = 0) and (Tokens[I].Text = '=') then Exit(I);
+    end;
+  end;
+  Result := -1;
+end;
+
 type
   TTplParser = class
   private
@@ -457,9 +478,11 @@ end;
 function TTplParser.ParseSet: TGingerTplNode;
 var
   Node: TGingerTplSet;
-  HeaderTokens, ExprTokens: TGingerExprTokenArray;
+  HeaderTokens, ExprTokens, TargetTokens: TGingerExprTokenArray;
+  TargetSegments: TGingerExprTokenArrayArray;
+  VarNames: array of string;
   StopKW: string;
-  Idx: Integer;
+  EqIdx, I: Integer;
 begin
   HeaderTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
   if (High(HeaderTokens) < 1) or (HeaderTokens[0].Kind <> etkName) then
@@ -467,38 +490,66 @@ begin
 
   Node := TGingerTplSet.Create;
   try
-    Node.VarName := HeaderTokens[0].Text;
-    Idx := 1;
-
-    // ADR-0039: {% set name.attr ... %} -- a namespace attribute target.
-    // Only one dot level is accepted, same as real Jinja -- ground-
-    // truthed: "{% set ns.a.b = 2 %}" is a parse error there too
-    // ("expected token 'end of statement block', got '.'"), so a
-    // second "." here falls straight through to the same "expected '='"
-    // Fail below as the NEXT token after the attribute name, matching
-    // that shape closely enough (exact wording isn't pinned by any
-    // test -- this is an error path, not an output value).
-    if (HeaderTokens[Idx].Kind = etkOp) and (HeaderTokens[Idx].Text = '.') then
+    EqIdx := FindTopLevelEquals(HeaderTokens);
+    if EqIdx < 0 then
+      TargetTokens := HeaderTokens // already ends in etkEOF
+    else
     begin
-      if HeaderTokens[Idx + 1].Kind <> etkName then
-        Fail('expected an attribute name after "." in "set"');
-      Node.AttrName := HeaderTokens[Idx + 1].Text;
-      Idx := Idx + 2;
+      TargetTokens := Copy(HeaderTokens, 0, EqIdx);
+      SetLength(TargetTokens, Length(TargetTokens) + 1);
+      TargetTokens[High(TargetTokens)] := HeaderTokens[High(HeaderTokens)]; // etkEOF, for SplitTopLevelCommas
     end;
 
-    if HeaderTokens[Idx].Kind = etkEOF then
+    // ADR-0050: one or more comma-separated names ("set a, b = ...")
+    // for tuple-target unpacking, ground-truthed against real Jinja --
+    // each target must be a single bare name when there's more than
+    // one of them; combining a namespace-attribute target with
+    // tuple-unpacking (real Jinja accepts "{% set ns.x, b = 1, 2 %}")
+    // is an accepted, documented gap here, not implemented.
+    TargetSegments := SplitTopLevelCommas(TargetTokens);
+    SetLength(VarNames, Length(TargetSegments));
+    for I := 0 to High(TargetSegments) do
+    begin
+      if (High(TargetSegments[I]) < 1) or (TargetSegments[I][0].Kind <> etkName) then
+        Fail('expected a name after "set"');
+      VarNames[I] := TargetSegments[I][0].Text;
+
+      // ADR-0039: {% set name.attr ... %} -- a namespace attribute
+      // target. Only one dot level is accepted, same as real Jinja --
+      // ground-truthed: "{% set ns.a.b = 2 %}" is a parse error there
+      // too ("expected token 'end of statement block', got '.'"), so a
+      // second "." here falls straight through to the same "expected
+      // '='" Fail below as the NEXT token after the attribute name,
+      // matching that shape closely enough (exact wording isn't pinned
+      // by any test -- this is an error path, not an output value).
+      if High(TargetSegments[I]) > 1 then
+      begin
+        if Length(TargetSegments) > 1 then
+          Fail('a namespace attribute target cannot be combined with tuple-unpacking "set" -- not supported');
+        if (TargetSegments[I][1].Kind <> etkOp) or (TargetSegments[I][1].Text <> '.') then
+          Fail('expected "=" after the name in "set"');
+        if TargetSegments[I][2].Kind <> etkName then
+          Fail('expected an attribute name after "." in "set"');
+        Node.AttrName := TargetSegments[I][2].Text;
+        if High(TargetSegments[I]) > 3 then
+          Fail('expected "=" after the name in "set"');
+      end;
+    end;
+    Node.VarNames := VarNames;
+
+    if EqIdx < 0 then
     begin
       // {% set name[.attr] %} Body {% endset %} -- block form
+      if Length(VarNames) > 1 then
+        Fail('tuple-unpacking is not supported for block-form "set ... %} ... {% endset %}"');
       Advance;
       Node.Body := ParseBody(['endset'], StopKW);
       Advance; // consume "endset"
     end
     else
     begin
-      // {% set name[.attr] = expr %} -- inline form
-      if (HeaderTokens[Idx].Kind <> etkOp) or (HeaderTokens[Idx].Text <> '=') then
-        Fail('expected "=" after the name in "set"');
-      ExprTokens := Copy(HeaderTokens, Idx + 1, Length(HeaderTokens) - (Idx + 1));
+      // {% set name[.attr], ... = expr %} -- inline form
+      ExprTokens := Copy(HeaderTokens, EqIdx + 1, Length(HeaderTokens) - (EqIdx + 1));
       Node.Expr := GingerParseExprTokens(ExprTokens);
       Advance; // consume the "set" statement; no end tag in this form
     end;

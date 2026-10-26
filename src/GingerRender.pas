@@ -95,9 +95,10 @@ function RenderForLevel(ForNode: TGingerTplFor; const Items: TGingerValueArray;
   Ctx: TGingerContext; Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray;
   ForBaseline: TGingerLexicalAutoescape; Depth0: Integer): TGingerValue; forward;
 
-// Shared by a "{% for %}"'s per-item body iteration and its ADR-0032
-// inline-"if" filter pass -- both bind the same loop target(s) to the same
-// kind of value the same way (single name, or tuple-unpacking into several).
+// Shared by a "{% for %}"'s per-item body iteration, its ADR-0032
+// inline-"if" filter pass, and ADR-0050's tuple-target "{% set %}" --
+// all three bind the same kind of value the same way (single name, or
+// tuple-unpacking into several).
 procedure BindForLoopTargets(Ctx: TGingerContext; const VarNames: array of string;
   const Item: TGingerValue);
 var
@@ -108,7 +109,7 @@ begin
   else
   begin
     if (Item.Kind <> gvList) or (Length(Item.ListVal) <> Length(VarNames)) then
-      raise EGingerEvalError.Create('Ginger: cannot unpack this loop item into ' +
+      raise EGingerEvalError.Create('Ginger: cannot unpack this value into ' +
         IntToStr(Length(VarNames)) + ' names');
     for K := 0 to High(VarNames) do
       Ctx.SetVar(VarNames[K], Item.ListVal[K]);
@@ -1290,7 +1291,10 @@ begin
         // in some enclosing frame; ground-truthed: assigning an
         // attribute on a non-namespace value (or an unbound name) raises
         // upstream too ("cannot assign attribute on non-namespace object").
-        NsVal := Ctx.GetVar(TGingerTplSet(Node).VarName);
+        // ADR-0050: a namespace-attribute target is always a single
+        // name -- the parser never builds a node with both AttrName
+        // set and more than one VarNames entry.
+        NsVal := Ctx.GetVar(TGingerTplSet(Node).VarNames[0]);
         if NsVal.Kind <> gvNamespace then
           raise EGingerEvalError.Create(
             'Ginger: cannot assign attribute on non-namespace object');
@@ -1302,10 +1306,15 @@ begin
             GingerTextResult(RenderBody(TGingerTplSet(Node).Body, Ctx, Lookup, Overrides), Ctx));
       end
       else if Assigned(TGingerTplSet(Node).Expr) then
-        Ctx.SetVar(TGingerTplSet(Node).VarName,
+        // ADR-0050: Length(VarNames) = 1 is the ordinary, pre-existing
+        // case; BindForLoopTargets handles both that and the new
+        // tuple-target case uniformly.
+        BindForLoopTargets(Ctx, TGingerTplSet(Node).VarNames,
           GingerEvalExpr(TGingerTplSet(Node).Expr, Ctx))
       else
-        Ctx.SetVar(TGingerTplSet(Node).VarName,
+        // Block form -- the parser never builds more than one VarNames
+        // entry here (tuple-unpacking is rejected at parse time).
+        Ctx.SetVar(TGingerTplSet(Node).VarNames[0],
           GingerTextResult(RenderBody(TGingerTplSet(Node).Body, Ctx, Lookup, Overrides), Ctx));
     end
     else if Node is TGingerTplWith then

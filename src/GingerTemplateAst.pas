@@ -93,9 +93,13 @@ type
   // time (GingerRender.pas raises otherwise), and the result mutates
   // that namespace object's own attribute rather than binding a new
   // name in the current frame -- the entire point of namespace().
+  // ADR-0050: {% set A, B, ... = Expr %} -- VarNames has more than one
+  // entry for tuple-target unpacking (inline form only; AttrName must
+  // be empty and Body nil whenever Length(VarNames) > 1 -- the parser
+  // never builds a node violating that, see ParseSet).
   TGingerTplSet = class(TGingerTplNode)
   public
-    VarName: string;
+    VarNames: array of string;
     AttrName: string;
     Expr: TGingerNode;
     Body: TGingerTplNodeArray;
@@ -377,11 +381,13 @@ end;
 function TGingerTplSet.ToSExpr: string;
 var
   Target: string;
+  I: Integer;
 begin
+  Target := VarNames[0];
+  for I := 1 to High(VarNames) do
+    Target := Target + ', ' + VarNames[I];
   if AttrName <> '' then
-    Target := VarName + '.' + AttrName
-  else
-    Target := VarName;
+    Target := Target + '.' + AttrName;
   if Assigned(Expr) then
     Result := '(set ' + Target + ' ' + DumpNode(Expr) + ')'
   else

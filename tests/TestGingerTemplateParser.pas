@@ -57,6 +57,18 @@ type
     procedure TestInlineSet;
     // TestSet.test_block
     procedure TestBlockSet;
+    // ADR-0050: "{% set a, b = 1, 2 %}" -- tuple-target unpacking at an
+    // inline set, ground-truthed against real Jinja.
+    procedure TestInlineSetTupleTargetTwoNames;
+    // ADR-0050: tuple targets cannot be used with block-form "{% set %}"
+    // ... "{% endset %}" -- real Jinja actually does unpack the rendered
+    // body text there too, but Ginger deliberately doesn't implement that
+    // corner (documented gap).
+    procedure TestBlockFormSetWithTupleTargetRaises;
+    // ADR-0050: a namespace-attribute target combined with tuple
+    // unpacking ("{% set ns.x, b = 1, 2 %}") is a documented gap too --
+    // real Jinja accepts it, Ginger raises a clear parse error instead.
+    procedure TestNamespaceAttrTargetCombinedWithTupleRaises;
     // TestWith.test_with
     procedure TestSimpleWith;
     procedure TestSimpleBlock;
@@ -312,6 +324,44 @@ begin
     AssertEquals('(set foo ((text 42)))', Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestInlineSetTupleTargetTwoNames;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% set a, b = 1, 2 %}
+  Nodes := GingerParseTemplate('{% set a, b = 1, 2 %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(set a, b (tuple (int 1) (int 2)))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestBlockFormSetWithTupleTargetRaises;
+begin
+  try
+    GingerParseTemplate('{% set a, b %}XY{% endset %}');
+    Fail('expected parsing to reject a tuple target on block-form set');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestNamespaceAttrTargetCombinedWithTupleRaises;
+begin
+  try
+    GingerParseTemplate('{% set ns.x, b = 1, 2 %}');
+    Fail('expected parsing to reject a namespace-attribute target combined with tuple unpacking');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
   end;
 end;
 
@@ -625,6 +675,7 @@ const
     '{% call(x) m(1) %}{{ x }}{% endcall %}' +
     '{% from "t" import a as b, c %}' +
     '{% set n = {"k": (1, 2)} %}' +
+    '{% set p, q = 1, 2 %}' + // ADR-0050: tuple-target set
     '{% with w = 1 %}{{ w }}{% endwith %}',
     // if/elif/else, block, autoescape, include, import -- the expression
     // sweep never reaches any of these (it only goes through

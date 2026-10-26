@@ -15,7 +15,7 @@ through a fast, native, memory-checked library.
 ## Status
 
 Pre-1.0, unpublished, no external users yet. The engine itself is
-solid: 591 automated tests, 0 unfreed memory blocks on every run, and
+solid: 599 automated tests, 0 unfreed memory blocks on every run, and
 every feature is implemented against a ground-truthed reading of real
 Jinja2's own source (not guessed from documentation) — see
 `docs/adr/` for the full, numbered design history, including every
@@ -139,16 +139,31 @@ c`), the standard control-flow tags (`if`/`elif`/`else`, `for`/`else`,
 `set`, both inline and block forms, `with`, `autoescape`), template
 composition (`extends`/`block`/`super()`, `include`, `import`/`from
 import`), macros (including the catch-all `varargs`/`kwargs`
-parameters and, as of the most recent ADR, `*args`/`**kwargs`
-unpacking at any call site — a plain call, a `|filter(...)`, or an
-`is test(...)`), a library of built-in filters and tests, `{% raw %}`,
-and whitespace control (`-`/`+` markers, `trim_blocks`/
+parameters and `*args`/`**kwargs` unpacking at any call site — a plain
+call, a `|filter(...)`, or an `is test(...)`), tuple-target
+`{% set a, b = ... %}`, a library of built-in filters and tests,
+`{% raw %}`, and whitespace control (`-`/`+` markers, `trim_blocks`/
 `lstrip_blocks`).
 
 Every accepted gap versus real Jinja2 — what's deliberately not
 implemented yet, and why — is listed in the "Consequences" section of
 the relevant ADR under `docs/adr/`; nothing is silently missing
 without a documented reason.
+
+### Deliberate divergences (opt-in)
+
+A couple of behaviors depart from upstream Jinja2 on purpose, gated
+behind an explicit opt-in so a template that doesn't ask for them
+behaves exactly like real Jinja:
+
+- `Ctx.TitlecaseWords` — the `title` filter uses true Unicode
+  titlecasing (e.g. for digraphs) instead of a plain uppercase-first
+  rule, only when set.
+- `Ctx.Locale = 'nl'` — applies Dutch "ij" digraph capitalization
+  rules to `title`/`capitalize`, only for that locale.
+
+See the relevant ADRs under `docs/adr/` for the ground-truthed details
+of each.
 
 ## Integrating with a web framework: mORMot2 / Brook
 

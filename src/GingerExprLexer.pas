@@ -6,7 +6,7 @@ unit GingerExprLexer;
 interface
 
 uses
-  SysUtils;
+  SysUtils, GingerUtf8;
 
 type
   TGingerExprTokenKind = (etkName, etkInt, etkFloat, etkString, etkOp, etkEOF);
@@ -173,15 +173,46 @@ var
       'n': Result := #10;
       't': Result := #9;
       'r': Result := #13;
+      'a': Result := #7;
+      'b': Result := #8;
+      'f': Result := #12;
+      'v': Result := #11;
       '0': Result := #0;
       else Result := C; // unrecognized escape: keep the character literally
     end;
+  end;
+
+  // ADR-0051: "\xHH" (2 hex digits), "\uXXXX" (4 hex digits) and
+  // "\UXXXXXXXX" (8 hex digits), ground-truthed against real
+  // Python/Jinja string literals -- all three produce a Unicode
+  // CODEPOINT (not a raw byte for \x), appended via
+  // GingerUtf8.AppendUtf8Codepoint, which (unlike a WideChar) can
+  // represent any codepoint up to $10FFFF, not just the BMP. StartPos
+  // is the index of the first hex digit (right after the "x"/"u"/"U");
+  // Kind names the escape in the error message. Python's further
+  // "\N{name}" (Unicode character name lookup) is NOT covered -- out of
+  // scope here, see ADR-0051's Consequences.
+  function ReadFixedHexEscape(StartPos, NDigits: Integer; const Kind: string): Cardinal;
+  var
+    I: Integer;
+    Digits: string;
+  begin
+    if StartPos + NDigits - 1 > Len then
+      raise EGingerLexError.CreateFmt('Ginger: truncated \%s escape in string literal', [Kind]);
+    Digits := Copy(Source, StartPos, NDigits);
+    for I := 1 to NDigits do
+      if not (Digits[I] in ['0'..'9', 'a'..'f', 'A'..'F']) then
+        raise EGingerLexError.CreateFmt('Ginger: invalid \%s escape in string literal', [Kind]);
+    Result := ParseRadixDigits(Digits, 16);
+    if (Kind = 'U') and (Result > $10FFFF) then
+      raise EGingerLexError.Create('Ginger: \U escape value out of Unicode range in string literal');
   end;
 
   procedure LexString;
   var
     Quote: Char;
     Value: string;
+    Cp: Cardinal;
   begin
     Quote := PeekChar(0);
     Inc(Pos);
@@ -190,8 +221,29 @@ var
     begin
       if (Source[Pos] = '\') and (Pos < Len) then
       begin
-        Value := Value + DecodeEscape(Source[Pos + 1]);
-        Inc(Pos, 2);
+        if Source[Pos + 1] = 'x' then
+        begin
+          Cp := ReadFixedHexEscape(Pos + 2, 2, 'x');
+          AppendUtf8Codepoint(Value, Cp);
+          Inc(Pos, 4); // '\' + 'x' + 2 hex digits
+        end
+        else if Source[Pos + 1] = 'u' then
+        begin
+          Cp := ReadFixedHexEscape(Pos + 2, 4, 'u');
+          AppendUtf8Codepoint(Value, Cp);
+          Inc(Pos, 6); // '\' + 'u' + 4 hex digits
+        end
+        else if Source[Pos + 1] = 'U' then
+        begin
+          Cp := ReadFixedHexEscape(Pos + 2, 8, 'U');
+          AppendUtf8Codepoint(Value, Cp);
+          Inc(Pos, 10); // '\' + 'U' + 8 hex digits
+        end
+        else
+        begin
+          Value := Value + DecodeEscape(Source[Pos + 1]);
+          Inc(Pos, 2);
+        end;
       end
       else
       begin

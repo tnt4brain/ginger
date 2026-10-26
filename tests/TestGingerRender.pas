@@ -499,6 +499,22 @@ type
     procedure TestTestCallSiteDynArgsUnpacking;
     procedure TestWrapperMacroForwardsVarargsViaDynArgs;
     procedure TestWrapperMacroForwardsKwargsViaDynKwargs;
+    // ADR-0051
+    procedure TestPrintRendersSingleExpression;
+    procedure TestPrintMultipleCommaSeparatedExpressionsConcatenateNoSeparator;
+    procedure TestPrintTupleRendersAsTupleNotCommaConcatenation;
+    procedure TestPrintBareRendersEmptyString;
+    procedure TestPrintAutoescapesLikePlainOutput;
+    procedure TestLipsumParagraphCountAndWordCountPerParagraph;
+    procedure TestLipsumEachParagraphCapitalizedAndEndsWithFullStop;
+    procedure TestLipsumNoAdjacentRepeatedWords;
+    procedure TestLipsumEveryWordIsFromTheWordList;
+    procedure TestLipsumHtmlTrueWrapsParagraphsAndEscapes;
+    procedure TestLipsumHtmlFalseJoinsWithBlankLine;
+    procedure TestLipsumZeroCountRendersEmpty;
+    procedure TestLipsumKeywordArgumentsWork;
+    procedure TestLipsumUnknownKeywordArgumentRaises;
+    procedure TestLipsumTooManyPositionalArgumentsRaises;
   end;
 
 implementation
@@ -530,6 +546,41 @@ begin
     Inc(Count);
   end;
   Result := Words;
+end;
+
+// Splits S on every occurrence of the literal substring Sep (not a
+// character set) -- used to split lipsum()'s "\n\n"-joined paragraphs,
+// which SplitOnWhitespace can't do (it would also split each
+// paragraph's own words apart).
+function SplitOnSubstring(const S, Sep: string): TTestStringArray;
+var
+  Parts: TTestStringArray;
+  Count, Start, P, I: Integer;
+begin
+  Parts := nil;
+  Count := 0;
+  Start := 1;
+  repeat
+    P := 0;
+    for I := Start to Length(S) - Length(Sep) + 1 do
+      if Copy(S, I, Length(Sep)) = Sep then
+      begin
+        P := I;
+        Break;
+      end;
+    if P = 0 then
+    begin
+      SetLength(Parts, Count + 1);
+      Parts[Count] := Copy(S, Start, Length(S) - Start + 1);
+      Inc(Count);
+      Break;
+    end;
+    SetLength(Parts, Count + 1);
+    Parts[Count] := Copy(S, Start, P - Start);
+    Inc(Count);
+    Start := P + Length(Sep);
+  until False;
+  Result := Parts;
 end;
 
 function TTestGingerRender.RenderOf(const Source: string): string;
@@ -4671,6 +4722,191 @@ begin
     '{% macro inner(a, b) %}{{ a }}-{{ b }}{% endmacro %}' +
     '{% macro outer() %}{{ inner(**kwargs) }}{% endmacro %}' +
     '{{ outer(a=1, b=2) }}'));
+end;
+
+procedure TTestGingerRender.TestPrintRendersSingleExpression;
+begin
+  Ctx.SetVar('a', GingerInt(42));
+  AssertEquals('42', RenderOf('{% print a %}'));
+end;
+
+procedure TTestGingerRender.TestPrintMultipleCommaSeparatedExpressionsConcatenateNoSeparator;
+begin
+  // Ground-truthed: "{% print 1, 2 %}" -> '12', exactly like "{{ 1 }}{{ 2 }}".
+  AssertEquals('12', RenderOf('{% print 1, 2 %}'));
+end;
+
+procedure TTestGingerRender.TestPrintTupleRendersAsTupleNotCommaConcatenation;
+begin
+  // Ground-truthed against real Jinja: parenthesizing turns the comma
+  // into a single tuple literal instead of splitting "print"'s own
+  // top-level argument list -- Ginger has no separate tuple repr (a
+  // tuple is a gvList, same as "{{ (1, 2) }}" elsewhere), so this
+  // renders as Ginger's own list repr, not upstream's "(1, 2)".
+  AssertEquals('[1, 2]', RenderOf('{% print (1, 2) %}'));
+end;
+
+procedure TTestGingerRender.TestPrintBareRendersEmptyString;
+begin
+  AssertEquals('', RenderOf('{% print %}'));
+end;
+
+procedure TTestGingerRender.TestPrintAutoescapesLikePlainOutput;
+begin
+  Ctx.Autoescape := True;
+  AssertEquals('&lt;b&gt;', RenderOf('{% print "<b>" %}'));
+end;
+
+const
+  // Mirrors GingerGlobals.pas's private LOREM_IPSUM_WORDS verbatim
+  // (jinja2.constants.LOREM_IPSUM_WORDS) -- used here only to check that
+  // lipsum() draws its words from the real vocabulary, not to re-derive
+  // the implementation.
+  LipsumWordList =
+    'a ac accumsan ad adipiscing aenean aliquam aliquet amet ante aptent ' +
+    'arcu at auctor augue bibendum blandit class commodo condimentum congue ' +
+    'consectetuer consequat conubia convallis cras cubilia cum curabitur ' +
+    'curae cursus dapibus diam dictum dictumst dignissim dis dolor donec ' +
+    'dui duis egestas eget eleifend elementum elit enim erat eros est et ' +
+    'etiam eu euismod facilisi facilisis fames faucibus felis fermentum ' +
+    'feugiat fringilla fusce gravida habitant habitasse hac hendrerit ' +
+    'hymenaeos iaculis id imperdiet in inceptos integer interdum ipsum ' +
+    'justo lacinia lacus laoreet lectus leo libero ligula litora lobortis ' +
+    'lorem luctus maecenas magna magnis malesuada massa mattis mauris metus ' +
+    'mi molestie mollis montes morbi mus nam nascetur natoque nec neque ' +
+    'netus nibh nisi nisl non nonummy nostra nulla nullam nunc odio orci ' +
+    'ornare parturient pede pellentesque penatibus per pharetra phasellus ' +
+    'placerat platea porta porttitor posuere potenti praesent pretium ' +
+    'primis proin pulvinar purus quam quis quisque rhoncus ridiculus risus ' +
+    'rutrum sagittis sapien scelerisque sed sem semper senectus sit sociis ' +
+    'sociosqu sodales sollicitudin suscipit suspendisse taciti tellus ' +
+    'tempor tempus tincidunt torquent tortor tristique turpis ullamcorper ' +
+    'ultrices ultricies urna ut varius vehicula vel velit venenatis ' +
+    'vestibulum vitae vivamus viverra volutpat vulputate';
+
+function LipsumWordIsKnown(const W: string): Boolean;
+begin
+  Result := Pos(' ' + LowerCase(W) + ' ', ' ' + LipsumWordList + ' ') > 0;
+end;
+
+procedure TTestGingerRender.TestLipsumParagraphCountAndWordCountPerParagraph;
+var
+  Paragraphs, Words: TTestStringArray;
+begin
+  Ctx.Autoescape := False;
+  Paragraphs := SplitOnSubstring(RenderOf('{{ lipsum(3, false, 5, 6) }}'), #10#10);
+  AssertEquals(3, Length(Paragraphs));
+  Words := SplitOnWhitespace(StringReplace(StringReplace(Paragraphs[0], ',', '', [rfReplaceAll]),
+    '.', '', [rfReplaceAll]));
+  AssertEquals(5, Length(Words));
+end;
+
+procedure TTestGingerRender.TestLipsumEachParagraphCapitalizedAndEndsWithFullStop;
+var
+  Paragraphs: TTestStringArray;
+  I: Integer;
+begin
+  Ctx.Autoescape := False;
+  Paragraphs := SplitOnSubstring(RenderOf('{{ lipsum(4, false, 5, 10) }}'), #10#10);
+  for I := 0 to High(Paragraphs) do
+  begin
+    AssertTrue('paragraph starts uppercase', Paragraphs[I][1] in ['A'..'Z']);
+    AssertTrue('paragraph ends with a full stop',
+      Paragraphs[I][Length(Paragraphs[I])] = '.');
+  end;
+end;
+
+procedure TTestGingerRender.TestLipsumNoAdjacentRepeatedWords;
+var
+  Words: TTestStringArray;
+  I: Integer;
+  A, B: string;
+begin
+  Ctx.Autoescape := False;
+  Words := SplitOnWhitespace(StringReplace(StringReplace(
+    RenderOf('{{ lipsum(5, false, 15, 30) }}'), ',', '', [rfReplaceAll]),
+    '.', '', [rfReplaceAll]));
+  for I := 1 to High(Words) do
+  begin
+    A := LowerCase(Words[I - 1]);
+    B := LowerCase(Words[I]);
+    AssertTrue('no two adjacent words are the same word', A <> B);
+  end;
+end;
+
+procedure TTestGingerRender.TestLipsumEveryWordIsFromTheWordList;
+var
+  Words: TTestStringArray;
+  I: Integer;
+begin
+  Ctx.Autoescape := False;
+  Words := SplitOnWhitespace(StringReplace(StringReplace(
+    RenderOf('{{ lipsum(5, false, 15, 30) }}'), ',', '', [rfReplaceAll]),
+    '.', '', [rfReplaceAll]));
+  for I := 0 to High(Words) do
+    AssertTrue('"' + Words[I] + '" is in the lorem ipsum word list',
+      LipsumWordIsKnown(Words[I]));
+end;
+
+procedure TTestGingerRender.TestLipsumHtmlTrueWrapsParagraphsAndEscapes;
+var
+  Rendered: string;
+begin
+  Ctx.Autoescape := True;
+  Rendered := RenderOf('{{ lipsum(2) }}');
+  AssertTrue('starts with <p>', Copy(Rendered, 1, 3) = '<p>');
+  AssertTrue('paragraphs separated by a single newline', Pos(#10'<p>', Rendered) > 0);
+  AssertTrue('never HTML-escaped (markup is Safe)', Pos('&lt;', Rendered) = 0);
+end;
+
+procedure TTestGingerRender.TestLipsumHtmlFalseJoinsWithBlankLine;
+var
+  Rendered: string;
+begin
+  Ctx.Autoescape := False;
+  Rendered := RenderOf('{{ lipsum(2, false) }}');
+  AssertTrue('no <p> wrapping', Pos('<p>', Rendered) = 0);
+  AssertTrue('paragraphs separated by a blank line', Pos(#10#10, Rendered) > 0);
+end;
+
+procedure TTestGingerRender.TestLipsumZeroCountRendersEmpty;
+begin
+  AssertEquals('', RenderOf('{{ lipsum(0) }}'));
+end;
+
+procedure TTestGingerRender.TestLipsumKeywordArgumentsWork;
+var
+  Paragraphs: TTestStringArray;
+begin
+  Ctx.Autoescape := False;
+  Paragraphs := SplitOnSubstring(RenderOf('{{ lipsum(n=2, html=false, min=5, max=6) }}'), #10#10);
+  AssertEquals(2, Length(Paragraphs));
+end;
+
+procedure TTestGingerRender.TestLipsumUnknownKeywordArgumentRaises;
+var
+  Raised: Boolean;
+begin
+  Raised := False;
+  try
+    RenderOf('{{ lipsum(bogus=1) }}');
+  except
+    on E: EGingerEvalError do Raised := True;
+  end;
+  AssertTrue('expected EGingerEvalError on unknown keyword', Raised);
+end;
+
+procedure TTestGingerRender.TestLipsumTooManyPositionalArgumentsRaises;
+var
+  Raised: Boolean;
+begin
+  Raised := False;
+  try
+    RenderOf('{{ lipsum(1, true, 5, 10, 999) }}');
+  except
+    on E: EGingerEvalError do Raised := True;
+  end;
+  AssertTrue('expected EGingerEvalError on too many positional args', Raised);
 end;
 
 initialization

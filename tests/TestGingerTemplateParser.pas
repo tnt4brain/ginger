@@ -60,6 +60,10 @@ type
     // ADR-0050: "{% set a, b = 1, 2 %}" -- tuple-target unpacking at an
     // inline set, ground-truthed against real Jinja.
     procedure TestInlineSetTupleTargetTwoNames;
+    procedure TestPrintSingleExpression;
+    procedure TestPrintMultipleCommaSeparatedExpressions;
+    procedure TestPrintBareRendersAsZeroOutputNodes;
+    procedure TestPrintTrailingCommaRaises;
     // ADR-0050: tuple targets cannot be used with block-form "{% set %}"
     // ... "{% endset %}" -- real Jinja actually does unpack the rendered
     // body text there too, but Ginger deliberately doesn't implement that
@@ -339,6 +343,67 @@ begin
   finally
     FreeTplNodes(Nodes);
   end;
+end;
+
+procedure TTestGingerTemplateParser.TestPrintSingleExpression;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% print a %}
+  Nodes := GingerParseTemplate('{% print a %}');
+  try
+    AssertEquals(1, Length(Nodes));
+    AssertEquals('(output (name a))', Nodes[0].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestPrintMultipleCommaSeparatedExpressions;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% print a, b %} -- ADR-0051, ground-truthed: two independent Output
+  // nodes, not a tuple -- "{% print a, b %}" renders exactly like
+  // "{{ a }}{{ b }}" with no separator, unlike "{{ (a, b) }}".
+  Nodes := GingerParseTemplate('{% print a, b %}');
+  try
+    AssertEquals(2, Length(Nodes));
+    AssertEquals('(output (name a))', Nodes[0].ToSExpr);
+    AssertEquals('(output (name b))', Nodes[1].ToSExpr);
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestPrintBareRendersAsZeroOutputNodes;
+var
+  Nodes: TGingerTplNodeArray;
+begin
+  // {% print %} -- ground-truthed: valid upstream, renders ''.
+  Nodes := GingerParseTemplate('{% print %}');
+  try
+    AssertEquals(0, Length(Nodes));
+  finally
+    FreeTplNodes(Nodes);
+  end;
+end;
+
+procedure TTestGingerTemplateParser.TestPrintTrailingCommaRaises;
+var
+  Nodes: TGingerTplNodeArray;
+  Raised: Boolean;
+begin
+  // {% print a, %} -- ground-truthed: raises upstream too.
+  Raised := False;
+  try
+    Nodes := GingerParseTemplate('{% print a, %}');
+    FreeTplNodes(Nodes);
+  except
+    on E: EGingerParseError do Raised := True;
+  end;
+  if not Raised then
+    Fail('expected a parse error for a trailing comma in "print"');
 end;
 
 procedure TTestGingerTemplateParser.TestBlockFormSetWithTupleTargetRaises;
@@ -676,6 +741,7 @@ const
     '{% from "t" import a as b, c %}' +
     '{% set n = {"k": (1, 2)} %}' +
     '{% set p, q = 1, 2 %}' + // ADR-0050: tuple-target set
+    '{% print a, b %}' + // ADR-0051: plain print tag
     '{% with w = 1 %}{{ w }}{% endwith %}',
     // if/elif/else, block, autoescape, include, import -- the expression
     // sweep never reaches any of these (it only goes through

@@ -225,6 +225,9 @@ var
   Keyword: string;
   TextNode: TGingerTplText;
   OutputNode: TGingerTplOutput;
+  PrintTokens: TGingerExprTokenArray;
+  PrintSegments: TGingerExprTokenArrayArray;
+  PrintI: Integer;
 
   procedure Append(Node: TGingerTplNode);
   begin
@@ -301,6 +304,39 @@ begin
               Append(ParseCallBlock)
             else if Keyword = 'filter' then
               Append(ParseFilterBlock)
+            else if Keyword = 'print' then
+            begin
+              // ADR-0051: ground-truthed against real Jinja's own
+              // parse_print -- "{% print %}" is pure sugar for zero or
+              // more plain output nodes (nodes.Output), comma-separated,
+              // each with no separator in between ("{% print a, b %}"
+              // renders exactly like "{{ a }}{{ b }}", concatenated, not
+              // like a tuple or a joined list). Reusing TGingerTplOutput
+              // directly means every existing walker that already
+              // handles "{{ }}" (autoescape, TplNodesReferenceName, ...)
+              // handles "{% print %}" too, with no new wiring. Ground-
+              // truthed: bare "{% print %}" renders '' (parse_print's own
+              // loop runs zero times) -- no "expected an expression"
+              // error here, unlike a bare "{{ }}". A trailing comma
+              // ("{% print 1, %}") still raises, but for free: the empty
+              // trailing segment SplitTopLevelCommas produces fails to
+              // parse as an expression on its own, same as upstream's
+              // own "expect(comma)" then immediate end-of-block.
+              PrintTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
+              PrintSegments := SplitTopLevelCommas(PrintTokens);
+              for PrintI := 0 to High(PrintSegments) do
+              begin
+                OutputNode := TGingerTplOutput.Create;
+                try
+                  OutputNode.Expr := GingerParseExprTokens(PrintSegments[PrintI]);
+                except
+                  OutputNode.Free;
+                  raise;
+                end;
+                Append(OutputNode);
+              end;
+              Advance;
+            end
             else if Keyword = 'extends' then
               Fail('{% extends %} must be the first tag in the template')
             else if TextIsOneOf(Keyword, ['elif', 'else', 'endif', 'endfor', 'endset', 'endwith', 'endautoescape', 'endblock', 'endmacro', 'endcall', 'endfilter']) then

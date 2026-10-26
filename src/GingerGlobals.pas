@@ -3,10 +3,10 @@ unit GingerGlobals;
 
 {$mode objfpc}{$H+}
 
-// ADR-0038/ADR-0039: Jinja's default global namespace
+// ADR-0038/ADR-0039/ADR-0051: Jinja's default global namespace
 // (jinja2.defaults.DEFAULT_NAMESPACE, ground-truthed against a real jinja2
 // 3.1.6 via E:\Python, not from memory): range, dict, cycler, joiner,
-// namespace. "lipsum" is NOT here -- see ADR-0038 for why it's backlogged.
+// namespace, lipsum.
 //
 // Resolved as a fallback in name lookup (GingerEval.pas's TGingerNameNode
 // case), only when GingerContext.GetVar finds nothing bound in any frame --
@@ -100,7 +100,69 @@ type
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
     function NamespaceFn(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+    function LipsumFn(const Positional: TGingerValueArray;
+      const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
   end;
+
+  // Plain Pascal string array for lipsum()'s word list/paragraph
+  // building -- never exposed as a Ginger value.
+  TGingerStringArr = array of string;
+
+const
+  // Verbatim copy of jinja2.constants.LOREM_IPSUM_WORDS (186 words).
+  LOREM_IPSUM_WORDS =
+    'a ac accumsan ad adipiscing aenean aliquam aliquet amet ante aptent ' +
+    'arcu at auctor augue bibendum blandit class commodo condimentum congue ' +
+    'consectetuer consequat conubia convallis cras cubilia cum curabitur ' +
+    'curae cursus dapibus diam dictum dictumst dignissim dis dolor donec ' +
+    'dui duis egestas eget eleifend elementum elit enim erat eros est et ' +
+    'etiam eu euismod facilisi facilisis fames faucibus felis fermentum ' +
+    'feugiat fringilla fusce gravida habitant habitasse hac hendrerit ' +
+    'hymenaeos iaculis id imperdiet in inceptos integer interdum ipsum ' +
+    'justo lacinia lacus laoreet lectus leo libero ligula litora lobortis ' +
+    'lorem luctus maecenas magna magnis malesuada massa mattis mauris metus ' +
+    'mi molestie mollis montes morbi mus nam nascetur natoque nec neque ' +
+    'netus nibh nisi nisl non nonummy nostra nulla nullam nunc odio orci ' +
+    'ornare parturient pede pellentesque penatibus per pharetra phasellus ' +
+    'placerat platea porta porttitor posuere potenti praesent pretium ' +
+    'primis proin pulvinar purus quam quis quisque rhoncus ridiculus risus ' +
+    'rutrum sagittis sapien scelerisque sed sem semper senectus sit sociis ' +
+    'sociosqu sodales sollicitudin suscipit suspendisse taciti tellus ' +
+    'tempor tempus tincidunt torquent tortor tristique turpis ullamcorper ' +
+    'ultrices ultricies urna ut varius vehicula vel velit venenatis ' +
+    'vestibulum vitae vivamus viverra volutpat vulputate';
+
+// ADR-0051: lipsum()'s RNG is seeded lazily, once, on first use -- not
+// at unit-init time (that would be a bigger, unrequested behavioral
+// change affecting every program that links this unit, whether or not
+// it ever calls lipsum()) and not left unseeded like the pre-existing
+// |random| filter (whose determinism is out of scope here; the user
+// explicitly asked that lipsum() specifically "should not be
+// deterministical").
+var
+  LipsumRandomized: Boolean = False;
+
+function SplitLoremWords(const S: string): TGingerStringArr;
+var
+  I, Start, Count: Integer;
+begin
+  Result := nil;
+  Count := 0;
+  Start := 1;
+  for I := 1 to Length(S) + 1 do
+  begin
+    if (I > Length(S)) or (S[I] = ' ') then
+    begin
+      if I > Start then
+      begin
+        SetLength(Result, Count + 1);
+        Result[Count] := Copy(S, Start, I - Start);
+        Inc(Count);
+      end;
+      Start := I + 1;
+    end;
+  end;
+end;
 
 function TGingerCyclerObject.NextFn(const Positional: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
@@ -297,13 +359,161 @@ begin
   Result := GingerNamespaceVal(Obj);
 end;
 
+// lipsum(n=5, html=True, min=20, max=100) -- ADR-0051. A faithful port of
+// jinja2.utils.generate_lorem_ipsum: ground-truthed per behavior (word
+// choice never repeats the immediately preceding word; a fresh word
+// count in [min, max) drawn once per paragraph, not once overall;
+// comma/period placement driven by the same idx-minus-randrange density
+// check, called unconditionally every word exactly like upstream, so the
+// RNG is consumed the same number of times per word; the first word of
+// a paragraph, and the word right after a "." capitalizes; a trailing
+// "," becomes "." and a paragraph with neither gets one appended).
+// html=True returns the Safe, pre-escaped "<p>...</p>"-wrapped form
+// (ground-truthed: upstream returns a markupsafe.Markup, never
+// re-escaped by autoescape); html=False returns a plain, unescaped
+// "\n\n"-joined string (autoescape still applies normally to a plain
+// string, though lorem ipsum text never contains an HTML-unsafe
+// character in practice).
+function TGingerGlobalBinder.LipsumFn(const Positional: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+const
+  ParamNames: array[0..3] of string = ('n', 'html', 'min', 'max');
+var
+  Bound: array[0..3] of TGingerValue;
+  I, J, Idx: Integer;
+  NArg, MinArg, MaxArg: Int64;
+  HtmlArg: Boolean;
+  Words: TGingerStringArr;
+  Paragraphs: TGingerStringArr;
+  PIdx, WordCount, WIdx: Integer;
+  NextCapitalized: Boolean;
+  LastComma, LastFullstop: Integer;
+  LastWord, W: string;
+  P: TGingerStringArr;
+  PStr, Joined: string;
+begin
+  if Length(Positional) > 4 then
+    raise EGingerEvalError.Create('Ginger: lipsum() takes at most 4 arguments');
+  Bound[0] := GingerInt(5);
+  Bound[1] := GingerBool(True);
+  Bound[2] := GingerInt(20);
+  Bound[3] := GingerInt(100);
+  for I := 0 to High(Positional) do
+    Bound[I] := Positional[I];
+  for I := 0 to High(KwNames) do
+  begin
+    Idx := -1;
+    for J := 0 to 3 do
+      if ParamNames[J] = KwNames[I] then Idx := J;
+    if Idx < 0 then
+      raise EGingerEvalError.CreateFmt(
+        'Ginger: lipsum() got an unexpected keyword argument "%s"', [KwNames[I]]);
+    if Idx <= High(Positional) then
+      raise EGingerEvalError.CreateFmt(
+        'Ginger: lipsum() got multiple values for argument "%s"', [KwNames[I]]);
+    if I <= High(KwValues) then
+      Bound[Idx] := KwValues[I];
+  end;
+
+  if (Bound[0].Kind <> gvInt) or (Bound[2].Kind <> gvInt) or (Bound[3].Kind <> gvInt) then
+    raise EGingerEvalError.Create('Ginger: lipsum() "n"/"min"/"max" arguments must be integers');
+  NArg := Bound[0].IntVal;
+  HtmlArg := GingerIsTruthy(Bound[1]);
+  MinArg := Bound[2].IntVal;
+  MaxArg := Bound[3].IntVal;
+  if NArg < 0 then NArg := 0;
+  // Ground-truthed: lipsum(0, false, 10, 5) does NOT raise upstream --
+  // randrange(min, max) only ever runs inside the per-paragraph loop,
+  // so an inverted min/max is unreachable, and therefore harmless, when
+  // n is 0.
+  if (NArg > 0) and (MaxArg <= MinArg) then
+    raise EGingerEvalError.Create('Ginger: lipsum() "min" must be less than "max"');
+
+  if not LipsumRandomized then
+  begin
+    Randomize;
+    LipsumRandomized := True;
+  end;
+
+  Words := SplitLoremWords(LOREM_IPSUM_WORDS);
+  SetLength(Paragraphs, NArg);
+  for PIdx := 0 to NArg - 1 do
+  begin
+    NextCapitalized := True;
+    LastComma := 0;
+    LastFullstop := 0;
+    LastWord := '';
+    P := nil;
+    WordCount := MinArg + Random(MaxArg - MinArg);
+    for WIdx := 0 to WordCount - 1 do
+    begin
+      repeat
+        W := Words[Random(Length(Words))];
+      until W <> LastWord;
+      LastWord := W;
+      if NextCapitalized then
+      begin
+        W := UpperCase(Copy(W, 1, 1)) + Copy(W, 2, Length(W) - 1);
+        NextCapitalized := False;
+      end;
+      if WIdx - (3 + Random(5)) > LastComma then
+      begin
+        LastComma := WIdx;
+        Inc(LastFullstop, 2);
+        W := W + ',';
+      end;
+      if WIdx - (10 + Random(10)) > LastFullstop then
+      begin
+        LastComma := WIdx;
+        LastFullstop := WIdx;
+        W := W + '.';
+        NextCapitalized := True;
+      end;
+      SetLength(P, Length(P) + 1);
+      P[High(P)] := W;
+    end;
+    PStr := '';
+    for WIdx := 0 to High(P) do
+    begin
+      if WIdx > 0 then PStr := PStr + ' ';
+      PStr := PStr + P[WIdx];
+    end;
+    if (PStr <> '') and (PStr[Length(PStr)] = ',') then
+      PStr := Copy(PStr, 1, Length(PStr) - 1) + '.'
+    else if (PStr = '') or (PStr[Length(PStr)] <> '.') then
+      PStr := PStr + '.';
+    Paragraphs[PIdx] := PStr;
+  end;
+
+  if not HtmlArg then
+  begin
+    Joined := '';
+    for PIdx := 0 to High(Paragraphs) do
+    begin
+      if PIdx > 0 then Joined := Joined + #10#10;
+      Joined := Joined + Paragraphs[PIdx];
+    end;
+    Result := GingerStr(Joined);
+  end
+  else
+  begin
+    Joined := '';
+    for PIdx := 0 to High(Paragraphs) do
+    begin
+      if PIdx > 0 then Joined := Joined + #10;
+      Joined := Joined + '<p>' + GingerEscapeHtml(Paragraphs[PIdx]).StrVal + '</p>';
+    end;
+    Result := GingerSafeStr(Joined);
+  end;
+end;
+
 function GingerLookupGlobal(const Name: string; Ctx: TGingerContext;
   out V: TGingerValue): Boolean;
 var
   Binder: TGingerGlobalBinder;
 begin
   if not ((Name = 'range') or (Name = 'dict') or (Name = 'cycler') or (Name = 'joiner')
-    or (Name = 'namespace')) then
+    or (Name = 'namespace') or (Name = 'lipsum')) then
     Exit(False);
   Result := True;
   Binder := TGingerGlobalBinder.Create;
@@ -316,8 +526,10 @@ begin
     V := GingerCallable(@Binder.CyclerFn)
   else if Name = 'joiner' then
     V := GingerCallable(@Binder.JoinerFn)
+  else if Name = 'namespace' then
+    V := GingerCallable(@Binder.NamespaceFn)
   else
-    V := GingerCallable(@Binder.NamespaceFn);
+    V := GingerCallable(@Binder.LipsumFn);
 end;
 
 end.

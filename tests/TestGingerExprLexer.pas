@@ -19,6 +19,11 @@ type
     procedure TestFloatWithExponent;
     procedure TestHexOctalBinaryLiterals;
     procedure TestStringEscapes;
+    procedure TestExtendedStringEscapesHexUnicodeAndWide;
+    procedure TestExtendedStringEscapesUppercaseHexDigits;
+    procedure TestExtendedStringEscapeTruncatedRaises;
+    procedure TestExtendedStringEscapeInvalidHexDigitRaises;
+    procedure TestExtendedStringEscapeOutOfUnicodeRangeRaises;
     procedure TestOperatorsLongestMatchFirst;
     procedure TestNameToken;
   end;
@@ -85,6 +90,60 @@ begin
   T := GingerLexExpr('''hello\nworld''');
   AssertTrue(T[0].Kind = etkString);
   AssertEquals('hello' + #10 + 'world', T[0].Text);
+end;
+
+procedure TTestGingerExprLexer.TestExtendedStringEscapesHexUnicodeAndWide;
+var
+  T: TGingerExprTokenArray;
+begin
+  // ADR-0051, ground-truthed: "\xHH" is a codepoint (not a raw byte),
+  // "\uXXXX" a BMP codepoint, "\UXXXXXXXX" any codepoint up to $10FFFF.
+  T := GingerLexExpr('''\x41''');
+  AssertEquals('A', T[0].Text);
+
+  T := GingerLexExpr('''Ж''');
+  AssertEquals(#$D0#$96, T[0].Text); // U+0416 CYRILLIC CAPITAL LETTER ZHE
+
+  T := GingerLexExpr('''\U0001F600''');
+  AssertEquals(#$F0#$9F#$98#$80, T[0].Text); // U+1F600 GRINNING FACE
+end;
+
+procedure TTestGingerExprLexer.TestExtendedStringEscapesUppercaseHexDigits;
+var
+  T: TGingerExprTokenArray;
+begin
+  T := GingerLexExpr('''\xFFꯍ''');
+  AssertEquals(#$C3#$BF + #$EA#$AF#$8D, T[0].Text);
+end;
+
+procedure TTestGingerExprLexer.TestExtendedStringEscapeTruncatedRaises;
+begin
+  try
+    GingerLexExpr('''\x4''');
+    Fail('expected EGingerLexError on truncated \x escape');
+  except
+    on E: EGingerLexError do ; // expected
+  end;
+end;
+
+procedure TTestGingerExprLexer.TestExtendedStringEscapeInvalidHexDigitRaises;
+begin
+  try
+    GingerLexExpr('''\xZZ''');
+    Fail('expected EGingerLexError on invalid \x escape');
+  except
+    on E: EGingerLexError do ; // expected
+  end;
+end;
+
+procedure TTestGingerExprLexer.TestExtendedStringEscapeOutOfUnicodeRangeRaises;
+begin
+  try
+    GingerLexExpr('''\UFFFFFFFF''');
+    Fail('expected EGingerLexError on out-of-range \U escape');
+  except
+    on E: EGingerLexError do ; // expected
+  end;
 end;
 
 procedure TTestGingerExprLexer.TestOperatorsLongestMatchFirst;

@@ -515,7 +515,7 @@ end;
 
 procedure TTestGingerParser.TestEveryPrefixOfDenseExpressionsParsesOrRaisesCleanly;
 const
-  Exprs: array[0..5] of string = (
+  Exprs: array[0..6] of string = (
     '[1, (2, 3), {"k": [4, 5]}][0]',
     'f(a, b=c)|g(1, x=2) is h(3) if not y else z',
     'x.y[1:2]["k"] ~ "s" + 1 * -2 ** 3 // 4 % 5',
@@ -528,7 +528,11 @@ const
     // ADR-0049: every truncation of a *args/**kwargs call-arg list,
     // including mid-DynArgs/mid-DynKwargs-expression cuts, must free
     // cleanly (heaptrc-checked) rather than leak Result.DynArgs/DynKwargs.
-    'f(1, *a, k=2, **kw)');
+    'f(1, *a, k=2, **kw)',
+    // ADR-0051: every truncation of "\x"/"\u"/"\U" string escapes --
+    // including mid-hex-digit cuts -- must raise EGingerLexError
+    // cleanly rather than read past the string's end.
+    '"\x41Ж\U0001F600"');
 var
   I, N: Integer;
   Node: TGingerNode;

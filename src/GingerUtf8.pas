@@ -27,6 +27,12 @@ function Utf8CharAt(const S: string; Index: Integer): string;
 function Utf8ToUnicodeString(const S: string): UnicodeString;
 function UnicodeStringToUtf8(const W: UnicodeString): string;
 
+// Encodes one Unicode codepoint as UTF-8 and appends it to S -- used by
+// GingerExprLexer's "\xHH"/"\uXXXX"/"\UXXXXXXXX" string-literal escapes,
+// since those need any codepoint up to $10FFFF, not just the BMP a
+// single WideChar can hold.
+procedure AppendUtf8Codepoint(var S: string; Cp: Cardinal);
+
 // Unicode-aware case mapping (via FPC's own unicodedata unit, part of
 // the RTL - not a Lazarus/LazUtils dependency). Simple 1:1 code-point
 // mapping for most of Unicode, but ADR-0030 closes the three

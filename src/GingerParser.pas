@@ -947,23 +947,40 @@ function TParser.ParseCallArgs: TGingerArgs;
 var
   KeyName: string;
   Value: TGingerNode;
+  HadArg: Boolean;
 begin
   Result.Positional := [];
   Result.KwNames := [];
   Result.KwValues := [];
+  Result.DynArgs := nil;
+  Result.DynKwargs := nil;
+  HadArg := False;
   ExpectOp('(');
   try
     while not CurIsOp(')') do
     begin
-      if (Length(Result.Positional) > 0) or (Length(Result.KwNames) > 0) then
+      if HadArg then
         ExpectOp(',');
       if CurIsOp(')') then Break;
 
-      if CurIsOp('*') or CurIsOp('**') then
-        Fail('*args/**kwargs in a call are not supported yet');
-
-      if (Cur.Kind = etkName) and (PeekTok(1).Kind = etkOp) and (PeekTok(1).Text = '=') then
+      if CurIsOp('*') then
       begin
+        if (Result.DynArgs <> nil) or (Result.DynKwargs <> nil) then
+          Fail('invalid syntax for function call expression');
+        Advance; // '*'
+        Result.DynArgs := ParseExpression;
+      end
+      else if CurIsOp('**') then
+      begin
+        if Result.DynKwargs <> nil then
+          Fail('invalid syntax for function call expression');
+        Advance; // '**'
+        Result.DynKwargs := ParseExpression;
+      end
+      else if (Cur.Kind = etkName) and (PeekTok(1).Kind = etkOp) and (PeekTok(1).Text = '=') then
+      begin
+        if Result.DynKwargs <> nil then
+          Fail('invalid syntax for function call expression');
         KeyName := Cur.Text;
         Advance; // name
         Advance; // '='
@@ -975,17 +992,20 @@ begin
       end
       else
       begin
-        if Length(Result.KwNames) > 0 then
-          Fail('a positional argument cannot follow a keyword argument');
+        if (Length(Result.KwNames) > 0) or (Result.DynArgs <> nil) or (Result.DynKwargs <> nil) then
+          Fail('invalid syntax for function call expression');
         Value := ParseExpression;
         SetLength(Result.Positional, Length(Result.Positional) + 1);
         Result.Positional[High(Result.Positional)] := Value;
       end;
+      HadArg := True;
     end;
     ExpectOp(')');
   except
     FreeNodeArray(Result.Positional);
     FreeNodeArray(Result.KwValues);
+    Result.DynArgs.Free;
+    Result.DynKwargs.Free;
     raise;
   end;
 end;

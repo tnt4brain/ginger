@@ -45,6 +45,12 @@ type
     procedure TestFilterBindsTighterThanMath;
     // test_function_calls (kwargs subset, *args/**kwargs not yet supported)
     procedure TestCallWithPositionalAndKwArgs;
+    // ADR-0049: *args/**kwargs unpacking at a call site
+    procedure TestCallArgsWithDynArgsAndDynKwargs;
+    procedure TestCallArgsPositionalAfterDynArgsRejected;
+    procedure TestCallArgsKwargAfterDynKwargsRejected;
+    procedure TestCallArgsSecondDynArgsRejected;
+    procedure TestCallArgsSecondDynKwargsRejected;
     // test_test_chaining
     procedure TestTestChainRejected;
     procedure TestSimpleTest;
@@ -122,7 +128,7 @@ var
 begin
   N := GingerParseExpr('-1|foo');
   try
-    AssertEquals('(filter (neg (int 1)) foo (args ) (kwargs ))', N.ToSExpr);
+    AssertEquals('(filter (neg (int 1)) foo (args ) (kwargs ) (dynargs none) (dynkwargs none))', N.ToSExpr);
   finally
     N.Free;
   end;
@@ -329,7 +335,7 @@ begin
   N := GingerParseExpr('"foo"|upper + "bar"|upper');
   try
     AssertEquals(
-      '(add (filter (str foo) upper (args ) (kwargs )) (filter (str bar) upper (args ) (kwargs )))',
+      '(add (filter (str foo) upper (args ) (kwargs ) (dynargs none) (dynkwargs none)) (filter (str bar) upper (args ) (kwargs ) (dynargs none) (dynkwargs none)))',
       N.ToSExpr);
   finally
     N.Free;
@@ -342,9 +348,75 @@ var
 begin
   N := GingerParseExpr('foo(1, bar=2)');
   try
-    AssertEquals('(call (name foo) (args (int 1)) (kwargs (bar=(int 2))))', N.ToSExpr);
+    AssertEquals('(call (name foo) (args (int 1)) (kwargs (bar=(int 2))) (dynargs none) (dynkwargs none))', N.ToSExpr);
   finally
     N.Free;
+  end;
+end;
+
+procedure TTestGingerParser.TestCallArgsWithDynArgsAndDynKwargs;
+var
+  N: TGingerNode;
+begin
+  // foo(1, *args, bar=2, **kw) -- positional, then *args, then a keyword
+  // arg (allowed after *args, per real Jinja's parse_call_args), then
+  // **kwargs last.
+  N := GingerParseExpr('foo(1, *args, bar=2, **kw)');
+  try
+    AssertEquals(
+      '(call (name foo) (args (int 1)) (kwargs (bar=(int 2))) ' +
+      '(dynargs (name args)) (dynkwargs (name kw)))',
+      N.ToSExpr);
+  finally
+    N.Free;
+  end;
+end;
+
+procedure TTestGingerParser.TestCallArgsPositionalAfterDynArgsRejected;
+begin
+  try
+    GingerParseExpr('foo(*args, 1)');
+    Fail('expected a parse error for a positional arg after *args');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerParser.TestCallArgsKwargAfterDynKwargsRejected;
+begin
+  try
+    GingerParseExpr('foo(**kw, bar=1)');
+    Fail('expected a parse error for a keyword arg after **kwargs');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerParser.TestCallArgsSecondDynArgsRejected;
+begin
+  try
+    GingerParseExpr('foo(*a, *b)');
+    Fail('expected a parse error for a second *args');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerParser.TestCallArgsSecondDynKwargsRejected;
+begin
+  try
+    GingerParseExpr('foo(**a, **b)');
+    Fail('expected a parse error for a second **kwargs');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      ; // expected
   end;
 end;
 
@@ -367,7 +439,7 @@ begin
   N := GingerParseExpr('42 is string or 42 is number');
   try
     AssertEquals(
-      '(or (test (int 42) string false (args ) (kwargs )) (test (int 42) number false (args ) (kwargs )))',
+      '(or (test (int 42) string false (args ) (kwargs ) (dynargs none) (dynkwargs none)) (test (int 42) number false (args ) (kwargs ) (dynargs none) (dynkwargs none)))',
       N.ToSExpr);
   finally
     N.Free;
@@ -443,7 +515,7 @@ end;
 
 procedure TTestGingerParser.TestEveryPrefixOfDenseExpressionsParsesOrRaisesCleanly;
 const
-  Exprs: array[0..4] of string = (
+  Exprs: array[0..5] of string = (
     '[1, (2, 3), {"k": [4, 5]}][0]',
     'f(a, b=c)|g(1, x=2) is h(3) if not y else z',
     'x.y[1:2]["k"] ~ "s" + 1 * -2 ** 3 // 4 % 5',
@@ -452,7 +524,11 @@ const
     // second iteration) truncated at EOF -- a shape none of the above
     // expressions exercise, where ThenExpr/TestExpr must each be nil'd
     // fresh every iteration or a failing second ParseOr double-frees.
-    'a if b if c else d');
+    'a if b if c else d',
+    // ADR-0049: every truncation of a *args/**kwargs call-arg list,
+    // including mid-DynArgs/mid-DynKwargs-expression cuts, must free
+    // cleanly (heaptrc-checked) rather than leak Result.DynArgs/DynKwargs.
+    'f(1, *a, k=2, **kw)');
 var
   I, N: Integer;
   Node: TGingerNode;

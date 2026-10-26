@@ -23,11 +23,69 @@ procedure GingerEvalArgs(const Args: TGingerArgs; Ctx: TGingerContext;
 
 implementation
 
+// *DynArgs's value coerced to a positional-argument array -- same
+// list/string/dict-keys coercion GingerIterableToItems (GingerRender.pas)
+// uses for "{% for %}", including its leniency of iterating Undefined as
+// empty rather than raising; a concrete non-iterable value (int/float/
+// bool/None/callable) raises, matching real Jinja's "value after * must
+// be an iterable" (ADR-0049).
+function DynArgsToPositional(const V: TGingerValue): TGingerValueArray;
+var
+  Chars: TGingerCharArray;
+  J: Integer;
+begin
+  case V.Kind of
+    gvUndefined: Result := nil;
+    gvList: Result := V.ListVal;
+    gvString:
+      begin
+        Chars := Utf8SplitChars(V.StrVal);
+        SetLength(Result, Length(Chars));
+        for J := 0 to High(Result) do
+          Result[J] := GingerStr(Chars[J]);
+      end;
+    gvDict:
+      begin
+        SetLength(Result, Length(V.DictKeys));
+        for J := 0 to High(Result) do
+          Result[J] := GingerStr(V.DictKeys[J]);
+      end;
+  else
+    raise EGingerEvalError.Create('Ginger: value after "*" must be an iterable');
+  end;
+end;
+
+// **DynKwargs's value merged into KwNames/KwValues -- only a dict is
+// accepted as a mapping (ADR-0049; Undefined included, unlike *DynArgs's
+// leniency, since real Jinja's ** also fails on an undefined mapping).
+// A key already present as an explicit name=value kwarg raises, matching
+// Python's own "got multiple values for keyword argument" TypeError.
+procedure ApplyDynKwargs(const V: TGingerValue; var KwNames: TGingerStringArray;
+  var KwValues: TGingerValueArray);
+var
+  J, K: Integer;
+begin
+  if V.Kind <> gvDict then
+    raise EGingerEvalError.Create('Ginger: argument after "**" must be a mapping');
+  for J := 0 to High(V.DictKeys) do
+  begin
+    for K := 0 to High(KwNames) do
+      if KwNames[K] = V.DictKeys[J] then
+        raise EGingerEvalError.CreateFmt(
+          'Ginger: got multiple values for keyword argument "%s"', [V.DictKeys[J]]);
+    SetLength(KwNames, Length(KwNames) + 1);
+    KwNames[High(KwNames)] := V.DictKeys[J];
+    SetLength(KwValues, Length(KwValues) + 1);
+    KwValues[High(KwValues)] := V.DictVals[J];
+  end;
+end;
+
 procedure GingerEvalArgs(const Args: TGingerArgs; Ctx: TGingerContext;
   out Positional: TGingerValueArray; out KwNames: TGingerStringArray;
   out KwValues: TGingerValueArray);
 var
   I: Integer;
+  Unpacked: TGingerValueArray;
 begin
   SetLength(Positional, Length(Args.Positional));
   for I := 0 to High(Args.Positional) do
@@ -38,6 +96,17 @@ begin
     KwNames[I] := Args.KwNames[I];
   for I := 0 to High(Args.KwValues) do
     KwValues[I] := GingerEvalExpr(Args.KwValues[I], Ctx);
+  if Args.DynArgs <> nil then
+  begin
+    Unpacked := DynArgsToPositional(GingerEvalExpr(Args.DynArgs, Ctx));
+    for I := 0 to High(Unpacked) do
+    begin
+      SetLength(Positional, Length(Positional) + 1);
+      Positional[High(Positional)] := Unpacked[I];
+    end;
+  end;
+  if Args.DynKwargs <> nil then
+    ApplyDynKwargs(GingerEvalExpr(Args.DynKwargs, Ctx), KwNames, KwValues);
 end;
 
 // PyFloorDiv/PyMod moved to GingerValue.pas (ADR-0040) for sharing with

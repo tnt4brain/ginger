@@ -497,7 +497,7 @@ begin
   Nodes := GingerParseTemplate('{% call f() %}...{% endcall %}');
   try
     AssertEquals(1, Length(Nodes));
-    AssertEquals('(call () (call (name f) (args ) (kwargs )) ((text ...)))', Nodes[0].ToSExpr); // no params
+    AssertEquals('(call () (call (name f) (args ) (kwargs ) (dynargs none) (dynkwargs none)) ((text ...)))', Nodes[0].ToSExpr); // no params
   finally
     FreeTplNodes(Nodes);
   end;
@@ -512,7 +512,7 @@ begin
   try
     AssertEquals(1, Length(Nodes));
     AssertEquals(
-      '(call ((user none)) (call (name f) (args (name list)) (kwargs )) ((text ...)))',
+      '(call ((user none)) (call (name f) (args (name list)) (kwargs ) (dynargs none) (dynkwargs none)) ((text ...)))',
       Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);
@@ -528,7 +528,7 @@ begin
   try
     AssertEquals(1, Length(Nodes));
     AssertEquals(
-      '(call ((a none) (b (int 1))) (call (name f) (args ) (kwargs )) ((text ...)))',
+      '(call ((a none) (b (int 1))) (call (name f) (args ) (kwargs ) (dynargs none) (dynkwargs none)) ((text ...)))',
       Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);
@@ -555,7 +555,7 @@ begin
   try
     AssertEquals(1, Length(Nodes));
     AssertEquals(
-      '(filterblock (filter (name $filter) upper (args ) (kwargs )) ((text hi)))',
+      '(filterblock (filter (name $filter) upper (args ) (kwargs ) (dynargs none) (dynkwargs none)) ((text hi)))',
       Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);
@@ -570,8 +570,8 @@ begin
   try
     AssertEquals(1, Length(Nodes));
     AssertEquals(
-      '(filterblock (filter (filter (name $filter) upper (args ) (kwargs )) ' +
-      'replace (args (str a) (str b)) (kwargs )) ((text hi)))',
+      '(filterblock (filter (filter (name $filter) upper (args ) (kwargs ) (dynargs none) (dynkwargs none)) ' +
+      'replace (args (str a) (str b)) (kwargs ) (dynargs none) (dynkwargs none)) ((text hi)))',
       Nodes[0].ToSExpr);
   finally
     FreeTplNodes(Nodes);

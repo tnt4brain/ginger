@@ -120,11 +120,15 @@ type
     function ToSExpr: string; override;
   end;
 
-  // shared by calls, filters and tests: positional args plus name=value kwargs
+  // shared by calls, filters and tests: positional args plus name=value
+  // kwargs, plus an optional trailing *DynArgs and/or **DynKwargs unpack
+  // (ADR-0049) -- either or both may be nil.
   TGingerArgs = record
     Positional: TGingerNodeArray;
     KwNames: array of string;
     KwValues: TGingerNodeArray;
+    DynArgs: TGingerNode;
+    DynKwargs: TGingerNode;
   end;
 
   procedure FreeArgs(var Args: TGingerArgs);
@@ -204,6 +208,8 @@ begin
   FreeNodes(Args.Positional);
   FreeNodes(Args.KwValues);
   Args.KwNames := nil;
+  Args.DynArgs.Free;
+  Args.DynKwargs.Free;
 end;
 
 function DumpArgs(const Args: TGingerArgs): string;
@@ -217,7 +223,8 @@ begin
     if I > 0 then Kw := Kw + ' ';
     Kw := Kw + '(' + Args.KwNames[I] + '=' + DumpNode(Args.KwValues[I]) + ')';
   end;
-  Result := '(args ' + DumpNodeList(Args.Positional) + ') (kwargs ' + Kw + ')';
+  Result := '(args ' + DumpNodeList(Args.Positional) + ') (kwargs ' + Kw + ')' +
+    ' (dynargs ' + DumpNode(Args.DynArgs) + ') (dynkwargs ' + DumpNode(Args.DynKwargs) + ')';
 end;
 
 function ArgsReferenceName(const Args: TGingerArgs; const Name: string): Boolean;
@@ -228,6 +235,8 @@ begin
     if ExprReferencesName(Args.Positional[I], Name) then Exit(True);
   for I := 0 to High(Args.KwValues) do
     if ExprReferencesName(Args.KwValues[I], Name) then Exit(True);
+  if ExprReferencesName(Args.DynArgs, Name) then Exit(True);
+  if ExprReferencesName(Args.DynKwargs, Name) then Exit(True);
   Result := False;
 end;
 

@@ -477,6 +477,21 @@ type
     procedure TestFilterBlockFilterArgument;
     procedure TestFilterBlockResultWrittenRawNeverReescaped;
     procedure TestFilterBlockBodyExpressionsStillEscapeNormally;
+    // ADR-0049: *args/**kwargs unpacking at a call site.
+    procedure TestCallDynArgsUnpacksListIntoPositional;
+    procedure TestCallDynArgsAppendsAfterExplicitPositional;
+    procedure TestCallDynKwargsMergesIntoKeywordArgs;
+    procedure TestCallDynArgsAndDynKwargsCombinedCatchAll;
+    procedure TestCallDynArgsOnDictUnpacksKeys;
+    procedure TestCallDynArgsOnStringUnpacksChars;
+    procedure TestCallDynArgsOnUndefinedIsEmpty;
+    procedure TestCallDynArgsOnNonIterableRaises;
+    procedure TestCallDynKwargsOnNonMappingRaises;
+    procedure TestCallDynKwargsDuplicateKeyRaises;
+    procedure TestFilterCallSiteDynArgsUnpacking;
+    procedure TestTestCallSiteDynArgsUnpacking;
+    procedure TestWrapperMacroForwardsVarargsViaDynArgs;
+    procedure TestWrapperMacroForwardsKwargsViaDynKwargs;
   end;
 
 implementation
@@ -4433,6 +4448,166 @@ begin
   Ctx.Autoescape := True;
   Ctx.SetVar('x', GingerStr('<b>hi</b>'));
   AssertEquals('&LT;B&GT;HI&LT;/B&GT;', RenderOf('{% filter upper %}{{ x }}{% endfilter %}'));
+end;
+
+procedure TTestGingerRender.TestCallDynArgsUnpacksListIntoPositional;
+begin
+  Ctx.SetVar('lst', GingerList([GingerInt(1), GingerInt(2), GingerInt(3)]));
+  AssertEquals('1-2-3', RenderOf(
+    '{% macro m(a, b, c) %}{{ a }}-{{ b }}-{{ c }}{% endmacro %}{{ m(*lst) }}'));
+end;
+
+procedure TTestGingerRender.TestCallDynArgsAppendsAfterExplicitPositional;
+begin
+  // Ground-truthed: f(1, *args) with args=[2] renders the same as
+  // f(1, 2) -- *args's items are appended after explicit positional
+  // args, not prepended.
+  Ctx.SetVar('lst', GingerList([GingerInt(2), GingerInt(3)]));
+  AssertEquals('1-2-3', RenderOf(
+    '{% macro m(a, b, c) %}{{ a }}-{{ b }}-{{ c }}{% endmacro %}{{ m(1, *lst) }}'));
+end;
+
+procedure TTestGingerRender.TestCallDynKwargsMergesIntoKeywordArgs;
+var
+  D: TGingerValue;
+begin
+  D := GingerEmptyDict;
+  D := GingerDictSet(D, 'b', GingerInt(2));
+  D := GingerDictSet(D, 'c', GingerInt(3));
+  Ctx.SetVar('kw', D);
+  AssertEquals('1-2-3', RenderOf(
+    '{% macro m(a, b=0, c=0) %}{{ a }}-{{ b }}-{{ c }}{% endmacro %}{{ m(1, **kw) }}'));
+end;
+
+procedure TTestGingerRender.TestCallDynArgsAndDynKwargsCombinedCatchAll;
+var
+  D: TGingerValue;
+begin
+  // Ground-truthed against a real Jinja render: a macro's catch-all
+  // varargs/kwargs (ADR-0010) sees exactly what *args/**kwargs unpacked
+  // at the call site, same as any other call -- (1, 2, 3)|{'x': 1, 'y': 2}.
+  Ctx.SetVar('args', GingerList([GingerInt(1), GingerInt(2), GingerInt(3)]));
+  D := GingerEmptyDict;
+  D := GingerDictSet(D, 'x', GingerInt(1));
+  D := GingerDictSet(D, 'y', GingerInt(2));
+  Ctx.SetVar('kw', D);
+  AssertEquals('[1, 2, 3]|{''x'': 1, ''y'': 2}', RenderOf(
+    '{% macro m() %}{{ varargs }}|{{ kwargs }}{% endmacro %}{{ m(*args, **kw) }}'));
+end;
+
+procedure TTestGingerRender.TestCallDynArgsOnDictUnpacksKeys;
+var
+  D: TGingerValue;
+begin
+  // *d on a dict unpacks its keys (insertion order), same convention
+  // GingerIterableToItems already uses for "{% for %}" -- ground-truthed:
+  // f(*d) with d={'a':1,'b':2} renders the same as f('a', 'b').
+  D := GingerEmptyDict;
+  D := GingerDictSet(D, 'a', GingerInt(1));
+  D := GingerDictSet(D, 'b', GingerInt(2));
+  Ctx.SetVar('d', D);
+  AssertEquals('a-b', RenderOf(
+    '{% macro m(x, y) %}{{ x }}-{{ y }}{% endmacro %}{{ m(*d) }}'));
+end;
+
+procedure TTestGingerRender.TestCallDynArgsOnStringUnpacksChars;
+begin
+  AssertEquals('a-b', RenderOf(
+    '{% macro m(x, y) %}{{ x }}-{{ y }}{% endmacro %}{{ m(*''ab'') }}'));
+end;
+
+procedure TTestGingerRender.TestCallDynArgsOnUndefinedIsEmpty;
+begin
+  // *undefined_var unpacks to nothing (matches real Jinja's base
+  // Undefined iterating as empty) rather than raising -- so every
+  // macro param still falls back to its own default.
+  AssertEquals('1-2', RenderOf(
+    '{% macro m(a=1, b=2) %}{{ a }}-{{ b }}{% endmacro %}{{ m(*missing) }}'));
+end;
+
+procedure TTestGingerRender.TestCallDynArgsOnNonIterableRaises;
+begin
+  try
+    RenderOf('{% macro m(a) %}{{ a }}{% endmacro %}{{ m(*5) }}');
+    Fail('expected *5 (a non-iterable int) to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      AssertTrue('expected the error message to mention "iterable", got: ' + E.Message,
+        Pos('iterable', E.Message) > 0);
+  end;
+end;
+
+procedure TTestGingerRender.TestCallDynKwargsOnNonMappingRaises;
+begin
+  try
+    RenderOf('{% macro m(a) %}{{ a }}{% endmacro %}{{ m(**5) }}');
+    Fail('expected **5 (not a mapping) to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      AssertTrue('expected the error message to mention "mapping", got: ' + E.Message,
+        Pos('mapping', E.Message) > 0);
+  end;
+end;
+
+procedure TTestGingerRender.TestCallDynKwargsDuplicateKeyRaises;
+var
+  D: TGingerValue;
+begin
+  // Ground-truthed against real Jinja: f(1, c=5, **{'c':3}) raises
+  // "got multiple values for keyword argument 'c'".
+  D := GingerEmptyDict;
+  D := GingerDictSet(D, 'c', GingerInt(3));
+  Ctx.SetVar('kw', D);
+  try
+    RenderOf('{% macro m(a, b=0, c=0) %}{{ a }}{% endmacro %}{{ m(1, c=5, **kw) }}');
+    Fail('expected a duplicate "c" keyword argument to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: Exception do
+      AssertTrue('expected the error message to mention "c", got: ' + E.Message,
+        Pos('"c"', E.Message) > 0);
+  end;
+end;
+
+procedure TTestGingerRender.TestFilterCallSiteDynArgsUnpacking;
+begin
+  // Ground-truthed: "hello world"|replace(*args) with args=['world',
+  // 'there'] renders "hello there" -- *args/**kwargs apply uniformly
+  // to filter calls, not just function/macro calls.
+  Ctx.SetVar('args', GingerList([GingerStr('world'), GingerStr('there')]));
+  AssertEquals('hello there', RenderOf('{{ "hello world"|replace(*args) }}'));
+end;
+
+procedure TTestGingerRender.TestTestCallSiteDynArgsUnpacking;
+begin
+  // Ground-truthed: 5 is divisibleby(*args) with args=[5] is True --
+  // *args/**kwargs apply to "is" tests too.
+  Ctx.SetVar('args', GingerList([GingerInt(5)]));
+  AssertEquals('yes', RenderOf('{% if 5 is divisibleby(*args) %}yes{% else %}no{% endif %}'));
+end;
+
+procedure TTestGingerRender.TestWrapperMacroForwardsVarargsViaDynArgs;
+begin
+  // Ground-truthed against real Jinja: a wrapper macro with no declared
+  // params forwards its own catch-all "varargs" into another call via
+  // *varargs -- this only works if ArgsReferenceName (GingerAst.pas)
+  // sees "varargs" inside DynArgs, which is what decides (ADR-0010) that
+  // "outer" needs the catch-all bound at all.
+  AssertEquals('1-2', RenderOf(
+    '{% macro inner(a, b) %}{{ a }}-{{ b }}{% endmacro %}' +
+    '{% macro outer() %}{{ inner(*varargs) }}{% endmacro %}' +
+    '{{ outer(1, 2) }}'));
+end;
+
+procedure TTestGingerRender.TestWrapperMacroForwardsKwargsViaDynKwargs;
+begin
+  // Same shape as above but for **kwargs/DynKwargs.
+  AssertEquals('1-2', RenderOf(
+    '{% macro inner(a, b) %}{{ a }}-{{ b }}{% endmacro %}' +
+    '{% macro outer() %}{{ inner(**kwargs) }}{% endmacro %}' +
+    '{{ outer(a=1, b=2) }}'));
 end;
 
 initialization

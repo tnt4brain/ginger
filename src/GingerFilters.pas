@@ -36,11 +36,56 @@ type
   TGingerTestFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray): Boolean;
 
+  // ADR-0055: entries for TGingerEnvironment.RegisterFilter/
+  // RegisterEvalCtxFilter/RegisterTest (GingerLoader.pas) -- moved here
+  // from GingerContext.pas (which still owns the Ctx.EnvFilters/
+  // EnvEvalCtxFilters/EnvTests fields and the Ctx-aware
+  // GingerLookupEnvFilter/EvalCtxFilter/Test lookups built on them) so
+  // that TGingerEnvAwareFilterFunc below can reference these array
+  // types directly without a unit-dependency cycle: GingerContext
+  // depends on GingerFilters, not the other way round.
+  TGingerEnvFilterEntry = record
+    Name: string;
+    Func: TGingerFilterFunc;
+  end;
+  TGingerEnvFilterArray = array of TGingerEnvFilterEntry;
+  TGingerEnvEvalCtxFilterEntry = record
+    Name: string;
+    Func: TGingerEvalCtxFilterFunc;
+  end;
+  TGingerEnvEvalCtxFilterArray = array of TGingerEnvEvalCtxFilterEntry;
+  TGingerEnvTestEntry = record
+    Name: string;
+    Func: TGingerTestFunc;
+  end;
+  TGingerEnvTestArray = array of TGingerEnvTestEntry;
+
+  // ADR-0055: a third filter kind, for the handful of built-ins that
+  // look another filter/test up BY NAME at call time -- map's
+  // filter-name mode (GingerDispatchFilterByName) and select/reject/
+  // selectattr/rejectattr's test-name argument. These are the only
+  // filters that need to see Ctx's own Environment-registered
+  // filters/tests (the three array types above) to do that lookup
+  // correctly, so they get a dedicated function type carrying those
+  // arrays, rather than widening TGingerFilterFunc/TGingerEvalCtxFilterFunc
+  // itself -- which would touch every already-registered plain/eval-ctx
+  // filter (built-in or user) for a capability only these five use.
+  TGingerEnvAwareFilterFunc = function(const Value: TGingerValue;
+    const Args: TGingerValueArray; const KwNames: array of string;
+    const KwValues: TGingerValueArray; Autoescape: Boolean;
+    const Locale: string; TitlecaseWords: Boolean;
+    const EnvFilters: TGingerEnvFilterArray;
+    const EnvEvalCtxFilters: TGingerEnvEvalCtxFilterArray;
+    const EnvTests: TGingerEnvTestArray): TGingerValue;
+
 procedure GingerRegisterFilter(const Name: string; Func: TGingerFilterFunc);
 function GingerLookupFilter(const Name: string; out Func: TGingerFilterFunc): Boolean;
 
 procedure GingerRegisterEvalCtxFilter(const Name: string; Func: TGingerEvalCtxFilterFunc);
 function GingerLookupEvalCtxFilter(const Name: string; out Func: TGingerEvalCtxFilterFunc): Boolean;
+
+procedure GingerRegisterEnvAwareFilter(const Name: string; Func: TGingerEnvAwareFilterFunc);
+function GingerLookupEnvAwareFilter(const Name: string; out Func: TGingerEnvAwareFilterFunc): Boolean;
 
 procedure GingerRegisterTest(const Name: string; Func: TGingerTestFunc);
 function GingerLookupTest(const Name: string; out Func: TGingerTestFunc): Boolean;
@@ -62,11 +107,16 @@ type
     Name: string;
     Func: TGingerTestFunc;
   end;
+  TEnvAwareFilterEntry = record
+    Name: string;
+    Func: TGingerEnvAwareFilterFunc;
+  end;
 
 var
   Filters: array of TFilterEntry;
   EvalCtxFilters: array of TEvalCtxFilterEntry;
   Tests: array of TTestEntry;
+  EnvAwareFilters: array of TEnvAwareFilterEntry;
 
 procedure GingerRegisterFilter(const Name: string; Func: TGingerFilterFunc);
 begin
@@ -103,6 +153,26 @@ begin
     if EvalCtxFilters[I].Name = Name then
     begin
       Func := EvalCtxFilters[I].Func;
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+procedure GingerRegisterEnvAwareFilter(const Name: string; Func: TGingerEnvAwareFilterFunc);
+begin
+  SetLength(EnvAwareFilters, Length(EnvAwareFilters) + 1);
+  EnvAwareFilters[High(EnvAwareFilters)].Name := Name;
+  EnvAwareFilters[High(EnvAwareFilters)].Func := Func;
+end;
+
+function GingerLookupEnvAwareFilter(const Name: string; out Func: TGingerEnvAwareFilterFunc): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to High(EnvAwareFilters) do
+    if EnvAwareFilters[I].Name = Name then
+    begin
+      Func := EnvAwareFilters[I].Func;
       Exit(True);
     end;
   Result := False;
@@ -1750,22 +1820,38 @@ end;
 // routes to filter-name mode instead) -- an empty "Args" is the same
 // discriminator Ginger uses here.
 // Dispatches a filter by name the same way GingerEval.pas's TGingerFilter
-// AST node does: eval-ctx filters (which need Autoescape/Locale/
-// TitlecaseWords) are tried first, then the plain registry -- same
-// preference order as call_filter's own eval-ctx-first dispatch. Shared by
-// FilterMap's filter-name mode (the only caller today).
+// AST node does: an Environment-registered filter (of either kind) wins
+// over a process-wide one of the same name -- ADR-0055 -- then eval-ctx
+// filters (which need Autoescape/Locale/TitlecaseWords) are tried before
+// the plain registry, then the env-aware registry itself (so
+// "{{ items | map('select', ...) }}" or the like dispatches correctly
+// too, however unusual in practice). Shared by FilterMap's filter-name
+// mode (the only caller today).
 function GingerDispatchFilterByName(const Name: string; const V: TGingerValue;
   const Args: TGingerValueArray; const KwNames: array of string;
   const KwValues: TGingerValueArray; Autoescape: Boolean; const Locale: string;
-  TitlecaseWords: Boolean): TGingerValue;
+  TitlecaseWords: Boolean; const EnvFilters: TGingerEnvFilterArray;
+  const EnvEvalCtxFilters: TGingerEnvEvalCtxFilterArray;
+  const EnvTests: TGingerEnvTestArray): TGingerValue;
 var
   FilterFunc: TGingerFilterFunc;
   EvalCtxFilterFunc: TGingerEvalCtxFilterFunc;
+  EnvAwareFilterFunc: TGingerEnvAwareFilterFunc;
+  I: Integer;
 begin
+  for I := 0 to High(EnvEvalCtxFilters) do
+    if EnvEvalCtxFilters[I].Name = Name then
+      Exit(EnvEvalCtxFilters[I].Func(V, Args, KwNames, KwValues, Autoescape, Locale, TitlecaseWords));
+  for I := 0 to High(EnvFilters) do
+    if EnvFilters[I].Name = Name then
+      Exit(EnvFilters[I].Func(V, Args, KwNames, KwValues));
   if GingerLookupEvalCtxFilter(Name, EvalCtxFilterFunc) then
     Exit(EvalCtxFilterFunc(V, Args, KwNames, KwValues, Autoescape, Locale, TitlecaseWords));
   if GingerLookupFilter(Name, FilterFunc) then
     Exit(FilterFunc(V, Args, KwNames, KwValues));
+  if GingerLookupEnvAwareFilter(Name, EnvAwareFilterFunc) then
+    Exit(EnvAwareFilterFunc(V, Args, KwNames, KwValues, Autoescape, Locale, TitlecaseWords,
+      EnvFilters, EnvEvalCtxFilters, EnvTests));
   raise EGingerEvalError.Create('Ginger: no filter named "' + Name + '"');
 end;
 
@@ -1782,7 +1868,10 @@ end;
 // validation, not after.
 function FilterMap(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
-  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean;
+  const EnvFilters: TGingerEnvFilterArray;
+  const EnvEvalCtxFilters: TGingerEnvEvalCtxFilterArray;
+  const EnvTests: TGingerEnvTestArray): TGingerValue;
 var
   Bound: TGingerValueArray;
   HasDefault: Boolean;
@@ -1815,7 +1904,8 @@ begin
     RestArgs := Copy(Args, 1, Length(Args) - 1);
     for I := 0 to High(Value.ListVal) do
       OutItems[I] := GingerDispatchFilterByName(MapFilterName, Value.ListVal[I], RestArgs,
-        KwNames, KwValues, Autoescape, Locale, TitlecaseWords);
+        KwNames, KwValues, Autoescape, Locale, TitlecaseWords,
+        EnvFilters, EnvEvalCtxFilters, EnvTests);
   end;
   Result := GingerList(OutItems);
 end;
@@ -1830,12 +1920,13 @@ end;
 // protocol to fall back to the way Python would.
 function SelectOrRejectAttr(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
-  WantReject: Boolean; const FilterName: string): TGingerValue;
+  WantReject: Boolean; const FilterName: string;
+  const EnvTests: TGingerEnvTestArray): TGingerValue;
 var
   AttrPath, TestName: string;
   TestArgs: TGingerValueArray;
   TF: TGingerTestFunc;
-  HasTest: Boolean;
+  HasTest, FoundTest: Boolean;
   OutItems, Empty: TGingerValueArray;
   OutN, I: Integer;
   AttrVal: TGingerValue;
@@ -1851,7 +1942,18 @@ begin
   if HasTest then
   begin
     TestName := GingerToDisplayString(Args[1]);
-    if not GingerLookupTest(TestName, TF) then
+    // ADR-0055: an Environment-registered test (Ctx.EnvTests) shadows a
+    // process-wide one of the same name, same precedence rule
+    // GingerEval.pas's own TGingerTest dispatch already uses.
+    FoundTest := False;
+    for I := 0 to High(EnvTests) do
+      if EnvTests[I].Name = TestName then
+      begin
+        TF := EnvTests[I].Func;
+        FoundTest := True;
+        Break;
+      end;
+    if not FoundTest and not GingerLookupTest(TestName, TF) then
       raise EGingerEvalError.CreateFmt('Ginger: no test named "%s"', [TestName]);
     TestArgs := Copy(Args, 2, Length(Args) - 2);
   end;
@@ -1881,15 +1983,23 @@ begin
 end;
 
 function FilterSelectAttr(const Value: TGingerValue; const Args: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean;
+  const EnvFilters: TGingerEnvFilterArray;
+  const EnvEvalCtxFilters: TGingerEnvEvalCtxFilterArray;
+  const EnvTests: TGingerEnvTestArray): TGingerValue;
 begin
-  Result := SelectOrRejectAttr(Value, Args, KwNames, KwValues, False, 'selectattr');
+  Result := SelectOrRejectAttr(Value, Args, KwNames, KwValues, False, 'selectattr', EnvTests);
 end;
 
 function FilterRejectAttr(const Value: TGingerValue; const Args: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean;
+  const EnvFilters: TGingerEnvFilterArray;
+  const EnvEvalCtxFilters: TGingerEnvEvalCtxFilterArray;
+  const EnvTests: TGingerEnvTestArray): TGingerValue;
 begin
-  Result := SelectOrRejectAttr(Value, Args, KwNames, KwValues, True, 'rejectattr');
+  Result := SelectOrRejectAttr(Value, Args, KwNames, KwValues, True, 'rejectattr', EnvTests);
 end;
 
 // select/reject: same shape as selectattr/rejectattr but test the item
@@ -1899,12 +2009,13 @@ end;
 // test given falls back to the item's own truthiness.
 function SelectOrReject(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
-  WantReject: Boolean; const FilterName: string): TGingerValue;
+  WantReject: Boolean; const FilterName: string;
+  const EnvTests: TGingerEnvTestArray): TGingerValue;
 var
   TestName: string;
   TestArgs: TGingerValueArray;
   TF: TGingerTestFunc;
-  HasTest: Boolean;
+  HasTest, FoundTest: Boolean;
   OutItems, Empty: TGingerValueArray;
   OutN, I: Integer;
   Passed: Boolean;
@@ -1916,7 +2027,15 @@ begin
   if HasTest then
   begin
     TestName := GingerToDisplayString(Args[0]);
-    if not GingerLookupTest(TestName, TF) then
+    FoundTest := False;
+    for I := 0 to High(EnvTests) do
+      if EnvTests[I].Name = TestName then
+      begin
+        TF := EnvTests[I].Func;
+        FoundTest := True;
+        Break;
+      end;
+    if not FoundTest and not GingerLookupTest(TestName, TF) then
       raise EGingerEvalError.CreateFmt('Ginger: no test named "%s"', [TestName]);
     TestArgs := Copy(Args, 1, Length(Args) - 1);
   end;
@@ -1945,15 +2064,23 @@ begin
 end;
 
 function FilterSelect(const Value: TGingerValue; const Args: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean;
+  const EnvFilters: TGingerEnvFilterArray;
+  const EnvEvalCtxFilters: TGingerEnvEvalCtxFilterArray;
+  const EnvTests: TGingerEnvTestArray): TGingerValue;
 begin
-  Result := SelectOrReject(Value, Args, KwNames, KwValues, False, 'select');
+  Result := SelectOrReject(Value, Args, KwNames, KwValues, False, 'select', EnvTests);
 end;
 
 function FilterReject(const Value: TGingerValue; const Args: TGingerValueArray;
-  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+  const KwNames: array of string; const KwValues: TGingerValueArray;
+  Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean;
+  const EnvFilters: TGingerEnvFilterArray;
+  const EnvEvalCtxFilters: TGingerEnvEvalCtxFilterArray;
+  const EnvTests: TGingerEnvTestArray): TGingerValue;
 begin
-  Result := SelectOrReject(Value, Args, KwNames, KwValues, True, 'reject');
+  Result := SelectOrReject(Value, Args, KwNames, KwValues, True, 'reject', EnvTests);
 end;
 
 // Ground-truthed against sync_do_groupby: sorts by the attribute (case-
@@ -3081,9 +3208,11 @@ function TestFilterExists(const Value: TGingerValue; const Args: TGingerValueArr
 var
   F: TGingerFilterFunc;
   EF: TGingerEvalCtxFilterFunc;
+  EAF: TGingerEnvAwareFilterFunc;
 begin
   Result := (Value.Kind = gvString) and
-    (GingerLookupFilter(Value.StrVal, F) or GingerLookupEvalCtxFilter(Value.StrVal, EF));
+    (GingerLookupFilter(Value.StrVal, F) or GingerLookupEvalCtxFilter(Value.StrVal, EF) or
+     GingerLookupEnvAwareFilter(Value.StrVal, EAF));
 end;
 
 function TestTestExists(const Value: TGingerValue; const Args: TGingerValueArray): Boolean;
@@ -3190,11 +3319,11 @@ begin
   GingerRegisterFilter('slice', @FilterSlice);
   GingerRegisterFilter('random', @FilterRandom);
   GingerRegisterFilter('attr', @FilterAttr);
-  GingerRegisterEvalCtxFilter('map', @FilterMap);
-  GingerRegisterFilter('select', @FilterSelect);
-  GingerRegisterFilter('reject', @FilterReject);
-  GingerRegisterFilter('selectattr', @FilterSelectAttr);
-  GingerRegisterFilter('rejectattr', @FilterRejectAttr);
+  GingerRegisterEnvAwareFilter('map', @FilterMap);
+  GingerRegisterEnvAwareFilter('select', @FilterSelect);
+  GingerRegisterEnvAwareFilter('reject', @FilterReject);
+  GingerRegisterEnvAwareFilter('selectattr', @FilterSelectAttr);
+  GingerRegisterEnvAwareFilter('rejectattr', @FilterRejectAttr);
   GingerRegisterFilter('groupby', @FilterGroupBy);
   GingerRegisterFilter('round', @FilterRound);
   GingerRegisterFilter('format', @FilterFormat);

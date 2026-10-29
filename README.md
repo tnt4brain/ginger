@@ -252,12 +252,10 @@ two different `Environment`s never see each other's registrations.
 Registering the same name twice on the same `Env` overwrites the
 earlier value, same as `RegisterGlobal`.
 
-One gap: `|map('name')`/`|select(...)`/`|reject(...)`'s by-name filter
-dispatch (`GingerDispatchFilterByName`) has no access to the
-`Environment` doing the rendering, so it only ever sees process-wide
-filters, never one registered via `Env.RegisterFilter`/
-`RegisterEvalCtxFilter` — an accepted, documented limitation, not an
-oversight (see ADR-0053).
+`|map('name')`/`|select(...)`/`|reject(...)`/`|selectattr(...)`/
+`|rejectattr(...)`'s by-name filter/test dispatch also sees
+Environment-registered filters/tests, same precedence as above (see
+ADR-0055).
 
 ### Custom globals
 

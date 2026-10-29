@@ -64,6 +64,12 @@ type
     procedure TestRegisterFilterOverwritesPreviousValueForSameName;
     procedure TestRegisterFilterIsVisibleInsideImportedModule;
     procedure TestRegisterFilterIsNotSharedBetweenTwoEnvironments;
+    // ADR-0055: map('name')/select('name') (GingerDispatchFilterByName/
+    // SelectOrReject's by-name dispatch) must see an Environment-
+    // registered filter/test too, not just a process-wide one --
+    // the gap ADR-0053 left open.
+    procedure TestMapByFilterNameSeesAnEnvironmentRegisteredFilter;
+    procedure TestSelectByTestNameSeesAnEnvironmentRegisteredTest;
   end;
 
 implementation
@@ -545,6 +551,42 @@ begin
     EnvB.Free;
     DictB.Free;
     CtxB.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestMapByFilterNameSeesAnEnvironmentRegisteredFilter;
+var
+  Env: TGingerEnvironment;
+begin
+  // "shout" exists only on Env, never process-wide (GingerRegisterFilter)
+  // -- only reachable here if GingerDispatchFilterByName's new EnvFilters
+  // parameter actually gets consulted.
+  Dict.SetTemplate('t.txt', '{{ ["a", "b"] | map("shout") | join(",") }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterFilter('shout', @EnvFilterShout);
+    AssertEquals('A!!!,B!!!', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestSelectByTestNameSeesAnEnvironmentRegisteredTest;
+var
+  Env: TGingerEnvironment;
+begin
+  // "theanswer" exists only on Env, never process-wide (GingerRegisterTest)
+  // -- only reachable here if SelectOrReject's new EnvTests parameter
+  // actually gets consulted.
+  Dict.SetTemplate('t.txt', '{{ [40, 41, 42] | select("theanswer") | join(",") }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterTest('theanswer', @EnvTestIsTheAnswer);
+    AssertEquals('42', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
   end;
 end;
 

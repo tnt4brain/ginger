@@ -22,27 +22,14 @@ type
   end;
   TGingerEnvGlobalArray = array of TGingerEnvGlobalEntry;
 
-  // Same shape and purpose as TGingerEnvGlobalEntry above, but for
   // TGingerEnvironment.RegisterFilter/RegisterEvalCtxFilter/RegisterTest
-  // (GingerLoader.pas) -- GingerFilters.pas already declares the three
-  // function types these close over, and (unlike GingerLoader) has no
-  // dependency on GingerContext, so this unit can safely depend on
-  // GingerFilters without a cycle.
-  TGingerEnvFilterEntry = record
-    Name: string;
-    Func: TGingerFilterFunc;
-  end;
-  TGingerEnvFilterArray = array of TGingerEnvFilterEntry;
-  TGingerEnvEvalCtxFilterEntry = record
-    Name: string;
-    Func: TGingerEvalCtxFilterFunc;
-  end;
-  TGingerEnvEvalCtxFilterArray = array of TGingerEnvEvalCtxFilterEntry;
-  TGingerEnvTestEntry = record
-    Name: string;
-    Func: TGingerTestFunc;
-  end;
-  TGingerEnvTestArray = array of TGingerEnvTestEntry;
+  // (GingerLoader.pas) close over TGingerEnvFilterArray/
+  // TGingerEnvEvalCtxFilterArray/TGingerEnvTestArray -- declared in
+  // GingerFilters.pas (ADR-0055), not here, since
+  // TGingerEnvAwareFilterFunc there needs to reference these same array
+  // types without a unit-dependency cycle (GingerContext depends on
+  // GingerFilters, not the other way round). This unit's own uses
+  // clause above already pulls them in.
 
   // ADR-0024: the escaping decision baked in wherever {{ }}/the "~"
   // concat operator syntactically sit, kept separate from Autoescape

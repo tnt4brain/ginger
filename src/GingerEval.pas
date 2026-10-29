@@ -320,6 +320,7 @@ var
   OK: Boolean;
   FilterFunc: TGingerFilterFunc;
   EvalCtxFilterFunc: TGingerEvalCtxFilterFunc;
+  EnvAwareFilterFunc: TGingerEnvAwareFilterFunc;
   TestFunc: TGingerTestFunc;
   Positional, KwValues: TGingerValueArray;
   KwNames: TGingerStringArray;
@@ -532,9 +533,17 @@ begin
       Exit(FilterFunc(V, Positional, KwNames, KwValues));
     if GingerLookupEvalCtxFilter(TGingerFilter(Node).FilterName, EvalCtxFilterFunc) then
       Exit(EvalCtxFilterFunc(V, Positional, KwNames, KwValues, Ctx.Autoescape, Ctx.Locale, Ctx.TitlecaseWords));
-    if not GingerLookupFilter(TGingerFilter(Node).FilterName, FilterFunc) then
+    if GingerLookupFilter(TGingerFilter(Node).FilterName, FilterFunc) then
+      Exit(FilterFunc(V, Positional, KwNames, KwValues));
+    // ADR-0055: the env-aware registry (map/select/reject/selectattr/
+    // rejectattr -- the only filters that need to look another
+    // filter/test up by name) is checked last, same tier as the plain
+    // registry above it would otherwise occupy; it is always
+    // process-wide, never Environment-registerable itself.
+    if not GingerLookupEnvAwareFilter(TGingerFilter(Node).FilterName, EnvAwareFilterFunc) then
       raise EGingerEvalError.Create('Ginger: no filter named "' + TGingerFilter(Node).FilterName + '"');
-    Exit(FilterFunc(V, Positional, KwNames, KwValues));
+    Exit(EnvAwareFilterFunc(V, Positional, KwNames, KwValues, Ctx.Autoescape, Ctx.Locale,
+      Ctx.TitlecaseWords, Ctx.EnvFilters, Ctx.EnvEvalCtxFilters, Ctx.EnvTests));
   end;
 
   if Node is TGingerTest then

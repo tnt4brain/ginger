@@ -1,7 +1,9 @@
 # ADR-0053: per-Environment filter and test registration
 
 ## Status
-Accepted (2026-10-29).
+Accepted (2026-10-29). The "Accepted gap" below (`GingerDispatchFilterByName`
+having no access to Environment-registered filters/tests) was closed
+the same day by ADR-0055 -- superseded, not still open.
 
 ## Context
 `Env.RegisterGlobal` (added earlier) gave `TGingerEnvironment` its own

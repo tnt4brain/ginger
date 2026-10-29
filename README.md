@@ -15,12 +15,23 @@ through a fast, native, memory-checked library.
 ## Status
 
 Pre-1.0, unpublished, no external users yet. The engine itself is
-solid: 623 automated tests, 0 unfreed memory blocks on every run, and
+solid: 630 automated tests, 0 unfreed memory blocks on every run, and
 every feature is implemented against a ground-truthed reading of real
 Jinja2's own source (not guessed from documentation) — see
 `docs/adr/` for the full, numbered design history, including every
 accepted gap versus upstream Jinja2. Licensed BSD-3-Clause (see
 `LICENSE`).
+
+**Feature parity target: Jinja2 3.1.6 specifically**, not "whatever
+Jinja2 does" in the abstract. Every ADR's ground-truthing was done
+against a real, installed `jinja2==3.1.6`, and every behavior this
+README or an ADR calls "matching upstream"/"ground-truthed" means
+matching that exact release — not a later or earlier Jinja2 version,
+and not the Jinja2 docs, which lag and occasionally disagree with the
+installed package's actual behavior. A future Jinja2 release changing
+some edge case does not retroactively make Ginger's 3.1.6-ground-
+truthed behavior wrong; revisiting the target version is a deliberate
+decision for a future ADR, not something that happens silently.
 
 ## Why Jinja2 syntax, specifically
 

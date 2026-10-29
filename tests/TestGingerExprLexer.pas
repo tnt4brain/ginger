@@ -24,6 +24,10 @@ type
     procedure TestExtendedStringEscapeTruncatedRaises;
     procedure TestExtendedStringEscapeInvalidHexDigitRaises;
     procedure TestExtendedStringEscapeOutOfUnicodeRangeRaises;
+    procedure TestOctalStringEscapeVariableLengthAndGreedyStop;
+    procedure TestOctalStringEscapeBeyondByteRangeIsStillACodepoint;
+    procedure TestUnrecognizedStringEscapeKeepsTheBackslash;
+    procedure TestQuoteAndBackslashSelfEscapesDropTheBackslash;
     procedure TestOperatorsLongestMatchFirst;
     procedure TestNameToken;
   end;
@@ -144,6 +148,81 @@ begin
   except
     on E: EGingerLexError do ; // expected
   end;
+end;
+
+procedure TTestGingerExprLexer.TestOctalStringEscapeVariableLengthAndGreedyStop;
+var
+  T: TGingerExprTokenArray;
+begin
+  // Ground-truthed against real Python/Jinja: 1-3 octal digits, greedy
+  // but stopping at the first non-octal-digit char or 3 digits reached.
+  T := GingerLexExpr('''\101''');
+  AssertEquals('A', T[0].Text); // 3 digits: 0o101 = 65
+
+  T := GingerLexExpr('''\1''');
+  AssertEquals(#1, T[0].Text); // 1 digit
+
+  T := GingerLexExpr('''\12''');
+  AssertEquals(#10, T[0].Text); // 2 digits: 0o12 = 10 (LF)
+
+  T := GingerLexExpr('''\0''');
+  AssertEquals(#0, T[0].Text); // the old single-char "\0" case, now just
+                                // the 1-digit octal scan's own result
+
+  T := GingerLexExpr('''\778''');
+  AssertEquals('?8', T[0].Text); // "\77" (0o77 = 63 = '?'), then literal '8'
+end;
+
+procedure TTestGingerExprLexer.TestOctalStringEscapeBeyondByteRangeIsStillACodepoint;
+var
+  T: TGingerExprTokenArray;
+begin
+  // Ground-truthed: octal escapes decode straight to a Unicode
+  // codepoint, same as \x/\u/\U -- NOT clamped to a byte the way a
+  // C-style octal escape would be. Max value \777 = 511 decimal.
+  T := GingerLexExpr('''\400''');
+  AssertEquals(#$C4#$80, T[0].Text); // U+0100 (256 decimal)
+
+  T := GingerLexExpr('''\777''');
+  AssertEquals(#$C7#$BF, T[0].Text); // U+01FF (511 decimal)
+end;
+
+procedure TTestGingerExprLexer.TestUnrecognizedStringEscapeKeepsTheBackslash;
+var
+  T: TGingerExprTokenArray;
+begin
+  // Ground-truthed: real Jinja's "\q" -> '\q' (backslash AND character
+  // both kept), not just 'q' -- this unit used to drop the backslash
+  // for any escape it didn't recognize, which also meant a Windows
+  // path literal like "C:\Users" risked hitting the now-implemented
+  // \U escape (8 hex digits expected) rather than passing through.
+  T := GingerLexExpr('''\q''');
+  AssertEquals('\q', T[0].Text);
+
+  T := GingerLexExpr('''\9''');
+  AssertEquals('\9', T[0].Text); // '9' is not an octal digit
+end;
+
+procedure TTestGingerExprLexer.TestQuoteAndBackslashSelfEscapesDropTheBackslash;
+var
+  T: TGingerExprTokenArray;
+begin
+  // Ground-truthed: unlike a truly unrecognized escape (see above), the
+  // three escapes that exist specifically to let a string literal
+  // contain its own delimiter or a literal backslash ARE recognized --
+  // backslash dropped, just the character kept -- exactly like \n/\t.
+  // Built via #39/#34 rather than Pascal quote-doubling, to keep the
+  // intended Ginger source text (open quote, escape, close quote)
+  // unambiguous: #39 + '\' + #39 + #39 is the 4-character Ginger source
+  // '\'' (a '-quoted string containing one escaped ').
+  T := GingerLexExpr(#39 + '\' + #39 + #39);
+  AssertEquals('''', T[0].Text);
+
+  T := GingerLexExpr(#34 + '\' + #34 + #34);
+  AssertEquals('"', T[0].Text);
+
+  T := GingerLexExpr(#39 + '\' + '\' + #39);
+  AssertEquals('\', T[0].Text);
 end;
 
 procedure TTestGingerExprLexer.TestOperatorsLongestMatchFirst;

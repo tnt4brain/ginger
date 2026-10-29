@@ -167,18 +167,33 @@ var
       Emit(etkInt, Copy(Source, Start, Pos - Start), StrToInt64(Digits));
   end;
 
-  function DecodeEscape(C: Char): Char;
+  // Recognized single-char escapes only -- '0'..'7' are handled by
+  // ReadOctalEscape below instead (a lone "\0" is just the 1-digit case
+  // of that same scan, decoding identically to the #0 this used to
+  // return directly). Result is False for anything else, so the caller
+  // can tell "recognized escape" apart from "ground-truthed fallback:
+  // keep the backslash too" (see LexString's own comment). "'"/"\""/"\"
+  // are ground-truthed as recognized too (drop the backslash, keep just
+  // the character) -- without these, "\\'" inside a '...'-quoted string
+  // would wrongly keep its backslash under the new "unrecognized"
+  // fallback below, breaking the very escaping it exists for.
+  function DecodeEscape(C: Char; out Decoded: Char): Boolean;
   begin
+    Result := True;
     case C of
-      'n': Result := #10;
-      't': Result := #9;
-      'r': Result := #13;
-      'a': Result := #7;
-      'b': Result := #8;
-      'f': Result := #12;
-      'v': Result := #11;
-      '0': Result := #0;
-      else Result := C; // unrecognized escape: keep the character literally
+      'n': Decoded := #10;
+      't': Decoded := #9;
+      'r': Decoded := #13;
+      'a': Decoded := #7;
+      'b': Decoded := #8;
+      'f': Decoded := #12;
+      'v': Decoded := #11;
+      '''', '"', '\': Decoded := C;
+      else
+      begin
+        Decoded := C;
+        Result := False;
+      end;
     end;
   end;
 
@@ -208,11 +223,32 @@ var
       raise EGingerLexError.Create('Ginger: \U escape value out of Unicode range in string literal');
   end;
 
+  // Octal string escape, ground-truthed against real Python/Jinja:
+  // 1 to 3 octal digits, greedy but stopping at the first non-octal
+  // digit or 3 digits reached -- "\778" decodes "\77" (2 digits, since
+  // '8' isn't an octal digit) then keeps "8" literally, and "\400"
+  // decodes straight to codepoint U+0100 (256 decimal), NOT clamped to
+  // a byte the way a C-style octal escape would be; max value is
+  // therefore \777 = 511 decimal, always a valid codepoint on its own,
+  // so (unlike \U above) there is no out-of-range case to raise on.
+  // NDigits is an out param (not a fixed count like ReadFixedHexEscape
+  // takes) since the caller needs to know how far to advance Pos.
+  function ReadOctalEscape(StartPos: Integer; out NDigits: Integer): Cardinal;
+  begin
+    NDigits := 0;
+    while (NDigits < 3) and (StartPos + NDigits <= Len)
+      and (Source[StartPos + NDigits] in ['0'..'7']) do
+      Inc(NDigits);
+    Result := ParseRadixDigits(Copy(Source, StartPos, NDigits), 8);
+  end;
+
   procedure LexString;
   var
     Quote: Char;
     Value: string;
     Cp: Cardinal;
+    OctalDigits: Integer;
+    Decoded: Char;
   begin
     Quote := PeekChar(0);
     Inc(Pos);
@@ -239,9 +275,23 @@ var
           AppendUtf8Codepoint(Value, Cp);
           Inc(Pos, 10); // '\' + 'U' + 8 hex digits
         end
+        else if Source[Pos + 1] in ['0'..'7'] then
+        begin
+          Cp := ReadOctalEscape(Pos + 1, OctalDigits);
+          AppendUtf8Codepoint(Value, Cp);
+          Inc(Pos, 1 + OctalDigits); // '\' + 1-3 octal digits
+        end
         else
         begin
-          Value := Value + DecodeEscape(Source[Pos + 1]);
+          // Ground-truthed: a truly unrecognized escape keeps the
+          // backslash too ("\q" -> '\q', not 'q') -- real Jinja's
+          // str.encode(...).decode("unicode-escape") does the same,
+          // unlike this unit's own pre-existing behavior before this
+          // fix, which silently dropped it.
+          if DecodeEscape(Source[Pos + 1], Decoded) then
+            Value := Value + Decoded
+          else
+            Value := Value + '\' + Decoded;
           Inc(Pos, 2);
         end;
       end

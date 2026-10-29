@@ -15,7 +15,7 @@ through a fast, native, memory-checked library.
 ## Status
 
 Pre-1.0, unpublished, no external users yet. The engine itself is
-solid: 630 automated tests, 0 unfreed memory blocks on every run, and
+solid: 634 automated tests, 0 unfreed memory blocks on every run, and
 every feature is implemented against a ground-truthed reading of real
 Jinja2's own source (not guessed from documentation) — see
 `docs/adr/` for the full, numbered design history, including every
@@ -156,8 +156,9 @@ call, a `|filter(...)`, or an `is test(...)`), tuple-target
 filters and tests, globals including `range`/`dict`/`cycler`/`joiner`/
 `namespace`/`lipsum`, `{% raw %}`, and whitespace control (`-`/`+`
 markers, `trim_blocks`/`lstrip_blocks`). String literals support
-`\n`/`\t`/`\r`/`\a`/`\b`/`\f`/`\v`/`\0` and `\xHH`/`\uXXXX`/`\UXXXXXXXX`
-Unicode escapes.
+`\n`/`\t`/`\r`/`\a`/`\b`/`\f`/`\v`, `\'`/`\"`/`\\`, 1-3-digit `\ooo`
+octal escapes, and `\xHH`/`\uXXXX`/`\UXXXXXXXX` Unicode escapes; any
+other `\` is kept literally (`\q` stays `\q`, matching upstream).
 
 Every accepted gap versus real Jinja2 — what's deliberately not
 implemented yet, and why — is listed in the "Consequences" section of

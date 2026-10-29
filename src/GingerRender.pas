@@ -954,6 +954,13 @@ begin
       // global must resolve the same way inside an imported module as
       // it does at the top level, same as the hardcoded six already do.
       ModuleCtx.EnvGlobals := OwnerCtx.EnvGlobals;
+      // Same reasoning, for Environment-registered filters/tests
+      // (RegisterFilter/RegisterEvalCtxFilter/RegisterTest) -- an
+      // imported module's filter/test dispatch must see the same
+      // Environment-scoped overrides as the top-level template does.
+      ModuleCtx.EnvFilters := OwnerCtx.EnvFilters;
+      ModuleCtx.EnvEvalCtxFilters := OwnerCtx.EnvEvalCtxFilters;
+      ModuleCtx.EnvTests := OwnerCtx.EnvTests;
       ModuleCtx.PushFrame;
       GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
       // ADR-0034: GingerRenderTemplate's own "self" binding lands in

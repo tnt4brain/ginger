@@ -6,7 +6,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  GingerValue, GingerContext, GingerTemplateAst, GingerLoader;
+  GingerValue, GingerContext, GingerTemplateAst, GingerLoader, GingerFilters;
 
 type
   // Wraps TGingerDictLoader.Load to count calls, so a cache hit (no new
@@ -51,9 +51,53 @@ type
     procedure TestRegisterGlobalCanShadowAHardcodedBuiltin;
     procedure TestRegisterGlobalOverwritesPreviousValueForSameName;
     procedure TestRegisterGlobalIsVisibleInsideImportedModule;
+    // Environment.RegisterFilter/RegisterEvalCtxFilter/RegisterTest: the
+    // Jinja-equivalent per-Environment env.filters/env.tests, mirroring
+    // RegisterGlobal above -- unlike the process-wide
+    // GingerRegisterFilter/GingerRegisterTest (GingerFilters.pas), two
+    // different TGingerEnvironment instances get two different
+    // filter/test sets.
+    procedure TestRegisterFilterIsCallableLikeABuiltin;
+    procedure TestRegisterEvalCtxFilterIsCallableLikeABuiltin;
+    procedure TestRegisterTestIsUsableLikeABuiltin;
+    procedure TestRegisterFilterCanShadowAProcessWideFilterOfTheSameName;
+    procedure TestRegisterFilterOverwritesPreviousValueForSameName;
+    procedure TestRegisterFilterIsVisibleInsideImportedModule;
+    procedure TestRegisterFilterIsNotSharedBetweenTwoEnvironments;
   end;
 
 implementation
+
+// Standalone routines registered below, exactly as an external user would
+// write them against the public TGingerFilterFunc/TGingerEvalCtxFilterFunc/
+// TGingerTestFunc types.
+function EnvFilterShout(const Value: TGingerValue;
+  const Args: TGingerValueArray; const KwNames: array of string;
+  const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := GingerStr(UpperCase(GingerToDisplayString(Value)) + '!!!');
+end;
+
+function EnvFilterWhisper(const Value: TGingerValue;
+  const Args: TGingerValueArray; const KwNames: array of string;
+  const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := GingerStr(LowerCase(GingerToDisplayString(Value)) + '...');
+end;
+
+function EnvEvalCtxFilterLoud(const Value: TGingerValue;
+  const Args: TGingerValueArray; const KwNames: array of string;
+  const KwValues: TGingerValueArray; Autoescape: Boolean;
+  const Locale: string; TitlecaseWords: Boolean): TGingerValue;
+begin
+  Result := GingerStr(UpperCase(GingerToDisplayString(Value)));
+end;
+
+function EnvTestIsTheAnswer(const Value: TGingerValue;
+  const Args: TGingerValueArray): Boolean;
+begin
+  Result := GingerToDisplayString(Value) = '42';
+end;
 
 { TCountingLoader }
 
@@ -363,6 +407,144 @@ begin
     AssertEquals('Ginger', Env.RenderTemplate('main.txt', Ctx));
   finally
     Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterFilterIsCallableLikeABuiltin;
+var
+  Env: TGingerEnvironment;
+begin
+  Dict.SetTemplate('t.txt', '{{ "hi" | shout }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterFilter('shout', @EnvFilterShout);
+    AssertEquals('HI!!!', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterEvalCtxFilterIsCallableLikeABuiltin;
+var
+  Env: TGingerEnvironment;
+begin
+  Dict.SetTemplate('t.txt', '{{ "hi" | loud }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterEvalCtxFilter('loud', @EnvEvalCtxFilterLoud);
+    AssertEquals('HI', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterTestIsUsableLikeABuiltin;
+var
+  Env: TGingerEnvironment;
+begin
+  Dict.SetTemplate('t.txt', '{{ 42 is theanswer }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterTest('theanswer', @EnvTestIsTheAnswer);
+    AssertEquals('True', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterFilterCanShadowAProcessWideFilterOfTheSameName;
+var
+  Env: TGingerEnvironment;
+begin
+  // "upper" is a process-wide built-in (GingerRegisterEvalCtxFilter in
+  // GingerFilters.pas) -- an Environment-registered filter of the *plain*
+  // kind under the same name must still win, regardless of the kind
+  // mismatch (see GingerEval.pas's TGingerFilter dispatch order).
+  Dict.SetTemplate('t.txt', '{{ "hi" | upper }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterFilter('upper', @EnvFilterShout);
+    AssertEquals('HI!!!', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterFilterOverwritesPreviousValueForSameName;
+var
+  Env: TGingerEnvironment;
+begin
+  Dict.SetTemplate('t.txt', '{{ "hi" | shout }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterFilter('shout', @EnvFilterWhisper);
+    Env.RegisterFilter('shout', @EnvFilterShout);
+    AssertEquals('HI!!!', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterFilterIsVisibleInsideImportedModule;
+var
+  Env: TGingerEnvironment;
+begin
+  // Same shape as TestRegisterGlobalIsVisibleInsideImportedModule: forces
+  // evaluation against the fresh ModuleCtx {% import %} creates, which
+  // must inherit EnvFilters from GingerRender.pas's ImportModuleNamespace.
+  Dict.SetTemplate('mod.txt',
+    '{% set captured = "hi" | shout %}{% macro show() %}{{ captured }}{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% import "mod.txt" as m %}{{ m.show() }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterFilter('shout', @EnvFilterShout);
+    AssertEquals('HI!!!', Env.RenderTemplate('main.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterFilterIsNotSharedBetweenTwoEnvironments;
+var
+  EnvA, EnvB: TGingerEnvironment;
+  DictB: TGingerDictLoader;
+  CtxB: TGingerContext;
+begin
+  // The exact gap the user flagged: two TGingerEnvironment instances used
+  // to necessarily share the same filter/test set (process-wide
+  // GingerRegisterFilter) even though they could already have different
+  // globals -- not Jinja-like, since real Jinja scopes env.filters per
+  // Environment just like env.globals. EnvB never registers "shout", so
+  // the same template raises there instead of silently finding EnvA's.
+  Dict.SetTemplate('t.txt', '{{ "hi" | shout }}');
+  DictB := TGingerDictLoader.Create;
+  CtxB := TGingerContext.Create;
+  EnvA := TGingerEnvironment.Create;
+  EnvB := TGingerEnvironment.Create;
+  try
+    DictB.SetTemplate('t.txt', '{{ "hi" | shout }}');
+    EnvA.Loader := @Dict.Load;
+    EnvB.Loader := @DictB.Load;
+    EnvA.RegisterFilter('shout', @EnvFilterShout);
+    AssertEquals('HI!!!', EnvA.RenderTemplate('t.txt', Ctx));
+    try
+      EnvB.RenderTemplate('t.txt', CtxB);
+      Fail('expected an unknown-filter error: EnvB never registered "shout"');
+    except
+      on E: Exception do
+        ; // expected -- no filter named "shout" visible to EnvB
+    end;
+  finally
+    EnvA.Free;
+    EnvB.Free;
+    DictB.Free;
+    CtxB.Free;
   end;
 end;
 

@@ -6,8 +6,8 @@ unit GingerLoader;
 interface
 
 uses
-  Classes, SysUtils, GingerValue, GingerTemplateAst, GingerTemplateParser, GingerContext,
-  GingerRender;
+  Classes, SysUtils, GingerValue, GingerFilters, GingerTemplateAst, GingerTemplateParser,
+  GingerContext, GingerRender;
 
 type
   // Returns True and the template's source in Source, or False for "no such
@@ -47,6 +47,9 @@ type
     CacheNames: array of string;
     CacheNodes: array of TGingerTplNodeArray;
     FGlobals: TGingerEnvGlobalArray;
+    FFilters: TGingerEnvFilterArray;
+    FEvalCtxFilters: TGingerEnvEvalCtxFilterArray;
+    FTests: TGingerEnvTestArray;
     function FindCached(const Name: string; out Nodes: TGingerTplNodeArray): Boolean;
   public
     // Applied to Ctx.Autoescape for the duration of every RenderTemplate
@@ -84,6 +87,20 @@ type
     // plain context variable of the same name still wins over it (see
     // GingerGlobals.GingerLookupGlobal).
     procedure RegisterGlobal(const Name: string; const Value: TGingerValue);
+    // Real Jinja's env.filters/env.tests, unlike GingerRegisterFilter/
+    // GingerRegisterTest (GingerFilters.pas), which is process-wide --
+    // two different Environments can register two different filter/test
+    // sets. Registered here shadows a process-wide filter/test of the
+    // same name for renders through this Environment (see
+    // GingerContext.GingerLookupEnvFilter and GingerEval.pas's own
+    // TGingerFilter/TGingerTest dispatch), but NOT for |map('name')'s
+    // by-name dispatch (GingerDispatchFilterByName), which has no Ctx
+    // available -- an accepted, documented gap, not an oversight.
+    // Same overwrite-on-duplicate-name and shared-array semantics as
+    // RegisterGlobal above.
+    procedure RegisterFilter(const Name: string; Func: TGingerFilterFunc);
+    procedure RegisterEvalCtxFilter(const Name: string; Func: TGingerEvalCtxFilterFunc);
+    procedure RegisterTest(const Name: string; Func: TGingerTestFunc);
     // Raises EGingerTemplateNotFound if Loader is unassigned or returns False.
     function GetTemplate(const Name: string): TGingerTplNodeArray;
     function RenderTemplate(const Name: string; Ctx: TGingerContext): string;
@@ -210,11 +227,59 @@ begin
   FGlobals[High(FGlobals)].Value := Value;
 end;
 
+procedure TGingerEnvironment.RegisterFilter(const Name: string; Func: TGingerFilterFunc);
+var
+  I: Integer;
+begin
+  for I := 0 to High(FFilters) do
+    if FFilters[I].Name = Name then
+    begin
+      FFilters[I].Func := Func;
+      Exit;
+    end;
+  SetLength(FFilters, Length(FFilters) + 1);
+  FFilters[High(FFilters)].Name := Name;
+  FFilters[High(FFilters)].Func := Func;
+end;
+
+procedure TGingerEnvironment.RegisterEvalCtxFilter(const Name: string; Func: TGingerEvalCtxFilterFunc);
+var
+  I: Integer;
+begin
+  for I := 0 to High(FEvalCtxFilters) do
+    if FEvalCtxFilters[I].Name = Name then
+    begin
+      FEvalCtxFilters[I].Func := Func;
+      Exit;
+    end;
+  SetLength(FEvalCtxFilters, Length(FEvalCtxFilters) + 1);
+  FEvalCtxFilters[High(FEvalCtxFilters)].Name := Name;
+  FEvalCtxFilters[High(FEvalCtxFilters)].Func := Func;
+end;
+
+procedure TGingerEnvironment.RegisterTest(const Name: string; Func: TGingerTestFunc);
+var
+  I: Integer;
+begin
+  for I := 0 to High(FTests) do
+    if FTests[I].Name = Name then
+    begin
+      FTests[I].Func := Func;
+      Exit;
+    end;
+  SetLength(FTests, Length(FTests) + 1);
+  FTests[High(FTests)].Name := Name;
+  FTests[High(FTests)].Func := Func;
+end;
+
 function TGingerEnvironment.RenderTemplate(const Name: string; Ctx: TGingerContext): string;
 var
   SavedAutoescape: Boolean;
 begin
   Ctx.EnvGlobals := FGlobals;
+  Ctx.EnvFilters := FFilters;
+  Ctx.EnvEvalCtxFilters := FEvalCtxFilters;
+  Ctx.EnvTests := FTests;
   // A render-scoped frame, popped (and anything it owns, e.g. a
   // top-level macro, freed) when this call returns -- without it,
   // every top-level {% set %}/{% macro %}/preamble binding from this

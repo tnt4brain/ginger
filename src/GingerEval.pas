@@ -517,6 +517,19 @@ begin
   begin
     V := GingerEvalExpr(TGingerFilter(Node).Node, Ctx);
     GingerEvalArgs(TGingerFilter(Node).Args, Ctx, Positional, KwNames, KwValues);
+    // Environment-registered filters (Ctx.EnvFilters/EnvEvalCtxFilters,
+    // via TGingerEnvironment.RegisterFilter/RegisterEvalCtxFilter) are
+    // checked first, in full before falling back to the process-wide
+    // registry below -- so one of either kind, registered on this
+    // render's Environment, shadows a process-wide filter of the same
+    // name outright, regardless of which of the two kinds either one
+    // is. A direct GingerRenderTemplate caller with no Environment at
+    // all sees both EnvFilters arrays empty and behaves exactly as
+    // before this feature existed.
+    if GingerLookupEnvEvalCtxFilter(Ctx, TGingerFilter(Node).FilterName, EvalCtxFilterFunc) then
+      Exit(EvalCtxFilterFunc(V, Positional, KwNames, KwValues, Ctx.Autoescape, Ctx.Locale, Ctx.TitlecaseWords));
+    if GingerLookupEnvFilter(Ctx, TGingerFilter(Node).FilterName, FilterFunc) then
+      Exit(FilterFunc(V, Positional, KwNames, KwValues));
     if GingerLookupEvalCtxFilter(TGingerFilter(Node).FilterName, EvalCtxFilterFunc) then
       Exit(EvalCtxFilterFunc(V, Positional, KwNames, KwValues, Ctx.Autoescape, Ctx.Locale, Ctx.TitlecaseWords));
     if not GingerLookupFilter(TGingerFilter(Node).FilterName, FilterFunc) then
@@ -528,7 +541,8 @@ begin
   begin
     V := GingerEvalExpr(TGingerTest(Node).Node, Ctx);
     GingerEvalArgs(TGingerTest(Node).Args, Ctx, Positional, KwNames, KwValues);
-    if not GingerLookupTest(TGingerTest(Node).TestName, TestFunc) then
+    if not (GingerLookupEnvTest(Ctx, TGingerTest(Node).TestName, TestFunc)
+      or GingerLookupTest(TGingerTest(Node).TestName, TestFunc)) then
       raise EGingerEvalError.Create('Ginger: no test named "' + TGingerTest(Node).TestName + '"');
     OK := TestFunc(V, Positional);
     if TGingerTest(Node).Negated then OK := not OK;

@@ -6,7 +6,7 @@ unit GingerContext;
 interface
 
 uses
-  SysUtils, GingerValue;
+  SysUtils, GingerValue, GingerFilters;
 
 type
   TGingerObjectArray = array of TObject;
@@ -21,6 +21,28 @@ type
     Value: TGingerValue;
   end;
   TGingerEnvGlobalArray = array of TGingerEnvGlobalEntry;
+
+  // Same shape and purpose as TGingerEnvGlobalEntry above, but for
+  // TGingerEnvironment.RegisterFilter/RegisterEvalCtxFilter/RegisterTest
+  // (GingerLoader.pas) -- GingerFilters.pas already declares the three
+  // function types these close over, and (unlike GingerLoader) has no
+  // dependency on GingerContext, so this unit can safely depend on
+  // GingerFilters without a cycle.
+  TGingerEnvFilterEntry = record
+    Name: string;
+    Func: TGingerFilterFunc;
+  end;
+  TGingerEnvFilterArray = array of TGingerEnvFilterEntry;
+  TGingerEnvEvalCtxFilterEntry = record
+    Name: string;
+    Func: TGingerEvalCtxFilterFunc;
+  end;
+  TGingerEnvEvalCtxFilterArray = array of TGingerEnvEvalCtxFilterEntry;
+  TGingerEnvTestEntry = record
+    Name: string;
+    Func: TGingerTestFunc;
+  end;
+  TGingerEnvTestArray = array of TGingerEnvTestEntry;
 
   // ADR-0024: the escaping decision baked in wherever {{ }}/the "~"
   // concat operator syntactically sit, kept separate from Autoescape
@@ -118,6 +140,21 @@ type
     // directly through GingerRenderTemplate (no TGingerEnvironment at
     // all) simply sees an empty array here and behaves exactly as before.
     EnvGlobals: TGingerEnvGlobalArray;
+    // Same sharing/propagation story as EnvGlobals immediately above,
+    // for TGingerEnvironment.RegisterFilter/RegisterEvalCtxFilter/
+    // RegisterTest -- GingerEval.pas's TGingerFilter/TGingerTest
+    // dispatch checks these first (so an Environment-registered filter
+    // or test can shadow a process-wide one of the same name, same as
+    // EnvGlobals can shadow one of the hardcoded six), falling back to
+    // GingerFilters.pas's own process-wide GingerLookupFilter/
+    // GingerLookupEvalCtxFilter/GingerLookupTest only when no match is
+    // found here. GingerDispatchFilterByName (GingerFilters.pas, used
+    // by |map('name')/|select(...)/|reject(...)'s by-name mode) has no
+    // Ctx available and does NOT consult these -- an accepted, documented
+    // gap, not an oversight (see the ADR for this feature).
+    EnvFilters: TGingerEnvFilterArray;
+    EnvEvalCtxFilters: TGingerEnvEvalCtxFilterArray;
+    EnvTests: TGingerEnvTestArray;
     // ADR-0024: see TGingerLexicalAutoescape above. Read only by
     // EffectiveAutoescape below.
     LexicalAutoescape: TGingerLexicalAutoescape;
@@ -214,6 +251,16 @@ type
     // (ADR-0011).
     procedure CopyLoadChainFrom(Src: TGingerContext);
   end;
+
+// Scans Ctx.EnvFilters/EnvEvalCtxFilters/EnvTests by name -- see those
+// fields' own comment above for the precedence story. Free functions,
+// not methods, matching GingerGlobals.GingerLookupGlobal's own shape.
+function GingerLookupEnvFilter(Ctx: TGingerContext; const Name: string;
+  out Func: TGingerFilterFunc): Boolean;
+function GingerLookupEnvEvalCtxFilter(Ctx: TGingerContext; const Name: string;
+  out Func: TGingerEvalCtxFilterFunc): Boolean;
+function GingerLookupEnvTest(Ctx: TGingerContext; const Name: string;
+  out Func: TGingerTestFunc): Boolean;
 
 const
   // A pragmatic cap, not a reproduction of any particular real-world
@@ -394,6 +441,48 @@ begin
   if (FrameIndex < 0) or (FrameIndex > High(Frames)) then Exit;
   for I := 0 to High(FrameNames[FrameIndex]) do
     Result := GingerDictSet(Result, FrameNames[FrameIndex][I], Frames[FrameIndex][I]);
+end;
+
+function GingerLookupEnvFilter(Ctx: TGingerContext; const Name: string;
+  out Func: TGingerFilterFunc): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to High(Ctx.EnvFilters) do
+    if Ctx.EnvFilters[I].Name = Name then
+    begin
+      Func := Ctx.EnvFilters[I].Func;
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+function GingerLookupEnvEvalCtxFilter(Ctx: TGingerContext; const Name: string;
+  out Func: TGingerEvalCtxFilterFunc): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to High(Ctx.EnvEvalCtxFilters) do
+    if Ctx.EnvEvalCtxFilters[I].Name = Name then
+    begin
+      Func := Ctx.EnvEvalCtxFilters[I].Func;
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+function GingerLookupEnvTest(Ctx: TGingerContext; const Name: string;
+  out Func: TGingerTestFunc): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to High(Ctx.EnvTests) do
+    if Ctx.EnvTests[I].Name = Name then
+    begin
+      Func := Ctx.EnvTests[I].Func;
+      Exit(True);
+    end;
+  Result := False;
 end;
 
 end.

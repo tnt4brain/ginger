@@ -222,11 +222,41 @@ instead as a `TGingerEvalCtxFilterFunc` via
 `GingerRegisterEvalCtxFilter` — see `upper`/`lower`/`join` in
 `GingerFilters.pas` for worked examples of that signature.
 
-Registration is global and process-wide, not scoped to a single
-`Environment` — call it once at startup, and it applies to every
-`Environment` created afterward in that process. There is currently
-no way to give two `Environment`s two different filter sets within
-the same process.
+Registration through `GingerRegisterFilter`/`GingerRegisterEvalCtxFilter`/
+`GingerRegisterTest` is global and process-wide, not scoped to a single
+`Environment` — call one of these once at startup, and it applies to
+every `Environment` in that process, including ones created later. For
+two `Environment`s with two different filter/test sets, see
+`Env.RegisterFilter`/`RegisterEvalCtxFilter`/`RegisterTest` below.
+
+### Per-Environment filters and tests
+
+Real Jinja2's `env.filters`/`env.tests` are plain dicts scoped to one
+`Environment` — two `Environment`s in the same process can register
+different filters, even though `GingerRegisterFilter` above cannot.
+`TGingerEnvironment` has the matching per-instance calls:
+
+```pascal
+Env.RegisterFilter('shout', @FilterShout);
+Env.RegisterEvalCtxFilter('loud', @EvalCtxFilterLoud);
+Env.RegisterTest('theanswer', @TestIsTheAnswer);
+```
+
+These use the same `TGingerFilterFunc`/`TGingerEvalCtxFilterFunc`/
+`TGingerTestFunc` types as the process-wide registration above. A
+filter or test registered on `Env` shadows a process-wide one of the
+same name (of either kind) for every render through that `Env`,
+including one reached via `{% include %}` or `{% import %}` — but
+two different `Environment`s never see each other's registrations.
+Registering the same name twice on the same `Env` overwrites the
+earlier value, same as `RegisterGlobal`.
+
+One gap: `|map('name')`/`|select(...)`/`|reject(...)`'s by-name filter
+dispatch (`GingerDispatchFilterByName`) has no access to the
+`Environment` doing the rendering, so it only ever sees process-wide
+filters, never one registered via `Env.RegisterFilter`/
+`RegisterEvalCtxFilter` — an accepted, documented limitation, not an
+oversight (see ADR-0053).
 
 ### Custom globals
 

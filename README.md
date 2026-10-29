@@ -216,6 +216,39 @@ Registration is global and process-wide, not scoped to a single
 no way to give two `Environment`s two different filter sets within
 the same process.
 
+### Custom globals
+
+This is Ginger's equivalent of real Jinja2's `Environment.globals` —
+a value (or callable) available in every template rendered through a
+given `TGingerEnvironment`, without passing it as render data each
+time:
+
+```pascal
+Env.RegisterGlobal('appName', GingerStr('Ginger'));
+Env.RegisterGlobal('now', GingerCallable(@CurrentTimestamp));
+```
+
+`{{ appName }}` and `{{ now() }}` then work in any template rendered
+through `Env`, including one reached via `{% include %}` or
+`{% import %}`. Unlike `GingerRegisterFilter`/`GingerRegisterTest`
+above, this is scoped to the one `Environment` — two `Environment`s in
+the same process can register different globals — because
+`TGingerEnvironment` already owns exactly this kind of per-instance
+configuration (`TrimBlocks`, `DefaultAutoescape`, …).
+
+Two precedence rules, both matching real Jinja:
+
+- A plain context variable of the same name always wins over a
+  registered global (`Ctx.SetVar('appName', ...)`, or data passed into
+  render, beats `Env.RegisterGlobal('appName', ...)`).
+- A registered global *can* shadow one of the six hardcoded names
+  (`range`/`dict`/`cycler`/`joiner`/`namespace`/`lipsum`) — real Jinja's
+  `env.globals` is a plain dict those six live in too, and reassigning
+  one of its keys overrides it the same way.
+
+Registering the same name twice overwrites the earlier value, matching
+a dict's own semantics — there is no separate "unregister" call.
+
 ## Integrating with a web framework: mORMot2 / Brook
 
 Ginger renders a template to a `string`. It has no dependency on any

@@ -6,7 +6,8 @@ unit GingerLoader;
 interface
 
 uses
-  Classes, SysUtils, GingerTemplateAst, GingerTemplateParser, GingerContext, GingerRender;
+  Classes, SysUtils, GingerValue, GingerTemplateAst, GingerTemplateParser, GingerContext,
+  GingerRender;
 
 type
   // Returns True and the template's source in Source, or False for "no such
@@ -45,6 +46,7 @@ type
     FLoader: TGingerLoaderFunc;
     CacheNames: array of string;
     CacheNodes: array of TGingerTplNodeArray;
+    FGlobals: TGingerEnvGlobalArray;
     function FindCached(const Name: string; out Nodes: TGingerTplNodeArray): Boolean;
   public
     // Applied to Ctx.Autoescape for the duration of every RenderTemplate
@@ -69,6 +71,19 @@ type
     LstripBlocks: Boolean;
     destructor Destroy; override;
     property Loader: TGingerLoaderFunc read FLoader write FLoader;
+    // The real Jinja equivalent is assigning into env.globals. Ginger
+    // has no dict-like property to assign into (TGingerEnvGlobalArray
+    // is an internal type, not something a caller builds directly), so
+    // this is a method instead: registering the same Name twice
+    // overwrites the earlier Value, matching a dict's own semantics.
+    // Every RenderTemplate call below shares one copy of this array
+    // (and a fresh {% import %} ModuleCtx inherits it too, in
+    // GingerRender.pas's ImportModuleNamespace) -- it is not a plain
+    // Ctx.SetVar, so unlike a render's own context data it survives
+    // across separate renders through this same Environment, and a
+    // plain context variable of the same name still wins over it (see
+    // GingerGlobals.GingerLookupGlobal).
+    procedure RegisterGlobal(const Name: string; const Value: TGingerValue);
     // Raises EGingerTemplateNotFound if Loader is unassigned or returns False.
     function GetTemplate(const Name: string): TGingerTplNodeArray;
     function RenderTemplate(const Name: string; Ctx: TGingerContext): string;
@@ -180,10 +195,26 @@ begin
   Result := Nodes;
 end;
 
+procedure TGingerEnvironment.RegisterGlobal(const Name: string; const Value: TGingerValue);
+var
+  I: Integer;
+begin
+  for I := 0 to High(FGlobals) do
+    if FGlobals[I].Name = Name then
+    begin
+      FGlobals[I].Value := Value;
+      Exit;
+    end;
+  SetLength(FGlobals, Length(FGlobals) + 1);
+  FGlobals[High(FGlobals)].Name := Name;
+  FGlobals[High(FGlobals)].Value := Value;
+end;
+
 function TGingerEnvironment.RenderTemplate(const Name: string; Ctx: TGingerContext): string;
 var
   SavedAutoescape: Boolean;
 begin
+  Ctx.EnvGlobals := FGlobals;
   // A render-scoped frame, popped (and anything it owns, e.g. a
   // top-level macro, freed) when this call returns -- without it,
   // every top-level {% set %}/{% macro %}/preamble binding from this

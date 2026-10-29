@@ -11,6 +11,17 @@ uses
 type
   TGingerObjectArray = array of TObject;
 
+  // TGingerEnvironment.RegisterGlobal (GingerLoader.pas) appends to one
+  // of these; GingerLookupGlobal (GingerGlobals.pas) reads it back off
+  // whatever Ctx is live. Declared here, not in GingerLoader.pas, so
+  // GingerContext/GingerGlobals need not depend on the environment unit
+  // at all -- see EnvGlobals below.
+  TGingerEnvGlobalEntry = record
+    Name: string;
+    Value: TGingerValue;
+  end;
+  TGingerEnvGlobalArray = array of TGingerEnvGlobalEntry;
+
   // ADR-0024: the escaping decision baked in wherever {{ }}/the "~"
   // concat operator syntactically sit, kept separate from Autoescape
   // (below) -- mirrors upstream's frame.eval_ctx (lexical, compile-time)
@@ -96,6 +107,17 @@ type
     // author turns this on deliberately. See GingerUtf8.Utf8Title and
     // docs/adr/0031-opt-in-unicode-titlecase.md.
     TitlecaseWords: Boolean;
+    // A dynamic array is a reference (FPC refcounts the underlying
+    // storage), so assigning TGingerEnvironment's own array onto this
+    // field -- here and into a fresh {% import %} ModuleCtx alongside
+    // Locale/Autoescape/TitlecaseWords above -- shares it rather than
+    // copying it; nothing here ever mutates it in place.
+    // TGingerEnvironment.RegisterGlobal appends to the environment's own
+    // array; GingerLookupGlobal (GingerGlobals.pas) checks it as an
+    // extra fallback, after the hardcoded six, so a render driven
+    // directly through GingerRenderTemplate (no TGingerEnvironment at
+    // all) simply sees an empty array here and behaves exactly as before.
+    EnvGlobals: TGingerEnvGlobalArray;
     // ADR-0024: see TGingerLexicalAutoescape above. Read only by
     // EffectiveAutoescape below.
     LexicalAutoescape: TGingerLexicalAutoescape;

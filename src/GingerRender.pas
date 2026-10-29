@@ -949,6 +949,11 @@ begin
       // ADR-0031: same shape as Locale above -- no baseline concept,
       // just copies the live value.
       ModuleCtx.TitlecaseWords := OwnerCtx.TitlecaseWords;
+      // Shares the same underlying array as OwnerCtx (see EnvGlobals'
+      // own comment in GingerContext.pas) -- an Environment-registered
+      // global must resolve the same way inside an imported module as
+      // it does at the top level, same as the hardcoded six already do.
+      ModuleCtx.EnvGlobals := OwnerCtx.EnvGlobals;
       ModuleCtx.PushFrame;
       GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
       // ADR-0034: GingerRenderTemplate's own "self" binding lands in

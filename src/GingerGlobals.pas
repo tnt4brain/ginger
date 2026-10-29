@@ -511,7 +511,20 @@ function GingerLookupGlobal(const Name: string; Ctx: TGingerContext;
   out V: TGingerValue): Boolean;
 var
   Binder: TGingerGlobalBinder;
+  I: Integer;
 begin
+  // TGingerEnvironment.RegisterGlobal's entries -- checked first, so a
+  // user global can shadow one of the hardcoded six below (matching
+  // real Jinja, where env.globals is a plain dict the built-in six
+  // themselves live in and can be reassigned) but never a plain context
+  // variable, which GingerEval.pas's caller already tried before this
+  // function runs at all.
+  for I := 0 to High(Ctx.EnvGlobals) do
+    if Ctx.EnvGlobals[I].Name = Name then
+    begin
+      V := Ctx.EnvGlobals[I].Value;
+      Exit(True);
+    end;
   if not ((Name = 'range') or (Name = 'dict') or (Name = 'cycler') or (Name = 'joiner')
     or (Name = 'namespace') or (Name = 'lipsum')) then
     Exit(False);

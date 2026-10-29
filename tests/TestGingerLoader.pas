@@ -43,6 +43,14 @@ type
     procedure TestFileSystemLoaderRoundTrip;
     procedure TestFileSystemLoaderRejectsTraversal;
     procedure TestFileSystemLoaderUnknownFile;
+    // Environment.RegisterGlobal: the Jinja-equivalent custom-globals API
+    // (env.globals in real Jinja), mirroring the plain-value/precedence
+    // rules GingerRegisterFilter/Test already have for filters.
+    procedure TestRegisterGlobalIsVisibleWithoutContextData;
+    procedure TestRegisterGlobalLosesToAContextVariableOfTheSameName;
+    procedure TestRegisterGlobalCanShadowAHardcodedBuiltin;
+    procedure TestRegisterGlobalOverwritesPreviousValueForSameName;
+    procedure TestRegisterGlobalIsVisibleInsideImportedModule;
   end;
 
 implementation
@@ -269,6 +277,92 @@ begin
     AssertFalse(FsLoader.Load('nope.txt', Source));
   finally
     FsLoader.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterGlobalIsVisibleWithoutContextData;
+var
+  Env: TGingerEnvironment;
+begin
+  Dict.SetTemplate('t.txt', 'Hello from {{ appName }}!');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterGlobal('appName', GingerStr('Ginger'));
+    AssertEquals('Hello from Ginger!', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterGlobalLosesToAContextVariableOfTheSameName;
+var
+  Env: TGingerEnvironment;
+begin
+  Dict.SetTemplate('t.txt', '{{ x }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterGlobal('x', GingerStr('fromEnv'));
+    Ctx.SetVar('x', GingerStr('fromContext'));
+    AssertEquals('fromContext', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterGlobalCanShadowAHardcodedBuiltin;
+var
+  Env: TGingerEnvironment;
+begin
+  Dict.SetTemplate('t.txt', '{{ range }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterGlobal('range', GingerStr('shadowed'));
+    AssertEquals('shadowed', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterGlobalOverwritesPreviousValueForSameName;
+var
+  Env: TGingerEnvironment;
+begin
+  Dict.SetTemplate('t.txt', '{{ x }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterGlobal('x', GingerStr('first'));
+    Env.RegisterGlobal('x', GingerStr('second'));
+    AssertEquals('second', Env.RenderTemplate('t.txt', Ctx));
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TTestGingerLoader.TestRegisterGlobalIsVisibleInsideImportedModule;
+var
+  Env: TGingerEnvironment;
+begin
+  // "captured" is set from "appName" while mod.txt itself is rendered,
+  // against the fresh ModuleCtx {% import %} creates -- not against
+  // Ctx, the one Env.RenderTemplate seeded directly. Only reaching it
+  // through "captured" (rather than referencing appName straight from
+  // show()'s own body, which runs later against a namespace snapshot on
+  // Ctx, same as every other imported-macro lookup) actually exercises
+  // ModuleCtx inheriting EnvGlobals.
+  Dict.SetTemplate('mod.txt',
+    '{% set captured = appName %}{% macro show() %}{{ captured }}{% endmacro %}');
+  Dict.SetTemplate('main.txt', '{% import "mod.txt" as m %}{{ m.show() }}');
+  Env := TGingerEnvironment.Create;
+  try
+    Env.Loader := @Dict.Load;
+    Env.RegisterGlobal('appName', GingerStr('Ginger'));
+    AssertEquals('Ginger', Env.RenderTemplate('main.txt', Ctx));
+  finally
+    Env.Free;
   end;
 end;
 

@@ -152,7 +152,8 @@ composition (`extends`/`block`/`super()`, `include`, `import`/`from
 import`), macros (including the catch-all `varargs`/`kwargs`
 parameters and `*args`/`**kwargs` unpacking at any call site — a plain
 call, a `|filter(...)`, or an `is test(...)`), tuple-target
-`{% set a, b = ... %}`, plain `{% print %}`, a library of built-in
+`{% set a, b = ... %}`/`{% for a, b in ... %}` (a string or dict RHS
+unpacks per-character/per-key, same as a list), plain `{% print %}`, a library of built-in
 filters and tests, globals including `range`/`dict`/`cycler`/`joiner`/
 `namespace`/`lipsum`, `{% raw %}`, and whitespace control (`-`/`+`
 markers, `trim_blocks`/`lstrip_blocks`). String literals support

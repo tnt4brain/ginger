@@ -111,6 +111,13 @@ type
     procedure TestSetTupleTargetTooManyValuesRaises;
     procedure TestSetTupleTargetTooFewValuesRaises;
     procedure TestSetTupleTargetOnNonIterableRaises;
+    // ADR-0054: a string or dict RHS unpacks per-character/per-key, the
+    // same way GingerIterableToItems already coerces one for "{% for %}".
+    procedure TestSetTupleTargetFromStringRhsUnpacksPerCharacter;
+    procedure TestSetTupleTargetFromDictRhsUnpacksPerKeyInInsertionOrder;
+    procedure TestSetTupleTargetFromStringRhsTooManyCharsRaises;
+    procedure TestForTupleTargetOverDictUnpacksEachMultiCharKey;
+    procedure TestForTupleTargetOverDictWithMismatchedKeyLengthRaises;
     // Set inside "if" leaks out (no new scope); set inside "for" does not.
     procedure TestSetLeaksFromIf;
     procedure TestSetDoesNotLeakFromFor;
@@ -1036,6 +1043,59 @@ begin
   try
     RenderOf('{% set a, b = 5 %}');
     Fail('expected unpacking a plain int into 2 names to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: EGingerEvalError do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestSetTupleTargetFromStringRhsUnpacksPerCharacter;
+begin
+  // Ground-truthed: {% set a, b = "xy" %}{{ a }}-{{ b }} -> 'x-y'
+  // (per-Unicode-character, the same split "{% for %}" already uses).
+  AssertEquals('x-y', RenderOf('{% set a, b = "xy" %}{{ a }}-{{ b }}'));
+  AssertEquals('x-y-z', RenderOf('{% set a, b, c = "xyz" %}{{ a }}-{{ b }}-{{ c }}'));
+end;
+
+procedure TTestGingerRender.TestSetTupleTargetFromDictRhsUnpacksPerKeyInInsertionOrder;
+begin
+  // Ground-truthed: {% set a, b = {"x":1,"y":2} %} -> 'x-y' (keys, not
+  // values, in insertion order -- {"y":1,"x":2} gives 'y-x').
+  AssertEquals('x-y', RenderOf('{% set a, b = {"x": 1, "y": 2} %}{{ a }}-{{ b }}'));
+  AssertEquals('y-x', RenderOf('{% set a, b = {"y": 1, "x": 2} %}{{ a }}-{{ b }}'));
+end;
+
+procedure TTestGingerRender.TestSetTupleTargetFromStringRhsTooManyCharsRaises;
+begin
+  // Ground-truthed: real Jinja raises "too many values to unpack" here
+  // too -- a string RHS is subject to the same arity check as a list.
+  try
+    RenderOf('{% set a, b = "xyz" %}');
+    Fail('expected unpacking a 3-character string into 2 names to raise');
+  except
+    on E: EAssertionFailedError do raise;
+    on E: EGingerEvalError do
+      ; // expected
+  end;
+end;
+
+procedure TTestGingerRender.TestForTupleTargetOverDictUnpacksEachMultiCharKey;
+begin
+  // Ground-truthed: {% for a, b in {"xy":1,"ab":2} %} iterates the
+  // dict's two KEYS ("xy", "ab"), and each key -- being itself a
+  // 2-character string -- unpacks into (a, b) just like a tuple-target
+  // "{% set %}"'s own string RHS does. Renders 'xy|ab|'.
+  AssertEquals('xy|ab|', RenderOf(
+    '{% for a, b in {"xy": 1, "ab": 2} %}{{ a }}{{ b }}|{% endfor %}'));
+end;
+
+procedure TTestGingerRender.TestForTupleTargetOverDictWithMismatchedKeyLengthRaises;
+begin
+  // Ground-truthed: a 3-character key ("xyz") can't unpack into 2 names.
+  try
+    RenderOf('{% for a, b in {"xyz": 1} %}{{ a }}{{ b }}{% endfor %}');
+    Fail('expected unpacking a 3-character dict key into 2 names to raise');
   except
     on E: EAssertionFailedError do raise;
     on E: EGingerEvalError do

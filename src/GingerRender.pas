@@ -95,31 +95,12 @@ function RenderForLevel(ForNode: TGingerTplFor; const Items: TGingerValueArray;
   Ctx: TGingerContext; Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray;
   ForBaseline: TGingerLexicalAutoescape; Depth0: Integer): TGingerValue; forward;
 
-// Shared by a "{% for %}"'s per-item body iteration, its ADR-0032
-// inline-"if" filter pass, and ADR-0050's tuple-target "{% set %}" --
-// all three bind the same kind of value the same way (single name, or
-// tuple-unpacking into several).
-procedure BindForLoopTargets(Ctx: TGingerContext; const VarNames: array of string;
-  const Item: TGingerValue);
-var
-  K: Integer;
-begin
-  if Length(VarNames) = 1 then
-    Ctx.SetVar(VarNames[0], Item)
-  else
-  begin
-    if (Item.Kind <> gvList) or (Length(Item.ListVal) <> Length(VarNames)) then
-      raise EGingerEvalError.Create('Ginger: cannot unpack this value into ' +
-        IntToStr(Length(VarNames)) + ' names');
-    for K := 0 to High(VarNames) do
-      Ctx.SetVar(VarNames[K], Item.ListVal[K]);
-  end;
-end;
-
 // Shared by the "{% for %}" tag's own Iterable evaluation and (ADR-0033)
 // loop(iterable)'s re-entry argument -- a list/string/dict's keys/list
 // coerced into one TGingerValueArray of items; anything else iterates
-// as empty, same as before this ADR.
+// as empty, same as before this ADR. ADR-0054 also reuses this from
+// BindForLoopTargets below, to give a string/dict RHS the same
+// per-character/per-key unpacking a list already has.
 function GingerIterableToItems(const V: TGingerValue): TGingerValueArray;
 var
   Chars: TGingerCharArray;
@@ -142,6 +123,40 @@ begin
       end;
   else
     Result := nil;
+  end;
+end;
+
+// Shared by a "{% for %}"'s per-item body iteration, its ADR-0032
+// inline-"if" filter pass, and ADR-0050's tuple-target "{% set %}" --
+// all three bind the same kind of value the same way (single name, or
+// tuple-unpacking into several).
+procedure BindForLoopTargets(Ctx: TGingerContext; const VarNames: array of string;
+  const Item: TGingerValue);
+var
+  K: Integer;
+  Items: TGingerValueArray;
+begin
+  if Length(VarNames) = 1 then
+    Ctx.SetVar(VarNames[0], Item)
+  else
+  begin
+    // ADR-0054: a string or dict unpacks the same way GingerIterableToItems
+    // already turns one into a "{% for %}" iterable -- per Unicode
+    // character, or per dict key in insertion order -- ground-truthed
+    // against real Jinja, which unpacks any Python iterable this way, not
+    // just tuples/lists. A gvList already IS that item array; anything
+    // else (int, bool, none, …) is simply not iterable.
+    case Item.Kind of
+      gvList: Items := Item.ListVal;
+      gvString, gvDict: Items := GingerIterableToItems(Item);
+    else
+      Items := nil;
+    end;
+    if Length(Items) <> Length(VarNames) then
+      raise EGingerEvalError.Create('Ginger: cannot unpack this value into ' +
+        IntToStr(Length(VarNames)) + ' names');
+    for K := 0 to High(VarNames) do
+      Ctx.SetVar(VarNames[K], Items[K]);
   end;
 end;
 

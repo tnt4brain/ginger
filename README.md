@@ -177,6 +177,45 @@ behaves exactly like real Jinja:
 See the relevant ADRs under `docs/adr/` (ADR-0027 through ADR-0031)
 for the ground-truthed details of each.
 
+### Custom filters and tests
+
+`GingerFilters` exports the same registration calls the built-ins
+themselves are wired up through, so a user-defined filter or `is`
+test is a first-class citizen, not a workaround:
+
+```pascal
+uses GingerValue, GingerFilters;
+
+function FilterShout(const Value: TGingerValue;
+  const Args: TGingerValueArray; const KwNames: array of string;
+  const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := GingerStr(UpperCase(GingerToDisplayString(Value)) + '!!!');
+end;
+
+function TestIsTheAnswer(const Value: TGingerValue;
+  const Args: TGingerValueArray): Boolean;
+begin
+  Result := GingerToDisplayString(Value) = '42';
+end;
+
+GingerRegisterFilter('shout', @FilterShout);
+GingerRegisterTest('theanswer', @TestIsTheAnswer);
+```
+
+Once registered, `{{ "hello" | shout }}` and `{% if x is theanswer %}`
+work exactly like a built-in. A filter that needs to know whether
+autoescape is on (or the active locale/titlecasing setting) registers
+instead as a `TGingerEvalCtxFilterFunc` via
+`GingerRegisterEvalCtxFilter` — see `upper`/`lower`/`join` in
+`GingerFilters.pas` for worked examples of that signature.
+
+Registration is global and process-wide, not scoped to a single
+`Environment` — call it once at startup, and it applies to every
+`Environment` created afterward in that process. There is currently
+no way to give two `Environment`s two different filter sets within
+the same process.
+
 ## Integrating with a web framework: mORMot2 / Brook
 
 Ginger renders a template to a `string`. It has no dependency on any

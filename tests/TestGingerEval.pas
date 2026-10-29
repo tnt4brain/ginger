@@ -170,6 +170,11 @@ type
     procedure TestFilterUrlizePlainTextUnchanged;
     procedure TestFilterPprintListAndScalar;
     procedure TestFilterPprintSortsDictKeysRecursively;
+    // Public extensibility surface (GingerRegisterFilter/GingerRegisterTest):
+    // proves a filter/test registered the way an external user would is a
+    // first-class citizen, not something only the built-ins can do.
+    procedure TestUserRegisteredFilterIsCallableLikeABuiltin;
+    procedure TestUserRegisteredTestIsCallableLikeABuiltin;
   end;
 
 implementation
@@ -1328,6 +1333,34 @@ procedure TTestGingerEval.TestFilterPprintSortsDictKeysRecursively;
 begin
   AssertEquals('{''a'': 1, ''b'': 2}', EvalStr('{"b": 2, "a": 1}|pprint'));
   AssertEquals('{''z'': {''x'': 2, ''y'': 1}}', EvalStr('{"z": {"y": 1, "x": 2}}|pprint'));
+end;
+
+// Standalone routines registered below, exactly as an external user would
+// write them against the public TGingerFilterFunc/TGingerTestFunc types.
+function UserFilterShout(const Value: TGingerValue;
+  const Args: TGingerValueArray; const KwNames: array of string;
+  const KwValues: TGingerValueArray): TGingerValue;
+begin
+  Result := GingerStr(UpperCase(GingerToDisplayString(Value)) + '!!!');
+end;
+
+function UserTestIsTheAnswer(const Value: TGingerValue;
+  const Args: TGingerValueArray): Boolean;
+begin
+  Result := GingerToDisplayString(Value) = '42';
+end;
+
+procedure TTestGingerEval.TestUserRegisteredFilterIsCallableLikeABuiltin;
+begin
+  GingerRegisterFilter('shout', @UserFilterShout);
+  AssertEquals('HELLO!!!', EvalStr('"hello" | shout'));
+end;
+
+procedure TTestGingerEval.TestUserRegisteredTestIsCallableLikeABuiltin;
+begin
+  GingerRegisterTest('theanswer', @UserTestIsTheAnswer);
+  AssertEquals('True', EvalStr('42 is theanswer'));
+  AssertEquals('False', EvalStr('41 is theanswer'));
 end;
 
 initialization

@@ -33,19 +33,14 @@ function UnicodeStringToUtf8(const W: UnicodeString): string;
 // single WideChar can hold.
 procedure AppendUtf8Codepoint(var S: string; Cp: Cardinal);
 
-// Unicode-aware case mapping (via FPC's own unicodedata unit, part of
-// the RTL - not a Lazarus/LazUtils dependency). Simple 1:1 code-point
-// mapping for most of Unicode, but ADR-0030 closes the three
-// unconditional (locale-independent) SpecialCasing gaps ADR-0026/
-// ADR-0029 had documented as deviations: German "ß" now expands to
-// "SS" under |upper ('Ss' under |capitalize, its own distinct form);
-// Greek final sigma (Σ -> ς vs σ) is now context-sensitive under
-// |lower; and Turkish dotted "İ" now expands to "i" + a combining dot
-// above under |lower outside Ctx.Locale = 'tr'/'az' (ADR-0027), where
-// the plain 'i' answer it already had was correct and is left alone.
-// Plain ASCII "I"/"i"/"ı" remain locale-gated behind Ctx.Locale
-// exactly as before - that pair genuinely has no single
-// locale-independent answer at all, unlike the three fixed here.
+// Unicode-aware case mapping (via FPC's own unicodedata unit). Simple
+// 1:1 code-point mapping for most of Unicode, plus three unconditional
+// SpecialCasing fixes (ADR-0030): German "ß" expands to "SS"/"Ss" under
+// |upper/|capitalize; Greek final sigma (Σ -> ς vs σ) is context-
+// sensitive under |lower; Turkish dotted "İ" expands to "i" + a
+// combining dot under |lower outside Ctx.Locale = 'tr'/'az' (ADR-0027).
+// Plain ASCII "I"/"i"/"ı" remain locale-gated as before -- no single
+// locale-independent answer exists for that pair.
 //
 // Locale is a deliberate Ginger-only extension (ADR-0027) with no
 // upstream Jinja equivalent. '' (the default) is the locale-independent
@@ -58,48 +53,31 @@ function Utf8UpperCase(const S: string; const Locale: string = ''): string;
 function Utf8LowerCase(const S: string; const Locale: string = ''): string;
 
 // ADR-0029: |capitalize's first-character case mapping. Matches
-// upstream's str.capitalize() exactly, including the one place it
-// genuinely differs from plain uppercasing: the true Unicode titlecase
-// mapping for the handful of codepoints where it's distinct from
-// uppercase (ground-truthed against real Python -- see the ADR for
-// why this needed checking rather than assuming .upper() and .title()
-// agree). Rest of S is lowercased. Locale is a further Ginger-only
-// extension beyond upstream (which has no locale parameter for this
-// filter at all), threaded through for the same reason ADR-0027 added
-// it to Utf8UpperCase/Utf8LowerCase. ADR-0031:
+// upstream's str.capitalize(): true Unicode titlecase mapping for the
+// first codepoint (distinct from plain uppercase for a handful of
+// codepoints), rest of S lowercased. Locale (ADR-0027) is a further
+// Ginger-only extension upstream has no equivalent for. ADR-0031:
 // NormalizeLocale(Locale) = 'nl' additionally applies Dutch "ij"
-// digraph casing at S's own start ("ij"/"Ij"/"iJ"/"IJ" -> "IJ" +
-// lowercased rest) -- a DELIBERATE DIVERGENCE from Jinja2 (which has
-// no such rule at all), not a parity fix, independent of |title's
+// digraph casing at S's start ("ij"/"Ij"/"iJ"/"IJ" -> "IJ" + lowercased
+// rest) -- a deliberate divergence from Jinja2, independent of |title's
 // TitlecaseWords flag below.
 function Utf8Capitalize(const S: string; const Locale: string = ''): string;
 
 // ADR-0029: |title's per-word case mapping. Matches upstream's
 // do_title's _word_beginning_split_re as closely as a byte-level scan
-// allows: runs of '-', the ASCII whitespace/control bytes
-// IsTitleDelimByte checks, '(', '{', '[', '<'. Python's own \s also
-// matches several non-ASCII space codepoints (NBSP U+00A0 among them)
-// that this byte-level scan cannot see without decoding every
-// codepoint -- a documented limitation, see ADR-0029's Consequences.
-// For every token (including delimiter tokens, a no-op
-// since they're never letters) uppercases its first codepoint and
-// lowercases the rest -- plain uppercase, NOT the titlecase override
-// Utf8Capitalize uses, since that's genuinely what upstream's
-// item[0].upper() does (confirmed against real Jinja: |title on a
-// precomposed digraph gives the full-caps form, not the titlecase
-// form -- a real upstream quirk, reproduced here rather than "fixed").
+// allows (runs of '-', ASCII whitespace/control bytes, '(', '{', '[',
+// '<'; non-ASCII space codepoints like NBSP are a known limitation).
+// Each token's first codepoint is plain-uppercased (not the titlecase
+// override Utf8Capitalize uses -- matches a real upstream quirk on
+// precomposed digraphs), rest lowercased.
 //
-// ADR-0031: TitlecaseWords (default False, so every template matches
-// upstream byte-for-byte until opted in) is a DELIBERATE DIVERGENCE
-// from Jinja2, not a parity fix -- when True, each word is capitalized
-// the way Utf8Capitalize capitalizes a whole string (true Unicode
-// titlecase for the Latin digraphs and "ss" expansion, Final_Sigma
-// context reset at each word's own start). Independent of
-// TitlecaseWords: when NormalizeLocale(Locale) = 'nl', the Dutch "ij"
-// digraph at a word's start titlecases to "IJ" (both letters capital)
-// regardless of this flag -- a *language*-level divergence gated by
-// Locale the same way Turkish/Lithuanian casing already is, not by
-// this word-level flag (see docs/adr/0031-opt-in-unicode-titlecase.md).
+// ADR-0031: TitlecaseWords (default False, upstream-identical until
+// opted in) is a deliberate divergence -- when True, each word is
+// capitalized the way Utf8Capitalize capitalizes a whole string (true
+// titlecase, Final_Sigma reset per word). Independent of that flag,
+// NormalizeLocale(Locale) = 'nl' titlecases a word-initial Dutch "ij"
+// digraph to "IJ" regardless, gated by Locale like Turkish/Lithuanian
+// casing (docs/adr/0031-opt-in-unicode-titlecase.md).
 function Utf8Title(const S: string; const Locale: string = ''; TitlecaseWords: Boolean = False): string;
 
 implementation
@@ -325,35 +303,18 @@ type
   TUnicodeCaseFunc = function(const AString: UnicodeString; const AIgnoreInvalidSequence: Boolean;
     out AResultString: UnicodeString): Integer;
 
-{ Turkish/Azeri SpecialCasing exceptions (ADR-0027), read directly from
-  Unicode's SpecialCasing.txt ("tr" and "az" conditions are identical):
-  plain ASCII 'I'/'i' case to 'ı'/'İ' instead of Unicode's
-  locale-independent default 'i'/'I'. unicodedata.UnicodeToUpper/
-  UnicodeToLower have no locale parameter at all, so this is applied
-  as a pre-substitution on the decoded run, before CaseFunc runs: 'İ'
-  is already uppercase and 'ı' already lowercase, so CaseFunc leaves
-  either alone afterwards.
-
-  Uppercasing is a straight 1:1 substitution: every 'i' (U+0069) becomes
-  'İ' (U+0130); unconditional, per SpecialCasing.txt's plain "tr" (no
-  extra condition) on that line.
-
-  Lowercasing is context-sensitive on 'I' (U+0049), so this returns a
-  new string rather than substituting in place -- the two rules
-  together can change the string's length:
-  - "I" immediately followed by a combining dot above (U+0307) lowers
-    to plain 'i' with that U+0307 *deleted*, not 'ı' -- SpecialCasing.txt's
-    "Not_Before_Dot" condition on 0049->0131 means the ı-mapping
-    specifically does NOT apply here, so 0049 falls through to its
-    unconditional default ('i'), and 0307's own "After_I" condition
-    deletes it separately. Two codepoints become one.
-  - Any other "I" (not immediately before a combining dot above) lowers
-    to 'ı' (U+0131), the Not_Before_Dot case.
-  Every other codepoint, including plain 'i', 'İ' and 'ı' themselves,
-  and a combining dot above that doesn't immediately follow an "I", is
-  passed through unchanged by this function (CaseFunc still runs on
-  the result afterward and handles ordinary casing for everything this
-  function didn't touch). }
+{ Turkish/Azeri SpecialCasing exceptions (ADR-0027, SpecialCasing.txt
+  "tr"/"az"): plain ASCII 'I'/'i' case to 'ı'/'İ' instead of Unicode's
+  locale-independent default. unicodedata has no locale parameter, so
+  this runs as a pre-substitution before CaseFunc (which then leaves
+  the already-cased 'İ'/'ı' alone).
+  Uppercasing: unconditional 'i' (U+0069) -> 'İ' (U+0130).
+  Lowercasing is context-sensitive on 'I' (U+0049) and can change the
+  string's length: 'I' immediately followed by a combining dot above
+  (U+0307) lowers to plain 'i' with that dot deleted (Not_Before_Dot
+  means the ı-mapping doesn't apply, and After_I deletes the dot);
+  any other 'I' lowers to 'ı' (U+0131). Everything else passes through
+  unchanged (CaseFunc handles ordinary casing afterward). }
 function ApplyTurkishCasingException(const W: UnicodeString; ToUpper: Boolean): UnicodeString;
 var
   I: Integer;
@@ -396,27 +357,21 @@ begin
   Result := GetProps(Cardinal(Ord(C)))^.CCC = 230;
 end;
 
-{ The practical core of Unicode's Soft_Dotted property (PropList.txt
-  has ~30 entries, mostly mathematical/phonetic/subscript letters no
-  Lithuanian text uses) -- just the three base letters ADR-0027's
-  Lithuanian rules themselves are defined over: plain i/j and i-ogonek.
-  See the ADR's Consequences for what this deliberately doesn't cover. }
+{ Soft_Dotted base letters ADR-0027's Lithuanian rules are defined
+  over: plain i/j and i-ogonek (not Unicode's full ~30-entry
+  Soft_Dotted set, most of which no Lithuanian text uses). }
 function IsSoftDottedBase(C: WideChar): Boolean;
 begin
   Result := (C = WideChar($0069)) or (C = WideChar($006A)) or (C = WideChar($012F));
 end;
 
-{ Lithuanian SpecialCasing exceptions (ADR-0027), read from
-  SpecialCasing.txt's "lt" lines: lowercasing I/J/Į (capital i, j,
-  i-ogonek) immediately followed by a combining mark of class Above
-  inserts an explicit combining dot above before that mark, so the
-  dot isn't visually lost under the accent ("More_Above" condition);
-  Ì/Í/Ĩ (precomposed capital I with grave/acute/tilde) always lower
-  this way, unconditionally, for the same reason. Uppercasing deletes
-  a combining dot above that immediately follows one of the (limited,
-  see IsSoftDottedBase) soft-dotted base letters this covers, since an
-  uppercase base letter has no dot to distinguish
-  ("After_Soft_Dotted" condition). }
+{ Lithuanian SpecialCasing exceptions (ADR-0027, SpecialCasing.txt
+  "lt"): lowercasing I/J/Į followed by a combining mark of class Above
+  inserts an explicit combining dot above so it isn't visually lost
+  under the accent (More_Above); Ì/Í/Ĩ always lower this way
+  unconditionally. Uppercasing deletes a combining dot above that
+  immediately follows a soft-dotted base letter (After_Soft_Dotted),
+  since the uppercase base has no dot to distinguish. }
 function ApplyLithuanianCasingException(const W: UnicodeString; ToUpper: Boolean): UnicodeString;
 var
   I: Integer;
@@ -510,20 +465,12 @@ begin
   Result := (Cat = UGC_UppercaseLetter) or (Cat = UGC_LowercaseLetter) or (Cat = UGC_TitlecaseLetter);
 end;
 
-{ ADR-0030: Unicode's Case_Ignorable property, per its own derivation
-  rule (DerivedCoreProperties.txt): General_Category in
-  {Mn, Me, Cf, Lm, Sk}, or one of a short list of explicit exceptions
-  -- the word-break MidLetter/MidNumLet/Single_Quote characters most
-  likely to actually appear next to Greek text (apostrophe, period,
-  colon, the ordinary and Greek "ano teleia" middle dots, curly
-  quotes, one-dot leader). Confirmed against real Python by probing
-  which characters let a forward Final_Sigma scan "see past" them to
-  a cased letter beyond (e.g. "ΑΣ'Β".lower() == "ασ'β", plain σ,
-  because the scan skips the apostrophe and still finds Β), not
-  assumed from the property's name. Does not enumerate every member
-  of the real property (a handful of rare-script punctuation marks
-  are left out) -- the practical core, same discipline as every prior
-  ADR in this area. }
+{ ADR-0030: Unicode's Case_Ignorable property (DerivedCoreProperties.txt):
+  General_Category in {Mn, Me, Cf, Lm, Sk}, plus the word-break
+  MidLetter/MidNumLet/Single_Quote punctuation most likely to appear
+  next to Greek text (apostrophe, period, colon, middle dots, curly
+  quotes, one-dot leader). Not the full property (rare-script
+  punctuation is left out) -- the practical core. }
 function IsCaseIgnorableForFinalSigma(Cp: Cardinal): Boolean;
 var
   Cat: Byte;
@@ -543,25 +490,17 @@ begin
   end;
 end;
 
-{ ADR-0030: Unicode's Final_Sigma condition -- Sigma (W[I], already
-  known to be $03A3) lowers to final form $03C2 rather than $03C3 when
-  preceded by a cased letter (skipping case-ignorable codepoints) and
-  NOT followed by one (same skip). Operates on W, the pre-case-mapping
-  decoded run, not the lowered result -- the condition is defined on
-  the string being cased (confirmed against "ΑΣ".lower() -> "ας",
-  where the preceding Α is still uppercase when the condition is
-  evaluated).
-
-  PrecedingCp (0 = none) seeds the backward scan when it runs off the
-  very start of W -- used only by Utf8Capitalize, to let a Σ right
-  after the string's own first codepoint still see that codepoint as
-  context, without re-running that codepoint through CaseFunc or any
-  locale exception a second time (see Utf8Capitalize; an earlier
-  version of this fix tried exactly that second run and corrupted
-  Turkish/Lithuanian output whose own lowering depends on what
-  follows the first codepoint, not just the codepoint's own value).
-  0 is a safe "no context" sentinel: it is never a real first
-  codepoint of any template text. }
+{ ADR-0030: Unicode's Final_Sigma condition -- Sigma ($03A3) lowers to
+  final form $03C2 rather than $03C3 when preceded by a cased letter
+  (skipping case-ignorable codepoints) and NOT followed by one. Operates
+  on W, the pre-case-mapping decoded run, since the condition is defined
+  on the string being cased, not the lowered result.
+  PrecedingCp (0 = none) seeds the backward scan when it runs off W's
+  start -- used only by Utf8Capitalize, so a Σ right after the string's
+  first codepoint can see that codepoint as context without re-running
+  it through CaseFunc/a locale exception a second time (an earlier fix
+  that did re-run it corrupted Turkish/Lithuanian output). 0 is a safe
+  sentinel: never a real first codepoint of template text. }
 function NeedsFinalSigma(const W: UnicodeString; I: Integer; PrecedingCp: Cardinal): Boolean;
 var
   J: Integer;
@@ -600,13 +539,11 @@ end;
 
 { ADR-0030: case-maps one already-decoded run, folding in the two
   unconditional SpecialCasing fixes on top of CaseFunc's plain 1:1
-  mapping -- Greek final sigma on the way down (stays 1:1, so it's a
-  same-length in-place fixup) and German sharp-s expansion on the way
-  up (changes length, so it's a rebuild). Shared by both of
-  Utf8MapCase's call sites so the two can't drift apart. PrecedingCp
-  (0 = none) is forwarded to NeedsFinalSigma only -- it never reaches
-  ApplyCasingException or CaseFunc, so it can never re-trigger a
-  locale exception or re-map the codepoint it describes. }
+  mapping -- Greek final sigma on the way down (same-length in-place
+  fixup) and German sharp-s expansion on the way up (changes length,
+  so a rebuild). Shared by both of Utf8MapCase's call sites so they
+  can't drift apart. PrecedingCp (0 = none) is forwarded to
+  NeedsFinalSigma only, never to ApplyCasingException/CaseFunc. }
 function MapCaseRun(const W: UnicodeString; CaseFunc: TUnicodeCaseFunc; ToUpper: Boolean; const NormLocale: string; PrecedingCp: Cardinal): UnicodeString;
 var
   RunW, WRes, Expanded: UnicodeString;
@@ -624,12 +561,9 @@ begin
             WRes[I] := WideChar($03C2) // ς
           else
             WRes[I] := WideChar($03C3); // σ
-    // ADR-0030: Turkish/Azeri dotted İ -> plain 'i' (one char, no
-    // extra dot) is already correct via the default simple mapping
-    // UnicodeToLower gives it -- ApplyCasingException's tr/az branch
-    // never touches $0130 at all, so this unconditional expansion
-    // must be skipped under those two locales or it would wrongly
-    // add a dot SpecialCasing.txt's own tr/az lines don't call for.
+    // ADR-0030: skip under tr/az -- İ -> plain 'i' is already correct
+    // there via the default mapping; this expansion would wrongly add
+    // a dot SpecialCasing.txt's tr/az lines don't call for.
     if (Pos(WideChar($0130), RunW) > 0) and (NormLocale <> 'tr') and (NormLocale <> 'az') then
     begin
       Expanded := '';
@@ -655,17 +589,13 @@ begin
 end;
 
 { Applies CaseFunc to every maximal run of well-formed UTF-8 in S,
-  copying any invalid byte through unchanged rather than letting it be
-  reinterpreted as a Latin-1 codepoint and case-mapped into something
-  else entirely (e.g. a lone $B5 would otherwise become U+00B5 MICRO
-  SIGN, which uppercases to Greek U+039C). NormLocale is already
-  normalized (NormalizeLocale); ApplyCasingException itself is a no-op
-  for any value it doesn't recognize, so this never needs its own
-  "is this a known locale" check. PrecedingCp (0 = none, ADR-0030) is
-  passed to MapCaseRun only for the run that starts at S's own
-  position 1 -- it seeds Final_Sigma context for a caller's own
-  preceding codepoint (see Utf8Capitalize), which is only meaningful
-  at the very start of S. }
+  copying any invalid byte through unchanged (not reinterpreted as a
+  Latin-1 codepoint, e.g. a lone $B5 could otherwise become U+00B5
+  MICRO SIGN and uppercase to Greek U+039C). NormLocale is already
+  normalized. PrecedingCp (0 = none, ADR-0030) is passed to MapCaseRun
+  only for the run starting at S's position 1 -- it seeds Final_Sigma
+  context for a caller's preceding codepoint (Utf8Capitalize), only
+  meaningful at S's very start. }
 function Utf8MapCase(const S: string; CaseFunc: TUnicodeCaseFunc; ToUpper: Boolean; const NormLocale: string; PrecedingCp: Cardinal): string;
 var
   Len, Pos, RunStart, CharLen: Integer;
@@ -718,29 +648,20 @@ end;
 
 { ADR-0030: internal helper used only by Utf8Capitalize, to lower a
   string's remainder while seeding Final_Sigma context from a
-  codepoint that precedes it but isn't itself part of the string being
-  lowered (the first codepoint Utf8Capitalize has already handled
-  separately). Not part of the public interface -- no upstream filter
-  needs this, and Utf8Title deliberately does NOT use it, since
-  upstream's own do_title resets context at each word's first
-  character (see Utf8Title's doc comment). }
+  preceding codepoint not itself part of the string being lowered.
+  Not public -- Utf8Title deliberately doesn't use it, since do_title
+  resets context at each word's first character. }
 function Utf8LowerCaseWithPrecedingContext(const S: string; const Locale: string; PrecedingCp: Cardinal): string;
 begin
   Result := Utf8MapCase(S, @UnicodeToLower, False, NormalizeLocale(Locale), PrecedingCp);
 end;
 
-{ ADR-0029: true Unicode titlecase for the handful of codepoints where
-  it genuinely differs from plain uppercase -- the Latin digraphs used
-  in Serbian/Croatian (and Czech/Slovak dz) orthography, each a triple
-  of (all-caps, titlecase, lowercase) codepoints sharing one titlecase
-  form (confirmed against UnicodeData.txt's own title-mapping field,
-  not assumed). Returns 0 ("no override, use plain uppercase") for
-  everything else, which is every other codepoint Unicode defines,
-  including the ~30 Greek "prosgegrammeni" letters where titlecase
-  also differs from uppercase -- deliberately not covered, same
-  "practical core, not the full property" choice ADR-0027 already made
-  for Lithuanian's Soft_Dotted, since no European language in practice
-  needs those. }
+{ ADR-0029: true Unicode titlecase for the Latin digraphs used in
+  Serbian/Croatian (and Czech/Slovak dz) orthography, each a triple of
+  (all-caps, titlecase, lowercase) codepoints sharing one titlecase
+  form. Returns 0 ("use plain uppercase") for everything else,
+  including the ~30 Greek "prosgegrammeni" letters -- deliberately not
+  covered, same practical-core choice as ADR-0027's Soft_Dotted. }
 function GetTitlecaseOverride(Cp: Cardinal): Cardinal;
 begin
   case Cp of
@@ -753,17 +674,11 @@ begin
   end;
 end;
 
-{ ADR-0031: Dutch "ij" digraph title-casing -- a *language*-level
-  divergence (Locale = 'nl'), independent of the TitlecaseWords flag.
-  Checked at the ASCII byte level deliberately, not via codepoint
-  decoding: real Dutch text spells this with plain ASCII i/I followed
-  by j/J, never with the precomposed ĳ/Ĳ (U+0133/U+0132), which already
-  round-trips correctly through unicodedata's ordinary 1:1 mapping and
-  must NOT be handled here too (that would double-apply the rule to a
-  single codepoint that doesn't need it). Matches only a genuinely
-  adjacent "ij"/"Ij"/"iJ"/"IJ" pair -- "i-j" (split by a delimiter into
-  two separate Utf8Title tokens before this is ever called) never
-  reaches here as one unit, so it can't be mistaken for the digraph. }
+{ ADR-0031: Dutch "ij" digraph title-casing (Locale = 'nl'), language-
+  level, independent of TitlecaseWords. Checked at the ASCII byte
+  level deliberately: real Dutch text spells this with plain i/I + j/J,
+  never the precomposed ĳ/Ĳ (which already round-trips correctly via
+  unicodedata's ordinary mapping and must not be double-handled here). }
 function StartsWithDutchIJ(const S: string): Boolean;
 begin
   Result := (Length(S) >= 2) and
@@ -784,9 +699,8 @@ begin
   end;
   if (NormalizeLocale(Locale) = 'nl') and StartsWithDutchIJ(S) then
   begin
-    // ADR-0031: both letters of the digraph capitalize; the second
-    // ('j'/'J', $006A) is what Utf8LowerCaseWithPrecedingContext below
-    // sees as PrecedingCp, same role FirstCp plays in the ordinary path.
+    // ADR-0031: both letters capitalize; 'j'/'J' ($006A) becomes
+    // PrecedingCp below, same role FirstCp plays in the ordinary path.
     Result := 'IJ' + Utf8LowerCaseWithPrecedingContext(
       Copy(S, 3, Length(S) - 2), Locale, $006A);
     Exit;
@@ -803,31 +717,21 @@ begin
   end
   else
     FirstPart := Utf8UpperCase(Copy(S, 1, CharLen), Locale);
-  // ADR-0030: real str.capitalize() lowers the remainder as one slice
-  // of the ORIGINAL string, so a Final_Sigma Σ right after the first
-  // letter still sees that letter as preceding context (ground-truthed:
-  // "ΑΣ".capitalize() == "Ας", not "Ασ" -- unlike |title below, which
-  // genuinely resets context at each word's own first character, a
-  // real upstream quirk, not a Ginger one). Seed that context from the
-  // ORIGINAL first codepoint without re-running it through CaseFunc or
-  // any locale exception a second time -- an earlier version of this
-  // fix did re-lower the first codepoint (to measure and strip it) and
-  // corrupted Turkish/Lithuanian output whose own lowering depends on
-  // what follows the first codepoint, not just the codepoint's own
-  // value (e.g. Turkish 'I' + a combining dot above lowers to a single
-  // plain 'i', not to 'ı' the way lowering 'I' alone would).
+  // ADR-0030: str.capitalize() lowers the remainder as one slice of the
+  // original string, so a Final_Sigma Σ right after the first letter
+  // still sees it as preceding context ("ΑΣ".capitalize() == "Ας", not
+  // "Ασ" -- unlike |title, which resets context per word). Seed that
+  // context from the original first codepoint without re-running it
+  // through CaseFunc/a locale exception a second time -- re-lowering it
+  // corrupted Turkish/Lithuanian output, whose lowering depends on what
+  // follows the first codepoint, not just its own value.
   Result := FirstPart + Utf8LowerCaseWithPrecedingContext(RestPart, Locale, FirstCp);
 end;
 
-{ Python's \s (what upstream's _word_beginning_split_re actually
-  matches, confirmed by enumerating it directly rather than assumed
-  equal to Unicode's White_Space property) includes the ASCII
-  information-separator controls $1C-$1F, not just the common
-  whitespace bytes -- included here since they're free to check at the
-  byte level. Non-ASCII members of that same \s set (NBSP U+00A0, the
-  U+2000-U+200A/U+2028/U+2029/U+202F/U+205F space separators) are NOT
-  covered: see Utf8Title's own doc comment and ADR-0029's Consequences
-  for why this is a documented limitation rather than fixed here. }
+{ Python's \s (upstream's _word_beginning_split_re) includes the ASCII
+  information-separator controls $1C-$1F, not just common whitespace.
+  Non-ASCII \s members (NBSP, U+2000-U+200A/2028/2029/202F/205F) are
+  NOT covered -- a documented limitation (ADR-0029's Consequences). }
 function IsTitleDelimByte(B: Byte): Boolean;
 begin
   Result := (B = Ord('-')) or (B = Ord(' ')) or (B = 9) or (B = 10) or
@@ -852,28 +756,21 @@ begin
     while (I <= Len) and (IsTitleDelimByte(Byte(S[I])) = InDelim) do
       Inc(I);
     Token := Copy(S, Start, I - Start);
-    // ADR-0031: Dutch "ij" titlecases to "IJ" (both letters capital)
-    // regardless of TitlecaseWords -- a language-level divergence, not
-    // the word-level one that flag controls (see this function's own
-    // doc comment and Utf8Capitalize, which has the same check).
+    // ADR-0031: Dutch "ij" titlecases to "IJ" regardless of
+    // TitlecaseWords -- language-level, not the flag's word-level rule.
     IsDutchIJ := (NormLocale = 'nl') and StartsWithDutchIJ(Token);
     if IsDutchIJ then
       Result := Result + 'IJ' + Utf8LowerCaseWithPrecedingContext(
         Copy(Token, 3, Length(Token) - 2), Locale, $006A)
     else if TitlecaseWords then
-      // ADR-0031: the opt-in divergence itself -- capitalize this word
-      // the way |capitalize capitalizes a whole string, instead of
-      // upstream's plain item[0].upper(). Harmless on a delimiter
-      // token ('-'/' '/etc. have no case either way).
+      // ADR-0031: capitalize this word the way |capitalize does,
+      // instead of upstream's plain item[0].upper().
       Result := Result + Utf8Capitalize(Token, Locale)
     else
     begin
-      // Every token's first codepoint uppercases, the rest lowercases
-      // -- including delimiter tokens, a no-op there since '-'/' '/
-      // '('/etc. have no case. Plain uppercase, not Utf8Capitalize's
-      // titlecase override: upstream's do_title genuinely uses
-      // item[0].upper(), not str.title(), per word (see this
-      // function's own doc comment).
+      // Plain uppercase of the first codepoint, not Utf8Capitalize's
+      // titlecase override: upstream's do_title uses item[0].upper(),
+      // not str.title(), per word.
       DecodeOne(Token, 1, CharLen);
       RestPart := Copy(Token, CharLen + 1, Length(Token) - CharLen);
       FirstPart := Utf8UpperCase(Copy(Token, 1, CharLen), Locale);

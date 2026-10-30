@@ -11,23 +11,16 @@ uses
 type
   EGingerTemplateParseError = class(Exception);
 
-// Parses a full template source into a flat top-level node list (the
-// implicit root "body"). {% if/elif/else/endif %}, {% for ... in ...
-// [if test] [recursive] / else / endfor %} (ADR-0032/0033),
-// {% set name = expr %} / {% set name %}...{% endset %},
-// and {% with name=expr, ... %}...{% endwith %} are recognized; any other
-// {% ... %} keyword is a parse error (not yet implemented).
-// TrimBlocks/LstripBlocks (ADR-0037) thread straight through to
-// GingerLex; both default False, matching every pre-existing call site.
+// Parses a full template source into a flat top-level node list. Any
+// unrecognized {% ... %} keyword is a parse error. TrimBlocks/LstripBlocks
+// (ADR-0037) thread straight through to GingerLex, both defaulting False.
 function GingerParseTemplate(const Source: string; TrimBlocks: Boolean = False;
   LstripBlocks: Boolean = False): TGingerTplNodeArray;
 
 implementation
 
 // '(' also ends the keyword, not just whitespace -- {% call(user) f() %}
-// has no space between "call" and its param list (ADR-0010), unlike every
-// other keyword here, which is always followed by a space before anything
-// else can start.
+// has no space between "call" and its param list (ADR-0010).
 function FirstWord(const S: string): string;
 var
   I: Integer;
@@ -99,9 +92,8 @@ begin
 end;
 
 // ADR-0050: locates the top-level "=" marking the end of a "set"
-// statement's target list -- not "==" (a distinct op token, never
-// matched here) and not an "=" nested inside a call/list/dict literal
-// on either side.
+// statement's target list -- never "==", never one nested inside a
+// call/list/dict literal.
 function FindTopLevelEquals(const Tokens: TGingerExprTokenArray): Integer;
 var
   I, Depth: Integer;
@@ -306,22 +298,11 @@ begin
               Append(ParseFilterBlock)
             else if Keyword = 'print' then
             begin
-              // ADR-0051: ground-truthed against real Jinja's own
-              // parse_print -- "{% print %}" is pure sugar for zero or
-              // more plain output nodes (nodes.Output), comma-separated,
-              // each with no separator in between ("{% print a, b %}"
-              // renders exactly like "{{ a }}{{ b }}", concatenated, not
-              // like a tuple or a joined list). Reusing TGingerTplOutput
-              // directly means every existing walker that already
-              // handles "{{ }}" (autoescape, TplNodesReferenceName, ...)
-              // handles "{% print %}" too, with no new wiring. Ground-
-              // truthed: bare "{% print %}" renders '' (parse_print's own
-              // loop runs zero times) -- no "expected an expression"
-              // error here, unlike a bare "{{ }}". A trailing comma
-              // ("{% print 1, %}") still raises, but for free: the empty
-              // trailing segment SplitTopLevelCommas produces fails to
-              // parse as an expression on its own, same as upstream's
-              // own "expect(comma)" then immediate end-of-block.
+              // ADR-0051: "{% print %}" is pure sugar for zero or more
+              // plain output nodes, comma-separated, each concatenated
+              // with no separator ("{% print a, b %}" == "{{ a }}{{ b }}").
+              // Reusing TGingerTplOutput means every existing walker
+              // handles it for free. Bare "{% print %}" renders ''.
               PrintTokens := GingerLexExpr(RestAfterFirstWord(Cur.Value));
               PrintSegments := SplitTopLevelCommas(PrintTokens);
               for PrintI := 0 to High(PrintSegments) do
@@ -439,7 +420,7 @@ begin
     Fail('expected "in" in a "for" loop header');
 
   // One or more comma-separated names ("for a, b, c in ...", ADR-0019
-  // tuple unpacking) -- each must be a single bare name.
+  // tuple unpacking), each a single bare name.
   VarTokens := Copy(HeaderTokens, 0, InIdx);
   SetLength(VarTokens, Length(VarTokens) + 1);
   VarTokens[High(VarTokens)] := HeaderTokens[High(HeaderTokens)]; // etkEOF, for SplitTopLevelCommas
@@ -458,14 +439,9 @@ begin
   Node := TGingerTplFor.Create;
   try
     Node.VarNames := VarNames;
-    // ADR-0032: parsed left to right, exactly like Jinja's own
-    // recursive-descent parser, rather than pre-scanning for the keywords
-    // "if"/"recursive" -- a blind scan can't tell the structural
-    // "recursive" flag from a test expression that's just the bare name
-    // "recursive" (e.g. a boolean variable). GingerParseIterableTokens
-    // parses with WithCondExpr=False, so a bare "if" here always
-    // introduces the inline filter clause below, never a ternary -- same
-    // as Jinja's parse_tuple(with_condexpr=False, ...) for the iterable.
+    // ADR-0032: parsed left to right rather than pre-scanning, since a
+    // blind scan can't tell the structural "recursive" flag from a test
+    // expression that's just the bare name "recursive".
     Node.Iterable := GingerParseIterableTokens(IterableTokens, EndPos);
     AfterIterable := Copy(IterableTokens, EndPos, Length(IterableTokens) - EndPos);
 
@@ -536,12 +512,9 @@ begin
       TargetTokens[High(TargetTokens)] := HeaderTokens[High(HeaderTokens)]; // etkEOF, for SplitTopLevelCommas
     end;
 
-    // ADR-0050: one or more comma-separated names ("set a, b = ...")
-    // for tuple-target unpacking, ground-truthed against real Jinja --
-    // each target must be a single bare name when there's more than
-    // one of them; combining a namespace-attribute target with
-    // tuple-unpacking (real Jinja accepts "{% set ns.x, b = 1, 2 %}")
-    // is an accepted, documented gap here, not implemented.
+    // ADR-0050: one or more comma-separated names ("set a, b = ...") for
+    // tuple-target unpacking; combining a namespace-attribute target with
+    // tuple-unpacking is an accepted, documented gap, not implemented.
     TargetSegments := SplitTopLevelCommas(TargetTokens);
     SetLength(VarNames, Length(TargetSegments));
     for I := 0 to High(TargetSegments) do
@@ -551,13 +524,8 @@ begin
       VarNames[I] := TargetSegments[I][0].Text;
 
       // ADR-0039: {% set name.attr ... %} -- a namespace attribute
-      // target. Only one dot level is accepted, same as real Jinja --
-      // ground-truthed: "{% set ns.a.b = 2 %}" is a parse error there
-      // too ("expected token 'end of statement block', got '.'"), so a
-      // second "." here falls straight through to the same "expected
-      // '='" Fail below as the NEXT token after the attribute name,
-      // matching that shape closely enough (exact wording isn't pinned
-      // by any test -- this is an error path, not an output value).
+      // target. Only one dot level is accepted, same as real Jinja;
+      // a second "." falls through to the same "expected '='" Fail below.
       if High(TargetSegments[I]) > 1 then
       begin
         if Length(TargetSegments) > 1 then
@@ -654,9 +622,8 @@ begin
 end;
 
 // ADR-0048: "$filter" is the reserved operand name GingerRender.pas binds
-// Body's own rendered text to -- never producible from real template
-// source (the "$" isn't a valid identifier character anywhere in
-// GingerExprLexer.pas), so it can never collide with a real variable.
+// Body's rendered text to -- "$" isn't a valid identifier character, so
+// it can never collide with a real variable.
 function TTplParser.ParseFilterBlock: TGingerTplNode;
 var
   Node: TGingerTplFilterBlock;
@@ -688,8 +655,8 @@ begin
   if HeaderTokens[0].Kind <> etkName then
     Fail('expected a name after "block"');
   // "scoped" is accepted and ignored: a Ginger block already sees
-  // whatever's in scope at its render site unconditionally (ADR-0007),
-  // so there is no restricted-scope case for "scoped" to lift (ADR-0012).
+  // whatever's in scope unconditionally (ADR-0007), so there's no
+  // restricted-scope case for "scoped" to lift (ADR-0012).
   if (HeaderTokens[1].Kind = etkName) and (HeaderTokens[1].Text = 'scoped') then
   begin
     if HeaderTokens[2].Kind <> etkEOF then
@@ -856,12 +823,9 @@ begin
       SegTokens := Segments[I];
       if (High(SegTokens) < 0) or (SegTokens[0].Kind <> etkName) then
         Fail('expected a name in "from ... import"');
-      // ADR-0035: ground-truthed as a pure parse-time check, independent
-      // of whether the named template even exists -- upstream's own
-      // TemplateAssertionError fires on the *source* name being
-      // imported, never the local alias (`import pub as _p` is fine;
-      // `import _m as y` still raises), so this must run against
-      // SegTokens[0].Text, not whatever alias follows.
+      // ADR-0035: a pure parse-time check against the *source* name
+      // being imported, never the local alias (`import pub as _p` is
+      // fine; `import _m as y` still raises).
       if (Length(SegTokens[0].Text) > 0) and (SegTokens[0].Text[1] = '_') then
         Fail('names starting with an underscore cannot be imported');
       SetLength(Node.ImportNames, Length(Node.ImportNames) + 1);
@@ -970,19 +934,11 @@ begin
   Result := Node;
 end;
 
-// Real Jinja raises "block 'name' defined twice" at compile time
-// whenever the same block name appears more than once anywhere in one
-// template's own tree -- including nested inside if/for/with/set's
-// block form and inside another block's own body -- without ever
-// evaluating which branch would actually run at render time (verified
-// against jinja2/compiler.py's visit_Template, which walks
-// node.find_all(nodes.Block) unconditionally). ADR-0008 assumed
-// "first occurrence wins" instead, without checking upstream, and
-// that assumption masked a real bug once ADR-0014 added
-// RegisterOwnBlocks: a *standalone*, non-extending template with a
-// duplicate name split across an if/else used to silently always
-// render whichever branch's body text came first, regardless of
-// which branch the condition actually picked (ADR-0017).
+// Real Jinja raises "block 'name' defined twice" whenever the same block
+// name appears more than once anywhere in one template's tree, including
+// nested inside if/for/with/set. ADR-0008 assumed "first occurrence wins"
+// instead, which masked a real bug once ADR-0014 added RegisterOwnBlocks
+// (ADR-0017).
 procedure CheckNoDuplicateBlockNames(const Nodes: TGingerTplNodeArray);
 var
   Seen: array of string;
@@ -1028,21 +984,12 @@ begin
   Walk(Nodes);
 end;
 
-// Moves this template's own *top-level* {% macro %}/{% import %}/
-// {% from import %}/{% set %} (either form) nodes out of Nodes and
-// into Ext.Preamble, nilling the moved slots so a later
-// FreeTplNodes(Nodes) does not double-free them. Deliberately not
-// recursive -- a macro/import/set nested inside an if/for/with here
-// is still ordinary non-block content once the template extends
-// something, discarded exactly as before (ADR-0018 only restores the
-// top-level case real Jinja templates actually rely on: "extend
-// layout, then {% from "forms" import field %}, then call it inside
-// a block" and "{% extends "layout" %}{% set active_page = ... %}").
-// Must run *after* CollectBlocks has already moved any {% block %}
-// nested inside a block-form {% set %}'s Body out to Ext -- otherwise
-// moving that set node here first would take the nested block with
-// it, dropping it from the override chain entirely (the bug the
-// ADR-0018 fix corrected; see ParseExtends's call order).
+// Moves this template's own top-level {% macro %}/{% import %}/
+// {% from import %}/{% set %} nodes out of Nodes and into Ext.Preamble,
+// nilling the moved slots. Deliberately not recursive -- a nested
+// macro/import/set is still ordinary non-block content once the
+// template extends something (ADR-0018). Must run after CollectBlocks,
+// which moves nested {% block %}s out first.
 procedure ExtractPreamble(Nodes: TGingerTplNodeArray; Ext: TGingerTplExtends);
 var
   I: Integer;
@@ -1057,23 +1004,13 @@ begin
     end;
 end;
 
-// Recursively finds every {% block %} in Nodes -- including ones nested
-// inside {% if %}/{% for %}/{% with %}/{% set %}'s block form, and
-// inside another {% block %}'s own body (ADR-0012) -- and moves each
-// one's Body into Ext's (BlockNames, BlockBodies), consuming it (Body
-// set to nil) so Nodes can still be freed safely afterwards.
+// Recursively finds every {% block %} in Nodes, including ones nested
+// inside if/for/with/set and inside another block's own body (ADR-0012),
+// and moves each one's Body into Ext's (BlockNames, BlockBodies).
 //
-// The AlreadyHave branch below is dead code as of ADR-0017: a name
-// repeating anywhere in one template, if/else branches included, is
-// now a parse-time error (CheckNoDuplicateBlockNames, called before
-// this), matching real Jinja's own "block 'name' defined twice" --
-// not the "first occurrence wins" this comment originally described
-// and ADR-0008 originally decided, which was never checked against
-// upstream and turned out to be wrong. Left in as a defensive
-// fallback; kept, not removed, since CheckNoDuplicateBlockNames and
-// this function's own traversal are two separate walks and any future
-// change to either should fail safe rather than silently reintroduce
-// the bug ADR-0017 fixed.
+// The AlreadyHave branch below is dead code as of ADR-0017 (a repeated
+// name is now a parse-time error via CheckNoDuplicateBlockNames) --
+// left in as a defensive fallback in case the two walks ever diverge.
 procedure CollectBlocks(const Nodes: TGingerTplNodeArray; Ext: TGingerTplExtends);
 var
   I, J: Integer;
@@ -1098,12 +1035,9 @@ begin
         SetLength(Ext.BlockBodies, Length(Ext.BlockBodies) + 1);
         Ext.BlockNames[High(Ext.BlockNames)] := Blk.BlockName;
         Ext.BlockBodies[High(Ext.BlockBodies)] := Blk.Body;
-        // A block nested inside this one (block-inside-block, ADR-0012)
-        // still needs its own chance to be collected under *its* name --
-        // Ext.BlockBodies[...] is the same array Blk.Body already is
-        // (dynamic array assignment shares the reference), so this
-        // walks the body Ext now owns, before Blk's own reference to it
-        // is cleared below.
+        // A block nested inside this one (ADR-0012) still needs its own
+        // chance to be collected -- Ext.BlockBodies[...] shares the same
+        // array reference as Blk.Body, so this walks the body Ext now owns.
         CollectBlocks(Ext.BlockBodies[High(Ext.BlockBodies)], Ext);
         Blk.Body := nil; // ownership moved into Ext; avoid a double free
       end
@@ -1145,20 +1079,12 @@ begin
     Advance;
     Rest := ParseBody([], StopKW);
     CheckNoDuplicateBlockNames(Rest);
-    // Anything other than a {% block %} -- found anywhere, including
-    // nested inside if/for -- produces no output once a template extends
-    // something (ADR-0007/0008), so the whole tree is freed once every
-    // block body has been moved out of it.
+    // Anything other than a {% block %}, found anywhere, produces no
+    // output once a template extends something (ADR-0007/0008).
     CollectBlocks(Rest, Node);
-    // Must run *after* CollectBlocks: a block-form {% set %} (e.g.
-    // "{% set wrapper %}[...{% block inner %}...{% endblock %}...]
-    // {% endset %}") can have a {% block %} nested in its own Body.
-    // CollectBlocks already finds and moves that out (nilling just
-    // that slot, leaving the set node and its surrounding literal
-    // content otherwise intact) before ExtractPreamble ever sees the
-    // set node, so moving the now-block-free set node into the
-    // preamble here cannot drop that nested block from the override
-    // chain (ADR-0018 fix -- running this first was a real bug).
+    // Must run after CollectBlocks: a block-form {% set %} can have a
+    // {% block %} nested in its own Body, which CollectBlocks moves out
+    // first -- running this before that was a real bug (ADR-0018 fix).
     ExtractPreamble(Rest, Node);
     FreeTplNodes(Rest);
   except

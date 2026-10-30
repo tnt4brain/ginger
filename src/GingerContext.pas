@@ -22,26 +22,16 @@ type
   end;
   TGingerEnvGlobalArray = array of TGingerEnvGlobalEntry;
 
-  // TGingerEnvironment.RegisterFilter/RegisterEvalCtxFilter/RegisterTest
-  // (GingerLoader.pas) close over TGingerEnvFilterArray/
-  // TGingerEnvEvalCtxFilterArray/TGingerEnvTestArray -- declared in
-  // GingerFilters.pas (ADR-0053), not here, since
-  // TGingerEnvAwareFilterFunc there needs to reference these same array
-  // types without a unit-dependency cycle (GingerContext depends on
-  // GingerFilters, not the other way round). This unit's own uses
-  // clause above already pulls them in.
+  // TGingerEnvFilterArray/TGingerEnvEvalCtxFilterArray/TGingerEnvTestArray
+  // live in GingerFilters.pas (ADR-0053), not here, to avoid a
+  // unit-dependency cycle; this unit's uses clause pulls them in.
 
-  // ADR-0024: the escaping decision baked in wherever {{ }}/the "~"
-  // concat operator syntactically sit, kept separate from Autoescape
-  // (below) -- mirrors upstream's frame.eval_ctx (lexical, compile-time)
-  // vs context.eval_ctx (runtime) split, needed because a macro/
-  // caller()/block body's *own* output statements must escape according
-  // to where that body was written, while the Safe-wrap decision for
-  // its *return value*, and any filter it calls, must still use
-  // whatever is live at the call site (ADR-0024 Consequences). laDefer
-  // (the zero value, so an unset Ctx defaults to it) means no literal-
-  // valued {% autoescape %} is lexically active here -- fall through to
-  // Autoescape, matching every template before this ADR exactly.
+  // ADR-0024: the escaping decision baked in wherever {{ }}/"~" sit,
+  // kept separate from Autoescape (below) -- a macro/caller()/block
+  // body's own output escapes per where it was written, while its
+  // return value and any filter it calls use the live call site.
+  // laDefer (the zero value) means no literal {% autoescape %} is
+  // lexically active -- fall through to Autoescape.
   TGingerLexicalAutoescape = (laDefer, laTrue, laFalse);
 
   // What HideFramesAbove set aside, for UnhideFrames to put back (ADR-0010).
@@ -58,170 +48,101 @@ type
   private
     Frames: array of TGingerValueArray; // parallel to FrameNames
     FrameNames: array of array of string;
-    // A macro's callable (ADR-0009) must outlive the single RenderBody
-    // call that defines it -- it stays reachable for as long as its
-    // {% macro %} binding does, which is the lifetime of the frame that
-    // binding lives in, not of any particular render call. Owning it here
-    // and freeing it when that same frame pops ties the two lifetimes
-    // together exactly, with no separate bookkeeping anywhere else.
+    // A macro's callable (ADR-0009) must outlive the RenderBody call
+    // that defines it; owning it here ties its lifetime to the frame
+    // its {% macro %} binding lives in.
     OwnedObjects: array of array of TObject;
     // Names of templates currently being loaded via {% include %}/
     // {% extends %}/{% import %}/{% from import %}, outermost first --
-    // not a "visited" set, a stack, so the same template included twice
-    // in a row (a loop body, say) is never mistaken for a cycle; only
-    // genuinely unbounded nesting (a real cycle, or just a very deep
-    // chain) trips MaxLoadDepth (ADR-0011).
+    // a stack, not a "visited" set, so the same template included twice
+    // in a row isn't mistaken for a cycle; only unbounded nesting trips
+    // MaxLoadDepth (ADR-0011).
     LoadChain: array of string;
   public
-    // ADR-0039: which frame OwnObjectAtRoot actually owns into -- the
-    // frame GingerRenderTemplate's outermost caller (RenderOf,
-    // TGingerEnvironment.RenderTemplate, or a fresh {% import %}
-    // ModuleCtx) pushed for THIS render, captured once per outermost
-    // entry (RenderEntryDepth transitioning 0 -> 1) by
-    // GingerRenderTemplate itself (GingerRender.pas). Frame 0 is only
-    // that frame when Ctx had no frames of its own before the render
-    // started -- a caller that does Ctx.SetVar(...) (which auto-pushes
-    // a persistent frame 0) before calling RenderTemplate would
-    // otherwise make every render's Binders pile up on that frame
-    // forever instead of being freed when each render ends (caught by
-    // advisor before this shipped: the test suite's own RenderOf always
-    // starts from an empty Ctx, so index 0 happened to be right there
-    // and this regression was invisible to it).
+    // ADR-0039: which frame OwnObjectAtRoot owns into -- the frame the
+    // outermost caller pushed for THIS render, captured once per
+    // outermost entry. Never frame 0 unconditionally: a caller that
+    // already pushed a persistent frame 0 before rendering would
+    // otherwise leak Binders onto it forever instead of freeing them.
     RenderRootFrame: Integer;
     // ADR-0021: whether {{ output }} HTML-escapes a non-Safe gvString.
-    // Defaults False (object fields are always zero-initialized on
-    // Create). Lives on Ctx, not the environment, since RenderOf and
-    // other direct GingerRenderTemplate callers bypass
-    // TGingerEnvironment entirely.
+    // Defaults False. Lives on Ctx, not the environment, since RenderOf
+    // and other direct callers bypass TGingerEnvironment entirely.
     Autoescape: Boolean;
-    // ADR-0027: a deliberate Ginger-only extension, no upstream
-    // Jinja equivalent (real Jinja's |upper/|lower take no locale
-    // argument at all). Defaults to '' (locale-independent default
-    // Unicode casing). Recognized by |upper/|lower
-    // (GingerFilters.pas/GingerUtf8.pas), case-insensitive with an
-    // optional -REGION/_REGION subtag stripped: 'tr'/'az' (the
-    // classic "Turkish I" exceptions: plain ASCII 'I' lowers to 'ı',
-    // 'i' uppers to 'İ') and 'lt' (Lithuanian's dot-preservation
-    // rules around i/j/į). ADR-0031 adds 'nl' -- unlike tr/az/lt, this
-    // one is a DELIBERATE DIVERGENCE from Jinja2, not a parity fix,
-    // and only affects |title/|capitalize (Dutch orthography has no
-    // |upper/|lower exception). Any other value behaves like ''.
+    // ADR-0027: a deliberate Ginger-only extension (real Jinja's
+    // |upper/|lower take no locale argument). Defaults to '' (locale-
+    // independent). Recognizes 'tr'/'az'/'lt' casing exceptions; ADR-0031
+    // adds 'nl' (a deliberate divergence, |title/|capitalize only).
     Locale: string;
-    // ADR-0031: a deliberate, opt-in divergence from upstream Jinja2's
-    // |title (real Jinja's do_title plain-uppercases each word's first
-    // character; this flag instead makes |title capitalize each word
-    // the way |capitalize does -- true Unicode titlecase for the
-    // handful of codepoints where that differs). Defaults False, so
-    // every template matches upstream byte-for-byte until a template
-    // author turns this on deliberately. See GingerUtf8.Utf8Title and
-    // docs/adr/0031-opt-in-unicode-titlecase.md.
+    // ADR-0031: a deliberate, opt-in divergence from upstream |title --
+    // makes |title use true Unicode titlecase (like |capitalize) instead
+    // of plain uppercasing. Defaults False. See GingerUtf8.Utf8Title.
     TitlecaseWords: Boolean;
-    // A dynamic array is a reference (FPC refcounts the underlying
-    // storage), so assigning TGingerEnvironment's own array onto this
-    // field -- here and into a fresh {% import %} ModuleCtx alongside
-    // Locale/Autoescape/TitlecaseWords above -- shares it rather than
-    // copying it; nothing here ever mutates it in place.
-    // TGingerEnvironment.RegisterGlobal appends to the environment's own
-    // array; GingerLookupGlobal (GingerGlobals.pas) checks it as an
-    // extra fallback, after the hardcoded six, so a render driven
-    // directly through GingerRenderTemplate (no TGingerEnvironment at
-    // all) simply sees an empty array here and behaves exactly as before.
+    // A dynamic array is a reference (FPC refcounts it), so assigning
+    // TGingerEnvironment's own array here shares it rather than copying;
+    // nothing here mutates it in place. GingerLookupGlobal checks
+    // EnvGlobals as a fallback after the hardcoded six.
     EnvGlobals: TGingerEnvGlobalArray;
-    // Same sharing/propagation story as EnvGlobals immediately above,
-    // for TGingerEnvironment.RegisterFilter/RegisterEvalCtxFilter/
-    // RegisterTest -- GingerEval.pas's TGingerFilter/TGingerTest
-    // dispatch checks these first (so an Environment-registered filter
-    // or test can shadow a process-wide one of the same name, same as
-    // EnvGlobals can shadow one of the hardcoded six), falling back to
-    // GingerFilters.pas's own process-wide GingerLookupFilter/
-    // GingerLookupEvalCtxFilter/GingerLookupTest only when no match is
-    // found here. GingerDispatchFilterByName (GingerFilters.pas, used
-    // by |map('name')/|select(...)/|reject(...)'s by-name mode) has no
-    // Ctx available and does NOT consult these -- an accepted, documented
-    // gap, not an oversight (see the ADR for this feature).
+    // Same sharing/propagation story as EnvGlobals above, for
+    // TGingerEnvironment.RegisterFilter/RegisterEvalCtxFilter/
+    // RegisterTest (ADR-0053) -- checked first by GingerEval.pas's
+    // dispatch and by GingerDispatchFilterByName's by-name mode.
     EnvFilters: TGingerEnvFilterArray;
     EnvEvalCtxFilters: TGingerEnvEvalCtxFilterArray;
     EnvTests: TGingerEnvTestArray;
     // ADR-0024: see TGingerLexicalAutoescape above. Read only by
     // EffectiveAutoescape below.
     LexicalAutoescape: TGingerLexicalAutoescape;
-    // ADR-0024: the baseline a block body (its primary render or any
-    // super() link) resets LexicalAutoescape to, regardless of where
-    // its {% block %} tag or an ancestor's {% autoescape %} happens to
-    // sit -- upstream compiles every block as its own top-level
-    // function against the template's own root eval_ctx, never an
-    // enclosing tag's. Kept in sync with OutermostBaseline by
-    // GingerRenderTemplate on every entry (GingerRender.pas).
+    // ADR-0024: the baseline a block body resets LexicalAutoescape to,
+    // regardless of where its {% block %} tag or an ancestor's
+    // {% autoescape %} sits. Kept in sync with OutermostBaseline by
+    // GingerRenderTemplate on every entry.
     BlockBaseline: Boolean;
     // ADR-0024: Autoescape as it stood at the outermost
-    // GingerRenderTemplate entry for this Ctx -- captured once (see
-    // RenderEntryDepth) and reused, unchanged, by every nested
-    // {% include %}/{% import %} re-entry, so an included/imported
-    // template's own baseline is never contaminated by whatever
-    // {% autoescape %} region the include/import tag happens to be
-    // dynamically inside at the moment it fires (the same independence
-    // upstream gets from compiling each template against its own
-    // environment.autoescape(name), unrelated to its caller).
+    // GingerRenderTemplate entry for this Ctx -- captured once and
+    // reused, unchanged, by every nested {% include %}/{% import %}
+    // re-entry, so an included/imported template's own baseline is
+    // never contaminated by its dynamic surroundings.
     OutermostBaseline: Boolean;
-    // ADR-0024: how many GingerRenderTemplate calls are currently
-    // nested on this Ctx (include/import each add one; {% extends %}
-    // does not, since it renders within the same call) -- 0 only
-    // before the very first one, which is when OutermostBaseline gets
-    // captured from Autoescape.
+    // ADR-0024: how many GingerRenderTemplate calls are nested on this
+    // Ctx (include/import add one; {% extends %} does not) -- 0 only
+    // before the first one, when OutermostBaseline is captured.
     RenderEntryDepth: Integer;
     // ADR-0024: LexicalAutoescape resolved to a concrete Boolean --
-    // laTrue/laFalse used as-is, laDefer falls through to the live,
-    // dynamic Autoescape. The one thing RenderBody's TGingerTplOutput
-    // case and EvalBinary's "~" branch should ever read.
+    // laTrue/laFalse used as-is, laDefer falls through to live
+    // Autoescape. The one thing output/"~" sites should ever read.
     function EffectiveAutoescape: Boolean;
     destructor Destroy; override;
     procedure PushFrame;
     procedure PopFrame;
     procedure SetVar(const Name: string; const Value: TGingerValue);
     function GetVar(const Name: string): TGingerValue;
-    // A gvDict of FrameIndex's own names/values (not outer frames) --
-    // used to harvest a rendered module's top-level bindings for
-    // {% import %}/{% from import %} (ADR-0009). An out-of-range
-    // FrameIndex yields an empty dict.
+    // A gvDict of FrameIndex's own names/values -- harvests a rendered
+    // module's top-level bindings for {% import %} (ADR-0009).
     function DumpFrame(FrameIndex: Integer): TGingerValue;
     // Obj is freed when the current (innermost) frame is popped -- see
     // OwnedObjects above.
     procedure OwnObject(Obj: TObject);
-    // ADR-0039: Obj is freed when RenderRootFrame (the render's own
-    // root frame, captured once per outermost GingerRenderTemplate
-    // entry and popped only at the very end of that render) is popped
-    // -- not whatever frame happens to be innermost right now. Used by
-    // GingerGlobals.pas's range()/dict()/cycler()/joiner()/namespace()
-    // binders: any of their built objects can be assigned onto a value
-    // that outlives the frame it was created in (most directly, a
-    // namespace attribute set inside a {% for %}/{% with %} body), so
-    // OwnObject's innermost-frame lifetime would leave a dangling
-    // pointer the moment that frame pops -- tying it to the whole
-    // render instead safely over-approximates Python's real "lives
-    // while referenced" lifetime (caught by advisor before ADR-0039
-    // shipped: namespace() is the first of these to actually let a
-    // held object escape its creating frame this way).
+    // ADR-0039: Obj is freed when RenderRootFrame pops, not whatever
+    // frame is innermost right now -- used by range()/dict()/cycler()/
+    // joiner()/namespace() binders, whose objects can be assigned onto
+    // something outliving the frame they were created in.
     procedure OwnObjectAtRoot(Obj: TObject);
     // Hands back FrameIndex's owned objects and clears that frame's own
-    // list, so popping/destroying this context no longer frees them --
-    // used by {% import %}/{% from import %} (ADR-0009) to move a macro
-    // callable's lifetime from a throwaway module context to the real
-    // one, before the throwaway context is torn down.
+    // list, so destroying this context no longer frees them -- used by
+    // {% import %} (ADR-0009) to move a macro's lifetime onward.
     function TakeOwnedObjects(FrameIndex: Integer): TGingerObjectArray;
-    // How many frames are currently on the stack -- a caller() callable
-    // (ADR-0010) records this at the call site, before the invoked
-    // macro pushes its own frame, so it can later tell which frames on
-    // top are the macro's own and not the call site's.
+    // How many frames are on the stack -- a caller() callable (ADR-0010)
+    // records this at the call site to tell its own frames from the macro's.
     function FrameDepth: Integer;
     // How deep LoadChain currently is -- used by tests to confirm a
     // raising include/extends/import/macro/caller() path leaves no
     // stale entry behind (ADR-0016).
     function LoadDepth: Integer;
     // Temporarily removes every frame above Depth (without freeing their
-    // owned objects, unlike PopFrame) and hands them back so a caller()
-    // callable can render its Body against the call site's scope even
-    // while invoked from deeper inside the macro's own frames (ADR-0010).
-    // UnhideFrames puts them back; always pair the two in a try/finally.
+    // owned objects) so a caller() callable can render against the call
+    // site's scope (ADR-0010). UnhideFrames puts them back; pair in a
+    // try/finally.
     function HideFramesAbove(Depth: Integer): TGingerHiddenFrames;
     procedure UnhideFrames(const Hidden: TGingerHiddenFrames);
     // Pushes Name onto LoadChain, raising if that makes the chain deeper
@@ -230,12 +151,9 @@ type
     // (ADR-0011). Always pair with PopLoad in a try/finally.
     procedure PushLoad(const Name: string);
     procedure PopLoad;
-    // {% import %}/{% from import %} render into a brand-new, otherwise
-    // unrelated TGingerContext (ADR-0009) -- without this, that fresh
-    // context's own LoadChain would restart at zero and never see depth
-    // building up across an import, letting an import cycle recurse
-    // forever where an equivalent include/extends cycle would not
-    // (ADR-0011).
+    // {% import %} renders into a brand-new TGingerContext (ADR-0009);
+    // without this, its LoadChain would restart at zero and never catch
+    // an import cycle the way an include/extends cycle would (ADR-0011).
     procedure CopyLoadChainFrom(Src: TGingerContext);
   end;
 
@@ -250,12 +168,9 @@ function GingerLookupEnvTest(Ctx: TGingerContext; const Name: string;
   out Func: TGingerTestFunc): Boolean;
 
 const
-  // A pragmatic cap, not a reproduction of any particular real-world
-  // limit (Jinja/Python has none built in beyond the interpreter's own
-  // recursion limit) -- just deep enough that no legitimate recursive
-  // template (a tree view including itself per node, say) plausibly
-  // hits it, while an actual cycle still fails fast with a clean error
-  // instead of an unrecoverable FPC stack overflow (ADR-0011).
+  // A pragmatic cap, not a reproduction of any real-world limit -- deep
+  // enough no legitimate recursive template hits it, while a real cycle
+  // still fails fast (ADR-0011).
   MaxLoadDepth = 100;
 
 implementation
@@ -388,10 +303,8 @@ var
   Chain: string;
   I: Integer;
 begin
-  // Checked *before* appending, and this is the only mutation in the
-  // procedure: on a raise, LoadChain is left exactly as it was, so a
-  // caught cycle/depth error never leaves a stale entry behind for a
-  // reused Ctx to inherit (ADR-0016).
+  // Checked before appending, the only mutation here, so a caught
+  // cycle/depth error never leaves a stale entry behind (ADR-0016).
   if Length(LoadChain) >= MaxLoadDepth then
   begin
     Chain := '';

@@ -12,14 +12,11 @@ type
   TGingerValueKind = (gvUndefined, gvNone, gvBool, gvInt, gvFloat, gvString,
     gvList, gvDict, gvCallable, gvNamespace);
 
-  // ADR-0039: forward-declared so TGingerValue (below) can hold a
-  // reference to it -- same chicken/egg problem CallableVal's TMethod
-  // trick already sidesteps, but this one genuinely needs a real class,
-  // not a generic Code/Data pair: namespace() is Jinja's one value with
-  // true reference (not copy-on-write) semantics -- {% set ns.attr = x %}
-  // must mutate the SAME object every alias of "ns" sees, surviving a
-  // {% for %}/{% if %} frame pop on purpose. Declared for real, with its
-  // own array-of-TGingerValue fields, right after TGingerValue below.
+  // ADR-0039: forward-declared so TGingerValue can hold a reference to
+  // it. namespace() is Jinja's one value with true reference (not
+  // copy-on-write) semantics -- {% set ns.attr = x %} must mutate the
+  // SAME object every alias of "ns" sees. Declared for real right after
+  // TGingerValue below.
   TGingerNamespaceObject = class;
 
   TGingerValue = record
@@ -43,16 +40,14 @@ type
     // as what it actually is.
     CallableVal: TMethod;
     // ADR-0021: true only for a gvString already HTML-escaped (or
-    // explicitly marked trusted via the "safe" filter) -- autoescape's
-    // {{ output }} site skips escaping it a second time. Meaningless
-    // for every other Kind; always False unless a constructor sets it,
-    // since every TGingerValue-returning function here starts from
-    // Default(TGingerValue).
+    // trusted via "safe") -- autoescape's {{ output }} site skips
+    // escaping it again. Meaningless for every other Kind; always
+    // False unless a constructor sets it.
     Safe: Boolean;
     // ADR-0038: true only for a gvCallable meant to be read as a plain
     // attribute, not called explicitly -- e.g. cycler(...)'s "current",
-    // which upstream's Cycler.current is a real @property (live, reflects
-    // the object's mutable position), not a stored snapshot. A bare
+    // a real @property upstream (live, reflects mutable position), not
+    // a stored snapshot. A bare
     // GetAttr (GingerEval.pas) invokes it with no arguments and returns
     // that instead of the raw callable. `c.current()` (an explicit call)
     // raises "function calls are not supported yet" -- the GetAttr it
@@ -62,13 +57,11 @@ type
     // there), just with a different message.
     // Always False unless a constructor sets it, same as Safe above.
     AutoInvoke: Boolean;
-    // ADR-0039: only meaningful for Kind = gvNamespace -- see
-    // TGingerNamespaceObject below. Never Freed/managed by TGingerValue
-    // itself (classes aren't compiler-managed the way string/array
-    // fields are); owned the same way a cycler/joiner object already
-    // is (ADR-0038/ADR-0039), via Ctx.OwnObjectAtRoot -- the render's
-    // own root frame, not whatever frame was live when namespace()
-    // happened to be called. A namespace (like a cycler/joiner) can be
+    // ADR-0039: only meaningful for Kind = gvNamespace. Never
+    // Freed/managed by TGingerValue itself (classes aren't
+    // compiler-managed like string/array fields); owned via
+    // Ctx.OwnObjectAtRoot, the render's own root frame, not whatever
+    // frame was live when namespace() was called. Can be
     // assigned onto another object that outlives its own creating
     // frame (a {% for %} body, say), so tying it to that frame would
     // dangle; tying it to the whole render instead safely over-
@@ -78,10 +71,9 @@ type
 
   TGingerValueArray = array of TGingerValue;
 
-  // ADR-0039: a namespace's attributes, as a small parallel-array
-  // association list -- same shape as TGingerValue's own DictKeys/
-  // DictVals, just living on a real object instead of inside the value
-  // record, so every TGingerValue copy of a gvNamespace (e.g. each
+  // ADR-0039: a namespace's attributes, a parallel-array association
+  // list (same shape as TGingerValue's DictKeys/DictVals) living on a
+  // real object, so every TGingerValue copy of a gvNamespace (e.g. each
   // alias bound by `{% set ns2 = ns %}`) shares the exact same storage.
   TGingerNamespaceObject = class
   private
@@ -158,14 +150,11 @@ implementation
 
 var
   // ADR-0039: the stack of TGingerNamespaceObjects currently being
-  // walked by GingerToDisplayString's gvNamespace branch -- a plain
-  // unit-level var, not a parameter threaded through every value-
-  // printing function. This introduces a new constraint: two renders
-  // (on different threads) must never call GingerToDisplayString on a
-  // namespace value concurrently, since they would share this one
-  // stack. Always empty again once the outermost GingerToDisplayString
-  // call for a given {{ }} returns (push/pop is a matched try/finally
-  // around each recursion).
+  // walked by GingerToDisplayString's gvNamespace branch -- a unit-
+  // level var, not threaded through every printing function. Two
+  // renders on different threads must never call GingerToDisplayString
+  // on a namespace value concurrently, since they'd share this stack
+  // (push/pop is a matched try/finally around each recursion).
   NamespaceDisplayStack: array of TGingerNamespaceObject;
 
 function NamespaceOnDisplayStack(Obj: TGingerNamespaceObject): Boolean;
@@ -312,12 +301,9 @@ begin
     gvString: Result := V.StrVal <> '';
     gvList: Result := Length(V.ListVal) > 0;
     gvDict: Result := Length(V.DictKeys) > 0;
-    // ADR-0039: ground-truthed -- an empty namespace() is still truthy
-    // ("yes" if namespace() else "no" -> "yes"), unlike an empty dict.
-    // jinja2.utils.Namespace's own __mro__ is just (Namespace, object)
-    // -- a plain class, no Mapping/MutableMapping base at all (checked
-    // directly, not assumed) -- so it gets object's default truthiness,
-    // never anything keyed off its attribute count.
+    // ADR-0039: an empty namespace() is still truthy, unlike an empty
+    // dict -- jinja2.utils.Namespace is a plain class, no Mapping base,
+    // so it gets object's default truthiness.
     gvNamespace: Result := True;
   else
     Result := False;
@@ -372,10 +358,8 @@ begin
         end;
         Result := '{' + Parts + '}';
       end;
-    // ADR-0039: ground-truthed -- "<Namespace {'a': 1}>", the dict-style
-    // repr of its own attributes inside upstream's own Namespace.__repr__
-    // wrapper. Low-value (no realistic template prints a bare namespace),
-    // kept for completeness/consistency with gvDict's own display.
+    // ADR-0039: "<Namespace {'a': 1}>", matching upstream's
+    // Namespace.__repr__ wrapper around a dict-style repr.
     // A namespace is the first Ginger value kind that can hold a
     // reference to itself (`{% set ns.me = ns %}`), since lists/dicts
     // are copy-on-write values with no such cycle -- NamespaceDisplayStack
@@ -479,9 +463,9 @@ begin
   if (A.Kind in [gvInt, gvFloat, gvBool]) and (B.Kind in [gvInt, gvFloat, gvBool]) then
   begin
     // ADR-0040: exact Int64 when both sides are int/bool -- routing
-    // through Double loses precision above 2^53, e.g. ground-truthed
+    // through Double loses precision above 2^53 (e.g.
     // "9007199254740993 == 9007199254740992" is False upstream, but
-    // both values round to the same Double.
+    // both round to the same Double).
     if (A.Kind in [gvInt, gvBool]) and (B.Kind in [gvInt, gvBool]) then
     begin
       Result := GingerNumAsInt(A) = GingerNumAsInt(B);
@@ -523,10 +507,9 @@ begin
             end;
           end;
       end;
-    // ADR-0039: identity, not structural equality -- ground-truthed:
-    // namespace(a=1) == namespace(a=1) is False (two distinct objects,
-    // same content); a namespace compared against itself (or an alias
-    // bound to the same object) is True.
+    // ADR-0039: identity, not structural equality -- namespace(a=1) ==
+    // namespace(a=1) is False (distinct objects, same content); a
+    // namespace compared to itself (or an alias of it) is True.
     gvNamespace: Result := A.NamespaceVal = B.NamespaceVal;
   else
     Result := False;

@@ -8,37 +8,17 @@ interface
 uses
   SysUtils, GingerValue, GingerContext, GingerAst, GingerTemplateAst, GingerEval, GingerUtf8;
 
-// Loads and parses a template by name (TGingerEnvironment.GetTemplate already
-// has exactly this signature). Declared here, not in GingerLoader.pas, so
-// GingerRender.pas does not need to depend on that unit at all -- it already
-// depends the other way (GingerLoader needs GingerRenderTemplate for its own
-// convenience RenderTemplate method), and a unit cannot depend on itself
-// through a cycle (see ADR-0007).
+// Template-by-name lookup (TGingerEnvironment.GetTemplate's shape); declared
+// here, not GingerLoader.pas, to avoid a unit-dependency cycle (ADR-0007).
 type
   TGingerTemplateLookup = function(const Name: string): TGingerTplNodeArray of object;
 
-// Renders a parsed template body against Ctx. Jinja's default
-// keep_trailing_newline=False (ADR-0004) is handled upstream of this
-// function, by GingerParseTemplate stripping one trailing newline from
-// the *source* before lexing (ADR-0037) -- not here, and not by
-// trimming the rendered Result, since doing it post-render instead
-// would strip a newline that's merely the last character of some
-// mid-template line (not the template's own trailing one) whenever a
-// trailing block tag leaves nothing else after it in the output.
-//
-// Lookup resolves {% include %}/{% extends %} by name (see ADR-0007); pass
-// nil when the template is known not to use either (every existing caller
-// before ADR-0007 does this). Using either tag with no Lookup raises.
-//
-// Deliberately pushes/pops no frame of its own -- {% include %}/
-// {% import %} already push one before calling this recursively, and
-// {% import %}'s ModuleCtx.DumpFrame(0)/TakeOwnedObjects(0) depend on a
-// module's top-level bindings landing in *that* frame, not one more
-// level in. TGingerEnvironment.RenderTemplate (GingerLoader.pas) is the
-// render-scoped entry point real callers should use; calling this
-// function directly on a Ctx shared across multiple renders, bypassing
-// that wrapper, reproduces the same unbounded-growth/use-after-free
-// risk ADR-0016's amendment fixed there.
+// Renders a parsed template body against Ctx. Trailing-newline handling
+// happens before lexing, not here (ADR-0037). Lookup resolves
+// {% include %}/{% extends %} by name; nil raises if either is used
+// (ADR-0007). Pushes no frame of its own -- use
+// TGingerEnvironment.RenderTemplate (GingerLoader.pas), not this
+// directly, to avoid the use-after-free risk ADR-0016 fixed.
 function GingerRenderTemplate(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
   Lookup: TGingerTemplateLookup = nil): string;
 
@@ -47,9 +27,8 @@ implementation
 type
   TGingerTplNodeArrayArray = array of TGingerTplNodeArray;
 
-  // Bodies holds every level's override for this name, nearest-first --
-  // not just the nearest winner -- so super() (ADR-0008) can walk from a
-  // block's override to whatever it is overriding.
+  // Bodies holds every level's override, nearest-first, so super() (ADR-0008)
+  // can walk from an override to whatever it overrides.
   TGingerBlockOverride = record
     Name: string;
     Bodies: TGingerTplNodeArrayArray;
@@ -79,28 +58,16 @@ end;
 function RenderBody(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
   Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray): string; forward;
 
-// ADR-0033: renders one level of a "{% for ... recursive %}" loop --
-// either the outermost pass or a re-entry through loop(iterable) -- and
-// returns the result as a Safe-or-not TGingerValue, never appends it
-// directly. Ground-truthed against upstream's compiler.py: a recursive
-// for-tag's generated loop() function is called *even for the initial
-// pass* via start_write/write(await loop(...))/end_write -- the exact
-// same output-escaping path as any {{ expr }} statement -- so the whole
-// "{% for recursive %}...{% endfor %}" construct behaves, from the
-// outside, like one {{ loop(initial_iterable) }} call sitting where the
-// for-tag itself is written. See RenderForLevel's own comment for why
-// Ctx.LexicalAutoescape (not Ctx.Autoescape) must be pinned to the
-// for-tag's own captured baseline for the whole call.
+// ADR-0033: renders one level of a "{% for ... recursive %}" loop (outermost
+// pass or a loop(iterable) re-entry), returning a Safe-or-not TGingerValue
+// rather than appending it directly.
 function RenderForLevel(ForNode: TGingerTplFor; const Items: TGingerValueArray;
   Ctx: TGingerContext; Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray;
   ForBaseline: TGingerLexicalAutoescape; Depth0: Integer): TGingerValue; forward;
 
-// Shared by the "{% for %}" tag's own Iterable evaluation and (ADR-0033)
-// loop(iterable)'s re-entry argument -- a list/string/dict's keys/list
-// coerced into one TGingerValueArray of items; anything else iterates
-// as empty, same as before this ADR. ADR-0050 also reuses this from
-// BindForLoopTargets below, to give a string/dict RHS the same
-// per-character/per-key unpacking a list already has.
+// Coerces a list/string/dict into one TGingerValueArray of items (per-element,
+// per-character, or per-key); anything else iterates as empty. Shared by
+// "{% for %}"'s Iterable (ADR-0033) and BindForLoopTargets below (ADR-0050).
 function GingerIterableToItems(const V: TGingerValue): TGingerValueArray;
 var
   Chars: TGingerCharArray;
@@ -126,10 +93,9 @@ begin
   end;
 end;
 
-// Shared by a "{% for %}"'s per-item body iteration, its ADR-0032
-// inline-"if" filter pass, and ADR-0050's tuple-target "{% set %}" --
-// all three bind the same kind of value the same way (single name, or
-// tuple-unpacking into several).
+// Binds a single name, or tuple-unpacks into several; shared by "{% for %}"'s
+// per-item binding, its inline-"if" filter pass (ADR-0032), and tuple-target
+// "{% set %}" (ADR-0050).
 procedure BindForLoopTargets(Ctx: TGingerContext; const VarNames: array of string;
   const Item: TGingerValue);
 var
@@ -140,12 +106,8 @@ begin
     Ctx.SetVar(VarNames[0], Item)
   else
   begin
-    // ADR-0050: a string or dict unpacks the same way GingerIterableToItems
-    // already turns one into a "{% for %}" iterable -- per Unicode
-    // character, or per dict key in insertion order -- ground-truthed
-    // against real Jinja, which unpacks any Python iterable this way, not
-    // just tuples/lists. A gvList already IS that item array; anything
-    // else (int, bool, none, …) is simply not iterable.
+    // ADR-0050: a string/dict unpacks per-character/per-key, same as
+    // GingerIterableToItems; anything else is not iterable.
     case Item.Kind of
       gvList: Items := Item.ListVal;
       gvString, gvDict: Items := GingerIterableToItems(Item);
@@ -160,10 +122,9 @@ begin
   end;
 end;
 
-// ADR-0021/0020: wraps a text producer's (macro/caller()/super()/
-// block-form {% set %}) rendered body as a value -- Safe when Ctx has
-// autoescape on, since this is template-authored markup, not a raw
-// user value that still needs escaping once it reaches {{ output }}.
+// Wraps a text producer's (macro/caller()/super()/block-form {% set %})
+// rendered body as a value -- Safe under autoescape, since it's
+// template-authored markup, not a raw value (ADR-0020/0021).
 function GingerTextResult(const S: string; Ctx: TGingerContext): TGingerValue;
 begin
   if Ctx.Autoescape then
@@ -172,19 +133,10 @@ begin
     Result := GingerStr(S);
 end;
 
-// Registers the resolved (final, non-extends) template's own block
-// bodies -- including ones nested inside another block, inside
-// if/for/with/set -- as the LAST link of each name's override chain,
-// without consuming them (unlike CollectBlocks, this template is
-// actually about to be rendered for real, live Body intact). Without
-// this, a name overridden only through an ancestor whose own copy of
-// that name is nested inside something else never gets this
-// template's real content into its chain at all: super() walked far
-// enough would otherwise reach an empty link instead of the base
-// template's actual default (ADR-0014 bugfix). First-occurrence-per-
-// name wins within this one walk (same convention as CollectBlocks),
-// tracked via Registered so a name appearing in two branches of the
-// template's own if/else is not registered twice.
+// Registers the resolved template's own block bodies (even ones nested
+// inside if/for/with/set) as the LAST link of each name's override chain,
+// without consuming them -- so super() always has a real default to fall
+// back to (ADR-0014 bugfix). First occurrence per name wins.
 procedure RegisterOwnBlocks(const Nodes: TGingerTplNodeArray;
   var Overrides: TGingerBlockOverrideArray; var Registered: TGingerStringArray);
 var
@@ -290,14 +242,9 @@ begin
   SavedLexical := Ctx.LexicalAutoescape;
   try
     Ctx.SetVar('super', GingerCallable(@RenderSuperHook));
-    // ADR-0024: every block body -- its primary render and every
-    // super() link alike -- resets to the render-entry baseline,
-    // never whatever {% autoescape %} region its {% block %} tag (in
-    // the base template) or its override (in a {% extends %} child)
-    // happens to sit inside dynamically. Upstream compiles every
-    // block as its own top-level function against the template's own
-    // root eval_ctx (compiler.py:911-933), unaffected by any tag
-    // wrapping the {% block %} tag itself.
+    // ADR-0024: every block body (primary render and every super() link)
+    // resets to the render-entry baseline, never whatever {% autoescape %}
+    // region it happens to sit inside dynamically.
     if Ctx.BlockBaseline then
       Ctx.LexicalAutoescape := laTrue
     else
@@ -309,20 +256,9 @@ begin
   end;
 end;
 
-// ADR-0034: self.blockname() -- always the block's final/most-derived
-// override (same chain super() walks, started at Index 0 instead of
-// wherever a super() call currently sits), lexically bound to whatever
-// template defines the self.blockname() reference (ground-truthed:
-// does not cross {% include %}; inside an imported macro resolves to
-// the macro's own defining module's blocks, not the call site's --
-// TGingerMacroCallable's new UsesSelf/SelfVal fields handle that; a
-// {% call %} body already gets the call site's own self for free via
-// TGingerCallerCallable's existing HideFramesAbove mechanism, ground-
-// truthed, no change needed there). A missing name falls through to
-// GingerEval.pas's existing generic "function calls are not supported
-// yet" error with zero extra code: GetAttr on Self (a plain gvDict)
-// finds no such key, GingerCallDictMethod doesn't recognize it either,
-// and the callee evaluates to Undefined, not gvCallable.
+// ADR-0034: self.blockname() -- always the block's final override (same
+// chain super() walks, started at Index 0), lexically bound to whatever
+// template defines the reference, not the dynamic call site.
 type
   TGingerSelfBlockCallable = class
   private
@@ -342,10 +278,9 @@ var
 begin
   if (Length(Positional) > 0) or (Length(KwNames) > 0) then
     raise EGingerEvalError.Create('Ginger: self.' + BlockName + '() does not take arguments');
-  // Counted against the same budget as macro/include/extends/import/
-  // recursive-for (ADR-0011/0014/0033) recursion: "{% block a %}{{ self.a() }}
-  // {% endblock %}" is a real unbounded-recursion hazard, ground-truthed
-  // (upstream raises a bare RecursionError there).
+  // Counted against the same recursion budget as macro/include/extends/
+  // import/recursive-for (ADR-0011/0014/0033) -- self.a() recursion is a
+  // real unbounded-recursion hazard too.
   Ctx.PushLoad('self.' + BlockName + '()');
   try
     if not FindBlockOverride(Overrides, BlockName, FullChain) then
@@ -357,26 +292,10 @@ begin
       Chain.Ctx := Ctx;
       Chain.Lookup := Lookup;
       Chain.Overrides := Overrides;
-      // Same wrap as super() (RenderSuperHook): GingerTextResult reads
-      // Ctx.Autoescape, the call site's live dynamic value -- NOT a
-      // BlockBaseline-pinned read. This is upstream parity, not a
-      // mechanism Ginger gets to choose freely: BlockReference.__call__
-      // reads context.eval_ctx.autoescape (the live, dynamic value),
-      // already noted in ADR-0024. Ground-truthed a case that
-      // discriminates this from a BlockBaseline-pinned wrap specifically
-      // on whether the wrap reads the call site's *live* dynamic field
-      // or the restored one *after* RenderCurrent's lexical pin is
-      // released (both are mutation-confirmed wrong, each a different
-      // way -- see ADR-0034's Decision/Tests sections): a macro,
-      // lexically written under one autoescape mode, calling self.a()
-      // while *dynamically* invoked from a differently-escaped call
-      // site really does double-escape upstream
-      // ('{% macro m() %}{{ self.a() }}{% endmacro %}{% block a %}
-      // {{ "<u>" }}{% endblock %}' under env autoescape=True, then
-      // '{% autoescape false %}{{ m() }}{% endautoescape %}' gives
-      // '&lt;u&gt;&amp;lt;u&amp;gt;') -- a BlockBaseline-pinned wrap
-      // would get this wrong (no double escape). Pinned by
-      // TestSelfBlockNameMacroCallDoubleEscapesLikeUpstream.
+      // Same wrap as super() (RenderSuperHook): reads Ctx.Autoescape, the
+      // call site's live dynamic value -- NOT a BlockBaseline-pinned read
+      // (ADR-0024/0034). A BlockBaseline-pinned wrap would miss a real
+      // double-escape case upstream also produces.
       Result := GingerTextResult(Chain.RenderCurrent, Ctx);
     finally
       Chain.Free;
@@ -386,14 +305,10 @@ begin
   end;
 end;
 
-// A {% macro %}'s callable (ADR-0009): binding the arguments of one call,
-// Python-style (positional fill left to right, then keyword args fill by
-// name, then defaults -- evaluated at call time, in parameter order, inside
-// the macro's own new frame, so a later default can read an earlier
-// parameter -- for whatever is still unbound; too many positional args, an
-// unknown keyword, or a still-unbound parameter with no default all raise),
-// then rendering Body against whatever Ctx was active at the *call* site --
-// dynamic, not lexical, scoping (documented deviation, ADR-0009).
+// A {% macro %}'s callable (ADR-0009): binds call arguments Python-style
+// (positional, then keyword, then defaults in parameter order), then
+// renders Body against whatever Ctx is active at the call site --
+// dynamic, not lexical, scoping.
 type
   TGingerMacroCallable = class
   private
@@ -404,52 +319,27 @@ type
     Ctx: TGingerContext;
     Lookup: TGingerTemplateLookup;
     Overrides: TGingerBlockOverrideArray;
-    // Computed once, at macro-definition time, from the macro's own body
-    // (see GingerTemplateAst.pas's TplNodesReferenceName) -- whether this
-    // specific macro accepts an excess-positional/-keyword catch-all or a
-    // {% call %}-supplied caller (ADR-0010).
+    // Whether this macro accepts varargs/kwargs/caller, computed once at
+    // definition time via TplNodesReferenceName (ADR-0010).
     UsesVarargs, UsesKwargs, UsesCaller: Boolean;
-    // Dynamic scoping (ADR-0009) means a macro called from inside a
-    // {% for %} body would otherwise see that loop's ambient "loop"
-    // binding leak through, same risk as caller/varargs/kwargs (ADR-
-    // 0014) -- except there is no way to pass a macro its own real
-    // "loop", so whenever the macro's body references it at all, it is
-    // always rebound to Undefined in the macro's own frame (ADR-0019).
+    // Dynamic scoping (ADR-0009) means "loop" would otherwise leak in from
+    // the call site; rebound to Undefined in the macro's own frame instead
+    // (ADR-0014/0019).
     UsesLoop: Boolean;
-    // ADR-0034: same reasoning as UsesLoop above, one name over --
-    // self.blockname() is lexically bound to the macro's own defining
-    // module, not whatever happens to dynamically call the macro, so
-    // "self" must be captured at definition time and rebound inside
-    // the macro's own frame on every call, never left to leak in from
-    // the call site (ground-truthed: an imported macro's self.x() sees
-    // its own module's blocks even when called from a completely
-    // different template).
+    // ADR-0034: same reasoning as UsesLoop -- "self" is lexically bound to
+    // the macro's defining module, captured at definition time and
+    // rebound on every call, never left to leak in from the call site.
     UsesSelf: Boolean;
     SelfVal: TGingerValue;
-    // ADR-0036: only set for a macro that came out of an {% import %}/
-    // {% from import %} (default Kind is gvUndefined, never gvDict, for
-    // an ordinary same-template macro -- Call's own check below skips
-    // the whole thing then, leaving dynamic scoping exactly as it was).
-    // Holds the *unfiltered* harvested namespace dict (every top-level
-    // name the defining module had, including "self" and any
-    // underscore-prefixed one ADR-0035 hides from the importer) so a
-    // sibling can still be called by its bare name from inside another
-    // macro of the same module, the way lexical module scoping requires
-    // -- ImportModuleNamespace's own exported dict is deliberately the
-    // filtered one, since filtering is about what the *importer* can
-    // reach, not what the module's own macros can reach from inside.
+    // ADR-0036: only set for an {% import %}/{% from import %} macro.
+    // Holds the module's *unfiltered* namespace (including ADR-0035's
+    // underscore-hidden names) so a sibling macro can still call another
+    // by its bare name, unlike the importer's own filtered view.
     ModuleNamespace: TGingerValue;
-    // ADR-0024: Ctx.LexicalAutoescape as it stood at the {% macro %}
-    // tag itself, captured once at definition time -- swapped in only
-    // for the duration of rendering Body (and evaluating ParamDefaults),
-    // so the macro's own {{ }}/"~" sites escape according to where the
-    // macro was *written*, matching upstream's macro_body sharing
-    // frame.eval_ctx with its enclosing frame (compiler.py:614). The
-    // *dynamic* Ctx.Autoescape is deliberately left untouched by Call --
-    // GingerTextResult's Safe-wrap below, and any filter Body calls,
-    // must still see the call site's live value (compiler.py's
-    // Macro.__call__ docstring: "whether a macro is safe ... depends ...
-    // when it was used").
+    // ADR-0024: Ctx.LexicalAutoescape as captured at macro-definition time,
+    // swapped in only for rendering Body/ParamDefaults -- the macro's own
+    // {{ }} sites escape per where it was written. Ctx.Autoescape (the
+    // dynamic field) stays the call site's live value throughout.
     LexicalMode: TGingerLexicalAutoescape;
     function Call(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
@@ -469,29 +359,19 @@ begin
   if (Length(Positional) > Length(ParamNames)) and not UsesVarargs then
     raise EGingerEvalError.Create('Ginger: too many positional arguments for this macro');
   SetLength(Bound, Length(ParamNames));
-  // Counted against the same budget as include/extends/import (ADR-0011)
-  // -- unbounded macro recursion is just as unrecoverable an FPC stack
-  // overflow as an include cycle, and nothing bounded it before
-  // (ADR-0014 bugfix).
+  // Counted against the same recursion budget as include/extends/import
+  // (ADR-0011/0014).
   Ctx.PushLoad('macro ' + Name);
   try
-    // ADR-0024: only the lexical field is swapped -- Ctx.Autoescape
-    // stays the call site's live value throughout (see LexicalMode's
-    // comment above).
+    // ADR-0024: only the lexical field is swapped; Ctx.Autoescape stays live.
     SavedLexical := Ctx.LexicalAutoescape;
     Ctx.LexicalAutoescape := LexicalMode;
   try
     Ctx.PushFrame;
     try
-      // ADR-0036: bind the defining module's own top-level names into
-      // this call's frame FIRST, so a plain parameter/caller/loop/self
-      // binding below -- all of which run later against the very same
-      // frame -- can still shadow a same-named sibling, exactly as a
-      // real parameter shadows a module global. Only ever set for a
-      // macro pulled out of {% import %}/{% from import %}; an
-      // ordinary same-template macro's ModuleNamespace is left at its
-      // default (never gvDict), so this is a no-op for it and dynamic
-      // scoping through the shared Ctx keeps working unchanged.
+      // ADR-0036: bind the defining module's own top-level names FIRST,
+      // so a parameter/caller/loop/self binding below can still shadow a
+      // same-named sibling. No-op for an ordinary same-template macro.
       if ModuleNamespace.Kind = gvDict then
         for J := 0 to High(ModuleNamespace.DictKeys) do
           Ctx.SetVar(ModuleNamespace.DictKeys[J], ModuleNamespace.DictVals[J]);
@@ -552,14 +432,9 @@ begin
         ExtraDict := GingerDictSet(ExtraDict, ExtraKwNames[I], ExtraKwValues[I]);
       Ctx.SetVar('kwargs', ExtraDict);
     end;
-    // A "caller" keyword is never "unexpected" -- a {% call %} always
-    // supplies one, whether or not this macro reads it (ADR-0010).
-    // Bound unconditionally whenever UsesCaller, even to Undefined when
-    // this particular call passed none (dynamic scoping means a macro
-    // called plainly, with no {% call %} wrapper, from *inside* another
-    // macro's caller() body would otherwise see that outer caller
-    // leaking through, same reason varargs/kwargs are always bound
-    // too -- ADR-0014 bugfix).
+    // A "caller" keyword is never "unexpected" (ADR-0010); bound
+    // unconditionally, even to Undefined, so an outer caller() can't leak
+    // through a plain call (ADR-0014 bugfix).
     if UsesCaller then
       Ctx.SetVar('caller', CallerVal);
     if UsesLoop then
@@ -587,35 +462,19 @@ begin
 end;
 
 // loop.cycle(...)/loop.changed(...) (ADR-0019/0020). cycle() picks
-// "args[index0 % len(args)]" -- keyed off the loop's current position,
-// not a count of how many times cycle() itself has been called (so two
-// cycle() calls in the same iteration give the same value, and a
-// cycle() guarded by {% if %} still tracks the row it's on), matching
-// real Jinja's own LoopContext.cycle exactly; it now returns the
-// original value unchanged (ADR-0020), not a rendered string. Index0 is
-// set fresh each iteration (see the "for" case below). changed() is the
-// one piece of loop.* state that genuinely must survive from one call
-// to the next -- compared via GingerValuesEqual (GingerValue.pas), the
-// same function that already backs "=="/"!=" and "in"'s list-membership
-// check -- which is why this whole object, not just Index0, is owned
-// by the loop's outer frame rather than recreated per-iteration.
+// "args[index0 mod len(args)]", keyed off the loop's current position, not
+// a call count. changed() compares via GingerValuesEqual and must survive
+// across iterations, so this whole object is owned by the loop's outer frame.
 type
   TGingerLoopCallable = class
   private
     Index0: Integer;
     HaveLastChanged: Boolean;
     LastChanged: TGingerValueArray;
-    // ADR-0033: only populated for a "recursive" for-tag's loop dict --
-    // Node/Lookup/Overrides/Ctx/ForBaseline are this level's own render
-    // context, captured once when this instance is created, so Call (an
-    // actual loop(iterable) invocation from inside the body) can render
-    // one more level without needing anything from its own caller's
-    // frame. Depth0 is *this* level's own depth0 -- the value the next,
-    // deeper instance's Depth0 is one more than. A non-recursive for's
-    // loop dict leaves Node nil; Call still exists on every loop dict
-    // (ADR-0033's Consequences: giving every loop a CallableVal is
-    // cheaper than threading a second "is this callable" check through
-    // GingerEval.pas) but raises when Node is nil.
+    // ADR-0033: Node/Lookup/Overrides/Ctx/ForBaseline, populated only for a
+    // "recursive" for's loop dict, let Call() render one level deeper
+    // without needing its caller's frame. Node nil on a non-recursive for;
+    // Call still exists but raises in that case.
     Node: TGingerTplFor;
     Lookup: TGingerTemplateLookup;
     Overrides: TGingerBlockOverrideArray;
@@ -660,18 +519,10 @@ begin
   Result := GingerBool(not SameAsLast);
 end;
 
-// ADR-0033: loop(iterable) -- a recursive re-entry one level deeper.
-// Ground-truthed against upstream's LoopContext.__call__ (runtime.py):
-// it never touches context.eval_ctx itself, and never pushes anything
-// onto a recursion-chain guard either -- both of those are the *compiled
-// template's* job, not the loop object's. Here that means: the
-// PushLoad/PopLoad guard belongs right here, around only the actual
-// re-entry, not around the initial (depth-0) pass this object was
-// itself created for (RenderForLevel's own caller never calls PushLoad)
-// -- otherwise an ordinary, non-recursive for loop nested near a
-// TestMacroRecursionNearDepthCapThroughForWithFilterSucceeds-style chain
-// would roughly double its effective depth for no reason, and every for
-// loop (not just recursive ones) would pay for a guard it doesn't need.
+// ADR-0033: loop(iterable) -- a recursive re-entry one level deeper. The
+// PushLoad/PopLoad recursion guard sits only around the actual re-entry,
+// not the initial depth-0 pass, so an ordinary for loop doesn't pay for a
+// guard it doesn't need.
 function TGingerLoopCallable.Call(const Positional: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
@@ -689,22 +540,10 @@ begin
   end;
 end;
 
-// ADR-0033: see this function's forward declaration (above BindForLoopTargets)
-// for why the whole thing -- not just the final Safe-wrap -- runs with
-// Ctx.LexicalAutoescape pinned to ForBaseline. Ground-truthed directly: a
-// nested, literal "{% autoescape %}" wrapping *only* a loop(...) call site
-// changes how that call's *returned text* gets escaped once it flows back
-// through the enclosing "{{ loop(...) }}" output (ordinary, unchanged
-// {{ }}-site behaviour -- Ctx.Autoescape, the dynamic field, is deliberately
-// left untouched here, same as the macro/caller() pattern), but it must NOT
-// change how the body *itself* renders at the deeper level -- that stays
-// pinned to the for-tag's own site, identically at every depth, because
-// upstream recompiles nothing: the same frame.eval_ctx governs every call.
-// Two real Jinja renders proved this is not "inherit the call site's live
-// state": wrapping loop(x.c) in a *literal* true or false autoescape region
-// never changed whether the recursive body's own {{ }} output escaped --
-// only whether the text loop() handed back got escaped *again* crossing
-// that boundary.
+// ADR-0033: the whole function, not just the final Safe-wrap, runs with
+// Ctx.LexicalAutoescape pinned to ForBaseline -- a nested {% autoescape %}
+// around only a loop(...) call site affects how its *returned text* gets
+// re-escaped at the call site, never how the body itself renders at depth.
 function RenderForLevel(ForNode: TGingerTplFor; const Items: TGingerValueArray;
   Ctx: TGingerContext; Lookup: TGingerTemplateLookup; const Overrides: TGingerBlockOverrideArray;
   ForBaseline: TGingerLexicalAutoescape; Depth0: Integer): TGingerValue;
@@ -721,12 +560,8 @@ begin
     BodyText := '';
     if Length(Items) = 0 then
     begin
-      // ADR-0033: upstream shares the SAME buffer/else-handling between
-      // a recursive loop() call and the top-level for -- else_frame.buffer
-      // IS loop_frame.buffer (compiler.py) -- so loop([]) at a leaf must
-      // trigger its own else, going through the same wrap as the body
-      // would (ground-truthed: loop(x.c) with x.c=[] renders the else
-      // text, not an empty string skipped by the caller).
+      // ADR-0033: loop([]) at a leaf triggers its own else, through the
+      // same wrap the body would use -- not an empty string.
       Ctx.PushFrame;
       try
         BodyText := RenderBody(ForNode.ElseBody, Ctx, Lookup, Overrides);
@@ -773,10 +608,8 @@ begin
             LoopDict := GingerDictSet(LoopDict, 'depth', GingerInt(Depth0 + 1));
             LoopDict := GingerDictSet(LoopDict, 'cycle', GingerCallable(@LoopState.Cycle));
             LoopDict := GingerDictSet(LoopDict, 'changed', GingerCallable(@LoopState.Changed));
-            // ADR-0033: loop itself is callable -- GingerDictSet's whole-
-            // record copy carries this field through every call above
-            // "for free" (GingerValue.pas's TGingerValue is a flat record;
-            // CallableVal exists on a gvDict value regardless of Kind).
+            // ADR-0033: loop itself is callable -- carried through for
+            // free by GingerDictSet's whole-record copy.
             LoopDict.CallableVal := TMethod(TGingerCallableFunc(@LoopState.Call));
             Ctx.SetVar('loop', LoopDict);
 
@@ -789,16 +622,10 @@ begin
         Ctx.PopFrame;
       end;
     end;
-    // ADR-0021/0024-style wrap, evaluated while ForBaseline is still
-    // pinned -- laTrue/laFalse used as-is (upstream's non-volatile
-    // branch), laDefer falling through to the live, dynamic
-    // Ctx.Autoescape (upstream's volatile branch, checked at the moment
-    // the generated loop() function is about to return -- i.e. now,
-    // after this level's body has already fully rendered). Deliberately
-    // NOT GingerTextResult: that always reads the dynamic field only,
-    // which would use whatever's live at this *call's* call site rather
-    // than the for-tag's own baseline, getting the very case this ADR
-    // ground-truthed wrong.
+    // ADR-0021/0024-style wrap, evaluated while ForBaseline is still pinned
+    // -- laTrue/laFalse used as-is, laDefer falls through to the live
+    // Ctx.Autoescape. Deliberately NOT GingerTextResult, which only reads
+    // the dynamic field.
     if Ctx.EffectiveAutoescape then
       Result := GingerSafeStr(BodyText)
     else
@@ -809,15 +636,9 @@ begin
 end;
 
 // {% call(params) macro_call_expr %} Body {% endcall %} (ADR-0010): Body
-// becomes the "caller" argument passed to whatever macro_call_expr
-// invokes. Ctx/Lookup/Overrides captured here are the *call site's* --
-// CallSiteDepth (Ctx.FrameDepth at construction, before the invoked
-// macro pushes its own frame) lets Call hide every frame the macro
-// pushed on top for the duration of rendering Body, so a macro
-// parameter never shadows a same-named call-site variable inside the
-// passed-in block (dynamic scoping, ADR-0009, otherwise leaks the
-// macro's own frame into content that was never the macro's to begin
-// with).
+// becomes the "caller" argument. CallSiteDepth lets Call hide every frame
+// the invoked macro pushed, so a macro parameter never shadows a
+// call-site variable inside the passed-in block (ADR-0009).
 type
   TGingerCallerCallable = class
   private
@@ -829,11 +650,7 @@ type
     Overrides: TGingerBlockOverrideArray;
     CallSiteDepth: Integer;
     // ADR-0024: Ctx.LexicalAutoescape as it stood at the {% call %} tag
-    // itself (not wherever caller() is later invoked from inside the
-    // macro) -- upstream's visit_CallBlock routes the caller body
-    // through the same macro_body/frame.inner() mechanism as a real
-    // macro (compiler.py:1345-1348), so it gets the identical lexical
-    // treatment.
+    // itself, not wherever caller() is later invoked from inside the macro.
     LexicalMode: TGingerLexicalAutoescape;
     function Call(const Positional: TGingerValueArray;
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
@@ -851,9 +668,8 @@ begin
   if Length(Positional) > Length(ParamNames) then
     raise EGingerEvalError.Create('Ginger: too many positional arguments for this caller()');
   SetLength(Bound, Length(ParamNames));
-  // Counted against the same budget as macro calls and include/extends/
-  // import (ADR-0011/0014): a macro calling caller() which itself calls
-  // the same macro again, say, is just as real a recursion risk.
+  // Counted against the same recursion budget as macro/include/extends/
+  // import (ADR-0011/0014).
   Ctx.PushLoad('caller()');
   try
   // ADR-0024: same lexical-only swap as TGingerMacroCallable.Call --
@@ -871,8 +687,7 @@ begin
         Bound[I] := True;
       end;
       // caller(x=1) -- keyword args bound by name, same as a macro call
-      // (ADR-0013 said there was "no syntax" for this; there is, and
-      // silently dropping KwNames/KwValues here was a bug -- ADR-0014).
+      // (ADR-0013/0014 bugfix).
       for I := 0 to High(KwNames) do
       begin
         Found := False;
@@ -912,27 +727,14 @@ begin
 end;
 
 // {% import %}/{% from import %} (ADR-0009): renders ModuleName in total
-// isolation -- a brand-new TGingerContext, never the caller's -- and
-// returns a gvDict of whatever ended up bound at its top level (normally
-// just macros). The rendered text itself is discarded; only the bindings
-// matter. PushFrame first so DumpFrame(0) is well-defined even for a
-// module with no top-level statements at all.
+// isolation (a brand-new TGingerContext), returning a gvDict of whatever
+// bound at its top level; rendered text is discarded.
 //
-// Any macro the module defines is owned by *that* throwaway context's
-// frame (see TGingerContext.OwnObject) -- freeing it the moment this
-// function returns would leave the dict's callable dangling the first
-// time anyone actually calls it. TakeOwnedObjects/OwnObject move those
-// objects' lifetime onto OwnerCtx (the importing template's own context)
-// before the throwaway one is torn down. A macro also *runs* against
-// whatever Ctx it was bound to at definition time (dynamic scoping, ADR-
-// 0009's point 3) -- for an in-template macro that is already the live
-// render Ctx, but here it would otherwise be the ModuleCtx about to be
-// destroyed, so it is rebound to OwnerCtx too: an imported macro, once
-// called, falls through to the *importer's* scope for anything it
-// doesn't already have -- which, since ADR-0036, is its own defining
-// module's full top-level namespace (ModuleNamespace, seeded into its
-// own call frame first; see TGingerMacroCallable.Call), not a dangling
-// reference to the module's own throwaway ModuleCtx.
+// A macro the module defines is owned by that throwaway context's frame;
+// TakeOwnedObjects/OwnObject move its lifetime onto OwnerCtx before the
+// throwaway context is torn down, and it is rebound to OwnerCtx so it runs
+// against the importer's scope for anything it doesn't already have --
+// since ADR-0036, its own defining module's full namespace (ModuleNamespace).
 function ImportModuleNamespace(const ModuleName: string; Lookup: TGingerTemplateLookup;
   OwnerCtx: TGingerContext): TGingerValue;
 var
@@ -950,19 +752,12 @@ begin
     try
       ModuleCtx.CopyLoadChainFrom(OwnerCtx);
       // ADR-0024: OwnerCtx.OutermostBaseline, not its live Autoescape --
-      // a fresh ModuleCtx's own GingerRenderTemplate call (about to
-      // happen below) is itself an "outermost" entry for ModuleCtx
-      // (RenderEntryDepth starts at 0), so whatever this is set to
-      // becomes the imported module's own baseline, same independence
-      // {% include %} gets from OutermostBaseline directly.
+      // becomes the imported module's own baseline, same as {% include %}.
       ModuleCtx.Autoescape := OwnerCtx.OutermostBaseline;
-      // ADR-0027: Locale has no "baseline" concept of its own (nothing
-      // sets it mid-render the way {% autoescape %} sets Autoescape),
-      // so it just copies straight from the live OwnerCtx -- same
-      // shape as CopyLoadChainFrom above, not OutermostBaseline's.
+      // ADR-0027: Locale has no "baseline" concept, so it copies the live
+      // OwnerCtx value directly.
       ModuleCtx.Locale := OwnerCtx.Locale;
-      // ADR-0031: same shape as Locale above -- no baseline concept,
-      // just copies the live value.
+      // ADR-0031: same shape as Locale -- no baseline concept, copies live.
       ModuleCtx.TitlecaseWords := OwnerCtx.TitlecaseWords;
       // Shares the same underlying array as OwnerCtx (see EnvGlobals'
       // own comment in GingerContext.pas) -- an Environment-registered
@@ -978,27 +773,15 @@ begin
       ModuleCtx.EnvTests := OwnerCtx.EnvTests;
       ModuleCtx.PushFrame;
       GingerRenderTemplate(Lookup(ModuleName), ModuleCtx, Lookup);
-      // ADR-0034: GingerRenderTemplate's own "self" binding lands in
-      // frame 0 too (the first-ever PushFrame above makes it the one
-      // DumpFrame(0) harvests) -- filtered back out here so it never
-      // shows up as a spurious "ns.self" on the imported namespace.
-      // ADR-0035: a leading-underscore top-level name (macro or
-      // {% set %} var alike) is filtered the same way -- ground-truthed:
-      // "{% import x as mod %}{{ mod._m() }}" raises UndefinedError
-      // upstream, i.e. the module namespace itself never carries it,
-      // not a per-access check. (The *other* half of ADR-0035 -- a
-      // leading underscore in "{% from x import name %}" -- is a pure
-      // parse-time rejection of the source name, handled entirely in
-      // GingerTemplateParser.pas's ParseFromImport; nothing to do here
-      // for that form.)
+      // ADR-0034: "self" lands in frame 0 too, filtered back out here so
+      // it never shows up as "ns.self". ADR-0035: a leading-underscore
+      // top-level name is filtered the same way (the import-side half;
+      // "{% from x import _name %}" is rejected at parse time instead).
       Result := ModuleCtx.DumpFrame(0);
-      // ADR-0036: RawNamespace keeps the *unfiltered* dict -- every
-      // sibling, including "self" and any underscore-prefixed name --
-      // for TGingerMacroCallable.Call's own use below. Filtering (into
-      // Result/Filtered) only ever controls what the *importer* can
-      // reach through "mod.x"/"{% from %} import x" -- it was never
-      // about what a macro from this same module can reach from inside
-      // its own body.
+      // ADR-0036: RawNamespace keeps the *unfiltered* dict for
+      // TGingerMacroCallable.Call's own use; Filtering (into Result)
+      // only controls what the *importer* can reach, never what a macro
+      // from this same module can reach from inside its own body.
       RawNamespace := Result;
       if Result.Kind = gvDict then
       begin
@@ -1013,36 +796,18 @@ begin
       for I := 0 to High(Taken) do
       begin
         // ADR-0039: OwnerCtx's own ROOT frame, not whatever frame is
-        // innermost right now -- an {% import %}/{% from import %}
-        // reached from inside a {% for %}/{% with %} body can re-
-        // export a module-level cycler/joiner/namespace Binder that
-        // then gets assigned onto something outliving that body (most
-        // directly, a namespace attribute); owning it at the current
-        // frame would dangle the moment that frame pops, the same
-        // hazard the direct (non-import) creation path already had to
-        // solve. Applying this to every harvested object, not just
-        // Binders, is strictly safer -- it also closes ADR-0009's own
-        // "macro defined inside a for-loop" lifetime gap for an
-        // IMPORTED macro, at the cost of nothing a real template would
-        // notice (caught by advisor as a second escape path after the
-        // direct-creation fix landed).
+        // innermost right now -- a re-exported module-level object
+        // assigned onto something outliving its body would otherwise
+        // dangle once the current frame pops; also closes ADR-0009's
+        // "macro defined inside a for-loop" lifetime gap for imports.
         OwnerCtx.OwnObjectAtRoot(Taken[I]);
         if Taken[I] is TGingerMacroCallable then
         begin
           TGingerMacroCallable(Taken[I]).Ctx := OwnerCtx;
-          // ADR-0036: set ONLY the first time -- a nested import (this
-          // module itself {% import %}s another one) re-takes that
-          // inner module's already-tagged macros via TakeOwnedObjects
-          // too (ownership transfer cascades: inner module's macros
-          // land in ModuleCtx's frame 0 just like this module's own,
-          // so the *outer* ImportModuleNamespace call sees them again
-          // in its own Taken array). Overwriting unconditionally here
-          // would stamp the inner module's macros with the *outer*
-          // module's namespace instead of their own, breaking their
-          // own sibling lookups the moment anything re-exports them.
-          // The innermost import always finishes (and sets this field)
-          // before the outer one's own TakeOwnedObjects runs, so "still
-          // unset" correctly means "not yet claimed by its own module".
+          // ADR-0036: set ONLY the first time -- a nested import re-takes
+          // the inner module's already-tagged macros too via cascading
+          // TakeOwnedObjects; overwriting unconditionally would stamp them
+          // with the outer module's namespace instead of their own.
           if TGingerMacroCallable(Taken[I]).ModuleNamespace.Kind <> gvDict then
             TGingerMacroCallable(Taken[I]).ModuleNamespace := RawNamespace;
         end
@@ -1057,27 +822,12 @@ begin
   end;
 end;
 
-// Walks from Nodes upward through however many {% extends %} links are
-// chained, merging block overrides as it goes (a name already present --
-// from a closer descendant -- wins over one found further up), and returns
-// the Nodes of whichever template is *not* itself a single extends node --
-// the one that actually gets rendered. Each level's own Preamble is
-// *collected* into Preambles (nearest-last; see below) but deliberately
-// not rendered here -- GingerRenderTemplate renders the whole collected
-// list once, after RegisterOwnBlocks has finished, and before the
-// resolved template's own body (ADR-0018 amendment). Rendering a
-// preamble this early would run it against an incomplete Overrides: a
-// block-form {% set %} that itself has a {% block %} nested in its own
-// body still has that block *node* sitting in the set's Body after
-// CollectBlocks runs (CollectBlocks moves the block's own content out
-// and nils the block node's Body, but leaves the block node itself in
-// place) -- so rendering that set node as a preamble walks straight into
-// RenderBody's normal TGingerTplBlock/super() handling, against
-// whatever Overrides looks like *at that point in the recursion*, which
-// is missing every ancestor further up the chain and the base
-// template's own fallback link (RegisterOwnBlocks hasn't run yet). A
-// super() call reaching the end of that still-incomplete chain would
-// raise "no parent block" for an otherwise-valid template.
+// Walks from Nodes upward through chained {% extends %} links, merging
+// block overrides (nearest wins), and returns the actually-rendered
+// template's Nodes. Each level's Preamble is collected into Preambles
+// (nearest-last) but rendered only once Overrides is fully finalized
+// (ADR-0018 amendment) -- rendering one early would walk into
+// RenderBody's block/super() handling against a still-incomplete chain.
 function ResolveExtendsChain(const Nodes: TGingerTplNodeArray; Ctx: TGingerContext;
   Lookup: TGingerTemplateLookup; var Overrides: TGingerBlockOverrideArray;
   var Preambles: TGingerTplNodeArray): TGingerTplNodeArray;
@@ -1171,12 +921,9 @@ begin
     else if Node is TGingerTplOutput then
     begin
       OutVal := GingerEvalExpr(TGingerTplOutput(Node).Expr, Ctx);
-      // ADR-0021: the one place autoescape actually escapes -- not
-      // {% call %}/{% include %}/block concatenation, which append text
-      // that's already fully rendered. ADR-0024: EffectiveAutoescape,
-      // not the live/dynamic Autoescape -- a macro/caller()/block body's
-      // own {{ }} statements escape according to where that body was
-      // written, not wherever it happens to be called from.
+      // ADR-0021: the one place autoescape actually escapes. ADR-0024:
+      // EffectiveAutoescape, not the live Autoescape -- a {{ }} escapes
+      // per where its enclosing body was written, not where it's called.
       if Ctx.EffectiveAutoescape and not ((OutVal.Kind = gvString) and OutVal.Safe) then
         Result := Result + GingerEscapeHtml(GingerToDisplayString(OutVal)).StrVal
       else
@@ -1196,23 +943,17 @@ begin
     end
     else if Node is TGingerTplFor then
     begin
-      // ADR-0033: captured here, at the for-tag's own lexical position,
-      // before anything else about this tag runs -- the baseline every
-      // level of a "recursive" loop's body renders under, identically
-      // at every depth, regardless of what any nested "{% autoescape %}"
-      // around a later loop(...) call site is doing (see RenderForLevel).
+      // ADR-0033: captured at the for-tag's own lexical position -- the
+      // baseline every level of a "recursive" loop's body renders under,
+      // regardless of a nested {% autoescape %} around a later loop() call.
       ForBaseline := Ctx.LexicalAutoescape;
       IterVal := GingerEvalExpr(TGingerTplFor(Node).Iterable, Ctx);
       Items := GingerIterableToItems(IterVal);
 
-      // ADR-0032: filter eagerly, before anything loop.*-related is built,
-      // so index/first/last/length/revindex/cycle all reflect the filtered
-      // sequence, not the original one (matches upstream: the generated
-      // Python wraps a filtering generator around the iterable *before*
-      // LoopContext ever sees it). Evaluated in its own scratch frame with
-      // only the loop target(s) bound -- "loop" is deliberately not set
-      // here, same as upstream's separate test_frame (see TGingerTplFor.Test's
-      // doc comment for the one place this still differs from upstream).
+      // ADR-0032: filter eagerly, before loop.* is built, so
+      // index/first/last/length/revindex/cycle reflect the filtered
+      // sequence. Evaluated in its own scratch frame with only the loop
+      // target(s) bound -- "loop" deliberately not set here.
       if (Length(Items) > 0) and Assigned(TGingerTplFor(Node).Test) then
       begin
         Filtered := [];
@@ -1236,10 +977,9 @@ begin
       if TGingerTplFor(Node).Recursive then
       begin
         // ADR-0033: even the outermost pass of a recursive for goes
-        // through the exact same output-escaping decision an ordinary
-        // "{{ expr }}" statement would -- it's appended here, never
-        // RenderBody'd directly into Result, matching upstream's own
-        // "loop(...)" call-and-write for the initial pass too.
+        // through the same output-escaping decision an ordinary
+        // "{{ expr }}" would, appended here rather than RenderBody'd
+        // directly into Result.
         ForValue := RenderForLevel(TGingerTplFor(Node), Items, Ctx, Lookup, Overrides,
           ForBaseline, 0);
         if Ctx.EffectiveAutoescape and not ((ForValue.Kind = gvString) and ForValue.Safe) then
@@ -1251,11 +991,10 @@ begin
         Result := Result + RenderBody(TGingerTplFor(Node).ElseBody, Ctx, Lookup, Overrides)
       else
       begin
-        // Outer, per-loop frame: owns LoopState so loop.cycle()'s bound
-        // index survives across iterations (freed with this frame, not
-        // recreated each pass). Each iteration then gets its own nested
-        // frame -- ADR-0019 -- so a {% set %} inside the body does not
-        // leak into the next iteration (test_intended_scoping_with_set).
+        // Outer, per-loop frame: owns LoopState so loop.cycle()'s index
+        // survives across iterations. Each iteration gets its own nested
+        // frame (ADR-0019) so a {% set %} inside doesn't leak between
+        // iterations.
         Ctx.PushFrame;
         try
           LoopState := TGingerLoopCallable.Create;
@@ -1284,12 +1023,9 @@ begin
               else
                 LoopDict := GingerDictSet(LoopDict, 'nextitem', GingerUndefined);
               // ADR-0033: depth/depth0 on every loop, not just a
-              // recursive one's -- ground-truthed, a plain loop's own
-              // "loop.depth" is 1 upstream too. CallableVal is set
-              // unconditionally as well (LoopState.Node stays nil here,
-              // so Call() raises upstream's exact "must have the
-              // 'recursive' marker" message rather than falling through
-              // to GingerEval.pas's generic "not supported yet").
+              // recursive one's. CallableVal is also set unconditionally,
+              // so Call() raises the "must have the 'recursive' marker"
+              // message rather than falling through to a generic error.
               LoopDict := GingerDictSet(LoopDict, 'depth0', GingerInt(0));
               LoopDict := GingerDictSet(LoopDict, 'depth', GingerInt(1));
               LoopDict := GingerDictSet(LoopDict, 'cycle', GingerCallable(@LoopState.Cycle));
@@ -1311,16 +1047,10 @@ begin
     begin
       if TGingerTplSet(Node).AttrName <> '' then
       begin
-        // ADR-0039: {% set ns.attr = ... %} -- mutates the namespace
-        // object itself (reference semantics), not a binding in the
-        // current frame. Ctx.GetVar, not GingerLookupGlobal -- "ns"
-        // must already be bound by an earlier {% set ns = namespace(...) %}
-        // in some enclosing frame; ground-truthed: assigning an
-        // attribute on a non-namespace value (or an unbound name) raises
-        // upstream too ("cannot assign attribute on non-namespace object").
-        // ADR-0050: a namespace-attribute target is always a single
-        // name -- the parser never builds a node with both AttrName
-        // set and more than one VarNames entry.
+        // ADR-0039: {% set ns.attr = ... %} mutates the namespace object
+        // itself (reference semantics), not a frame binding; "ns" must
+        // already be bound in some enclosing frame. ADR-0050: a
+        // namespace-attribute target is always a single name.
         NsVal := Ctx.GetVar(TGingerTplSet(Node).VarNames[0]);
         if NsVal.Kind <> gvNamespace then
           raise EGingerEvalError.Create(
@@ -1333,9 +1063,8 @@ begin
             GingerTextResult(RenderBody(TGingerTplSet(Node).Body, Ctx, Lookup, Overrides), Ctx));
       end
       else if Assigned(TGingerTplSet(Node).Expr) then
-        // ADR-0050: Length(VarNames) = 1 is the ordinary, pre-existing
-        // case; BindForLoopTargets handles both that and the new
-        // tuple-target case uniformly.
+        // ADR-0050: BindForLoopTargets handles both the ordinary
+        // single-name case and tuple-target unpacking uniformly.
         BindForLoopTargets(Ctx, TGingerTplSet(Node).VarNames,
           GingerEvalExpr(TGingerTplSet(Node).Expr, Ctx))
       else
@@ -1358,12 +1087,9 @@ begin
     end
     else if Node is TGingerTplAutoescape then
     begin
-      // ADR-0023: scoped like {% with %} (matches upstream's
-      // parse_autoescape wrapping its body in nodes.Scope) -- a
-      // {% set %} inside doesn't leak out, and if the body raises,
-      // the try/finally still restores Ctx.Autoescape before the
-      // exception propagates (same ADR-0016 bug class as every other
-      // scoped construct touching a Ctx that may be reused).
+      // ADR-0023: scoped like {% with %} -- a {% set %} inside doesn't
+      // leak out, and try/finally restores Ctx.Autoescape even if the
+      // body raises (ADR-0016 bug class).
       Ctx.PushFrame;
       SavedAutoescape := Ctx.Autoescape;
       SavedLexical := Ctx.LexicalAutoescape;
@@ -1376,21 +1102,12 @@ begin
         // macro/caller()/super() Safe-wrap, and {% include %}/
         // {% import %}'s own baseline all read.
         Ctx.Autoescape := AutoescapeBool;
-        // ADR-0024: only a literal boolean bakes a concrete lexical
-        // value for everything nested in Body (matching upstream's
-        // compile-time constant propagation) -- a non-literal Expr
-        // instead marks the frame "volatile" (compiler.py:1978), so
-        // nested {{ }}/"~" sites fall through to the live Autoescape
-        // at the moment *they* execute, same as before this ADR.
-        // A literal nested *inside* an already-volatile region must not
-        // re-bake a concrete value: upstream's visit_EvalContextModifier
-        // only ever sets frame.eval_ctx.volatile = True, never clears it
-        // back on a later literal (compiler.py:1969-1981) -- once a
-        // non-literal ancestor made this subtree volatile, it stays
-        // volatile all the way down to wherever the *outermost* volatile
-        // tag's own scope ends, regardless of how many literal
-        // {% autoescape %} tags nest inside it. SavedLexical is this
-        // tag's own pre-entry (inherited) value.
+        // ADR-0024: only a literal boolean bakes a concrete lexical value;
+        // a non-literal Expr marks the frame "volatile" instead, falling
+        // through to the live Autoescape at each nested {{ }} site. A
+        // literal nested inside an already-volatile region does not
+        // re-bake a concrete value -- volatile stays volatile all the way
+        // down. SavedLexical is this tag's pre-entry inherited value.
         if (AutoescapeExpr is TGingerConst) and (TGingerConst(AutoescapeExpr).Kind = ckBool)
            and (SavedLexical <> laDefer) then
         begin
@@ -1410,13 +1127,10 @@ begin
     end
     else if Node is TGingerTplFilterBlock then
     begin
-      // ADR-0048: Body renders exactly like any other nested body (no
-      // lexical-baseline reset -- filter blocks aren't a definition site,
-      // same as if/for/with); its rendered text becomes Chain's implicit
-      // "$filter" operand in a throwaway frame, then the filtered result
-      // is appended RAW, never re-escaped -- ground-truthed against
-      // compiler.py's visit_FilterBlock (start_write/visit_Filter/
-      // end_write, no finalize step), unlike {{ }}'s own output path.
+      // ADR-0048: Body renders like any other nested body (no
+      // lexical-baseline reset); its text becomes Chain's implicit
+      // "$filter" operand, and the filtered result is appended RAW, never
+      // re-escaped, unlike {{ }}'s own output path.
       FilterBlockText := RenderBody(TGingerTplFilterBlock(Node).Body, Ctx, Lookup, Overrides);
       Ctx.PushFrame;
       try
@@ -1430,17 +1144,11 @@ begin
     else if Node is TGingerTplBlock then
     begin
       // The full super() chain: every override, nearest-first. The base
-      // template's own body -- this node's, when nothing overrode it,
-      // or the node RegisterOwnBlocks found with this same name
-      // elsewhere in the base template when something did -- is always
-      // already the chain's last link by the time RenderBody runs
-      // (GingerRenderTemplate calls RegisterOwnBlocks on the resolved
-      // tree before this), so no extra append is needed here (ADR-0014
-      // bugfix: appending this *node's* own Body here, unconditionally,
-      // used to silently lose the base template's real content whenever
-      // this node was itself a nested block inside an over-written
-      // ancestor body, whose own Body had already been emptied out by
-      // CollectBlocks).
+      // template's own body is always already the chain's last link by
+      // the time RenderBody runs, so no extra append is needed here
+      // (ADR-0014 bugfix: appending this node's own Body unconditionally
+      // used to silently lose it when nested inside an overwritten
+      // ancestor, emptied out by CollectBlocks).
       if FindBlockOverride(Overrides, TGingerTplBlock(Node).BlockName, OverrideBodies) then
         FullChain := OverrideBodies
       else
@@ -1466,14 +1174,10 @@ begin
       if not Assigned(Lookup) then
         raise EGingerEvalError.Create(
           'Ginger: {% include %} needs an environment -- render via TGingerEnvironment.RenderTemplate');
-      // Its own frame: "with context" (it can read the includer's
-      // variables, the Jinja default), but a set/loop-var inside it does
-      // not leak back once the include returns -- same scoping "for" and
-      // "with" already give themselves.
-      // PushLoad before PushFrame, each inside its own try/finally: if
-      // PushLoad raises (depth cap), no frame was ever pushed to strand
-      // (ADR-0016 -- PushFrame used to run first and unconditionally,
-      // so a caught depth-cap error left one frame on Ctx forever).
+      // Its own frame: "with context" (reads the includer's variables),
+      // but a set/loop-var inside it doesn't leak back, same as "for"/
+      // "with". PushLoad before PushFrame, each in its own try/finally,
+      // so a depth-cap raise never strands a pushed frame (ADR-0016).
       Ctx.PushLoad(NameVal.StrVal);
       try
         Ctx.PushFrame;
@@ -1564,9 +1268,8 @@ begin
 end;
 
 // ADR-0034: one TGingerSelfBlockCallable per finalized override name,
-// built fresh on every GingerRenderTemplate entry (not just the
-// outermost) -- ground-truthed: an {% include %}'d template gets its
-// own "self", seeing only its own blocks, never the includer's.
+// built fresh on every GingerRenderTemplate entry -- an included
+// template gets its own "self", never the includer's.
 function BuildSelfDict(const Overrides: TGingerBlockOverrideArray;
   Lookup: TGingerTemplateLookup; Ctx: TGingerContext): TGingerValue;
 var
@@ -1598,28 +1301,16 @@ var
   SavedAutoescapeEntry: Boolean;
   SavedSelf: TGingerValue;
 begin
-  // ADR-0024: OutermostBaseline is captured once, the first time this
-  // Ctx enters GingerRenderTemplate at all (direct render, or the very
-  // first {% include %}/{% import %}), and left completely alone by
-  // every nested re-entry from here on -- {% extends %} never reaches
-  // this branch a second time, since it resolves within one call. This
-  // is what gives an included/imported template's own baseline the
-  // same independence upstream gets from compiling it against its own
-  // environment.autoescape(name): neither sees whatever {% autoescape %}
-  // region its own {% include %}/{% import %} tag happens to be
-  // dynamically nested inside at the moment it fires.
+  // ADR-0024: OutermostBaseline is captured once, on this Ctx's first
+  // entry here, and left alone by every nested re-entry -- giving an
+  // included/imported template's own baseline the same independence
+  // from its dynamic surroundings upstream gets too.
   if Ctx.RenderEntryDepth = 0 then
   begin
     Ctx.OutermostBaseline := Ctx.Autoescape;
     // ADR-0039: the frame OwnObjectAtRoot owns into for this render --
-    // whatever frame the outermost caller (RenderOf,
-    // TGingerEnvironment.RenderTemplate, or a fresh {% import %}
-    // ModuleCtx, each pushing their own render-scoped frame, or
-    // pushing none at all for a brand-new ModuleCtx) last pushed
-    // before reaching here. Never frame 0 unconditionally -- a caller
-    // that did Ctx.SetVar(...) before rendering already has a
-    // persistent frame 0 of its own, which this render must not pile
-    // onto.
+    // whatever frame the outermost caller last pushed, never frame 0
+    // unconditionally, since a caller may already have its own frame 0.
     Ctx.RenderRootFrame := Ctx.FrameDepth - 1;
     if Ctx.RenderRootFrame < 0 then Ctx.RenderRootFrame := 0;
   end;
@@ -1628,15 +1319,8 @@ begin
   SavedBlockBaseline := Ctx.BlockBaseline;
   // ADR-0024: Autoescape (runtime) is reset here too, not just the
   // lexical field -- an included/imported template gets a genuinely
-  // fresh runtime eval_ctx in upstream (runtime.py:176), so its own
-  // macro/caller()/super() Safe-wraps and eval-ctx filters must see
-  // the baseline too, not the includer's live value (otherwise a
-  // text producer inside the include renders against one value while
-  // the includer's surrounding {% autoescape %} tag re-escapes the
-  // (already correctly escaped) result against a different one --
-  // double escaping, not just a missed escape). At the outermost
-  // entry this is a no-op (Autoescape already equals the baseline it
-  // was captured from).
+  // fresh runtime value, else its text producers could double-escape
+  // against the includer's live value. No-op at the outermost entry.
   SavedAutoescapeEntry := Ctx.Autoescape;
   Ctx.Autoescape := Ctx.OutermostBaseline;
   if Ctx.OutermostBaseline then
@@ -1650,22 +1334,14 @@ begin
     ResolvedNodes := ResolveExtendsChain(Nodes, Ctx, Lookup, Overrides, Preambles);
     Registered := nil;
     RegisterOwnBlocks(ResolvedNodes, Overrides, Registered);
-    // ADR-0034: "self" is (re)bound here, after Overrides is fully
-    // finalized, on *every* entry -- including an {% include %}/
-    // {% import %}'s own re-entry, not just the outermost one -- so
-    // each template sees only its own blocks. Saved/restored the same
-    // shape as SavedLexical/SavedAutoescapeEntry/SavedBlockBaseline
-    // above, so an include returns its includer's own "self" binding
-    // (if any) unchanged.
+    // ADR-0034: "self" is (re)bound here, after Overrides is finalized,
+    // on every entry -- so each template sees only its own blocks, and
+    // an include restores its includer's own "self" binding afterward.
     SavedSelf := Ctx.GetVar('self');
     Ctx.SetVar('self', BuildSelfDict(Overrides, Lookup, Ctx));
-    // Rendered only now, after Overrides is fully finalized (every
-    // ancestor's block override merged in, and the base template's own
-    // fallback links registered by RegisterOwnBlocks just above) -- see
-    // ResolveExtendsChain's comment for why rendering any earlier, while
-    // the chain was still being resolved, was a real bug (ADR-0018
-    // amendment). Text discarded; only the bindings matter, same as
-    // {% import %} itself.
+    // Rendered only now, after Overrides is fully finalized -- rendering
+    // any earlier was a real bug (ADR-0018 amendment). Text discarded;
+    // only the bindings matter, same as {% import %}.
     RenderBody(Preambles, Ctx, Lookup, Overrides);
     Result := RenderBody(ResolvedNodes, Ctx, Lookup, Overrides);
   finally

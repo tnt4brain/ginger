@@ -12,23 +12,10 @@ type
   TGingerFilterFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray; const KwNames: array of string;
     const KwValues: TGingerValueArray): TGingerValue;
-  // Opt-in second filter signature (ADR-0022), mirroring upstream's
-  // @pass_eval_context decorator: a filter whose result depends on
-  // whether autoescape is on (e.g. "join", which must decide whether to
-  // HTML-escape at all) registers here instead of as a plain
-  // TGingerFilterFunc, rather than widening that public signature and
-  // breaking every already-registered user filter. ADR-0027 added
-  // Locale to this same signature rather than a third one -- only one
-  // built-in filter ("join") used it before upper/lower needed Locale
-  // too, so there was no broad "already-registered user filter" base
-  // to protect here the way there was for the plain signature above.
-  // ADR-0031 widened this signature a second time (after ADR-0027's
-  // Locale) to carry TitlecaseWords -- same reasoning as ADR-0027: only
-  // FilterTitle actually reads it (FilterCapitalize does NOT -- true
-  // titlecase is already |capitalize's unconditional, parity-fix
-  // behavior per ADR-0029, not gated by this flag at all), but Ginger
-  // is unpublished/pre-1.0, so a breaking signature change outright
-  // beats a third filter type.
+  // Opt-in second filter signature (ADR-0022) for a filter whose result
+  // depends on autoescape (e.g. "join"), rather than widening the plain
+  // TGingerFilterFunc signature. ADR-0027 added Locale and ADR-0031 added
+  // TitlecaseWords to this same signature rather than further filter kinds.
   TGingerEvalCtxFilterFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray; const KwNames: array of string;
     const KwValues: TGingerValueArray; Autoescape: Boolean;
@@ -37,13 +24,8 @@ type
     const Args: TGingerValueArray): Boolean;
 
   // ADR-0053: entries for TGingerEnvironment.RegisterFilter/
-  // RegisterEvalCtxFilter/RegisterTest (GingerLoader.pas) -- moved here
-  // from GingerContext.pas (which still owns the Ctx.EnvFilters/
-  // EnvEvalCtxFilters/EnvTests fields and the Ctx-aware
-  // GingerLookupEnvFilter/EvalCtxFilter/Test lookups built on them) so
-  // that TGingerEnvAwareFilterFunc below can reference these array
-  // types directly without a unit-dependency cycle: GingerContext
-  // depends on GingerFilters, not the other way round.
+  // RegisterEvalCtxFilter/RegisterTest; live here (not GingerContext.pas)
+  // so TGingerEnvAwareFilterFunc below can reference them without a cycle.
   TGingerEnvFilterEntry = record
     Name: string;
     Func: TGingerFilterFunc;
@@ -60,16 +42,11 @@ type
   end;
   TGingerEnvTestArray = array of TGingerEnvTestEntry;
 
-  // ADR-0053: a third filter kind, for the handful of built-ins that
-  // look another filter/test up BY NAME at call time -- map's
-  // filter-name mode (GingerDispatchFilterByName) and select/reject/
-  // selectattr/rejectattr's test-name argument. These are the only
-  // filters that need to see Ctx's own Environment-registered
-  // filters/tests (the three array types above) to do that lookup
-  // correctly, so they get a dedicated function type carrying those
-  // arrays, rather than widening TGingerFilterFunc/TGingerEvalCtxFilterFunc
-  // itself -- which would touch every already-registered plain/eval-ctx
-  // filter (built-in or user) for a capability only these five use.
+  // ADR-0053: a fourth filter kind, for the handful of built-ins
+  // (map/select/reject/selectattr/rejectattr) that look another
+  // filter/test up BY NAME and so need Ctx's Environment-registered
+  // filters/tests -- a dedicated type rather than widening
+  // TGingerFilterFunc/TGingerEvalCtxFilterFunc for everyone else.
   TGingerEnvAwareFilterFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray; const KwNames: array of string;
     const KwValues: TGingerValueArray; Autoescape: Boolean;
@@ -200,13 +177,9 @@ end;
 
 // ADR-0042: shared positional+keyword argument binder for filters that
 // take more than the implicit Value -- maps Args/KwNames/KwValues onto
-// ParamNames (in declared order), falling back to Defaults, and raises
-// the same way Python's own argument binding does: too many positional
-// arguments, an unknown keyword name, or a name given both positionally
-// and by keyword. Every group-A filter below goes through this instead
-// of hand-rolling its own KwNames scan (which is how FilterDefault's
-// "boolean" bug -- only ever read by keyword, never Args[1] -- happened
-// in the first place).
+// ParamNames, falling back to Defaults, raising the way Python's own
+// argument binding does (too many positional, unknown keyword, or a
+// name given both ways).
 function GingerBindFilterArgs(const FilterName: string;
   const Args: TGingerValueArray; const KwNames: array of string;
   const KwValues: TGingerValueArray; const ParamNames: array of string;
@@ -341,12 +314,8 @@ begin
 end;
 
 // Codepoint-aware (ADR-0025 convention): Chars is split into whole
-// characters via Utf8SplitChars and stripping compares whole characters,
-// not bytes -- byte-wise Pos() would falsely match a continuation byte
-// that happens to equal a byte inside a different multi-byte Chars
-// character, corrupting the UTF-8 (ground-truthed: "hiЫ"|trim("«") must
-// stay "hiЫ" unchanged -- "Ы" and "«" are unrelated codepoints that
-// happen to share a trailing byte).
+// characters via Utf8SplitChars so stripping compares whole characters,
+// not bytes -- a byte-wise Pos() could falsely match a continuation byte.
 function TrimCharsBoth(const S, Chars: string): string;
 var
   SChars, CharsChars: TGingerCharArray;
@@ -473,10 +442,8 @@ end;
 
 // ADR-0043: shared ordering for min/max/unique/sort/dictsort-by-value --
 // numeric cross-type comparison reuses GingerCompareNumeric (ADR-0040),
-// string comparison is case-insensitive by default (lowercased via
-// Utf8LowerCase, matching upstream's `ignore_case` postprocessor) unless
-// CaseSensitive. Raises on any other pairing (matches Python's own
-// TypeError on e.g. "1 < 'x'" inside sorted()/min()/max()).
+// string comparison is case-insensitive by default unless CaseSensitive.
+// Raises on any other pairing.
 function GingerCompareForSort(const L, R: TGingerValue; CaseSensitive: Boolean): Integer;
 var
   Cmp: Integer;
@@ -524,11 +491,9 @@ begin
     if not (S[I] in ['0'..'9']) then Exit(False);
 end;
 
-// Ground-truthed: upstream splits an attribute path on "." (integer parts
-// looked up as integers, everything else as a string key/attr name) --
-// GingerSplitAttrPath mirrors _prepare_attribute_parts's splitting, minus
-// the int/string typing (GingerAttrPathLookup below decides that per-Kind
-// instead, since Ginger's dict keys are always strings -- ADR-0025).
+// Splits an attribute path on "." (GingerAttrPathLookup decides int-vs-
+// string typing per-Kind instead, since Ginger's dict keys are always
+// strings -- ADR-0025).
 function GingerSplitOnChar(const S: string; Sep: Char): TGingerCharArray;
 var
   Parts: array of string;
@@ -643,17 +608,10 @@ end;
 
 { Builtin filters }
 
-// ADR-0022: keeps Safe unconditionally, autoescape or not -- matches
-// real Jinja, where `soft_str(s).upper()` on a Markup value returns
-// another Markup via Markup.upper(), regardless of context.
-// ADR-0026: case mapping is codepoint-based (GingerUtf8.Utf8UpperCase),
-// not FPC's byte-wise UpperCase, so it handles non-ASCII letters (e.g.
-// Cyrillic) correctly. Known deviation from upstream, see ADR-0026:
-// Unicode's length-changing SpecialCasing rules ("ß" -> "SS") aren't
-// applied -- only simple 1:1 codepoint case mapping.
-// ADR-0027: registered as an eval-ctx filter (not a plain one) purely
-// to reach Ctx.Locale -- Autoescape is accepted but unused, same as
-// FilterJoin ignoring Locale below.
+// ADR-0022: keeps Safe unconditionally, autoescape or not. ADR-0026:
+// case mapping is codepoint-based (Utf8UpperCase), not FPC's byte-wise
+// UpperCase. ADR-0027: registered as an eval-ctx filter purely to reach
+// Ctx.Locale -- Autoescape is accepted but unused.
 function FilterUpper(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
   Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
@@ -674,12 +632,9 @@ begin
     Result := GingerStr(Utf8LowerCase(GingerToDisplayString(Value), Locale));
 end;
 
-// ADR-0029: mirrors upstream's str.capitalize() exactly, including
-// Markup.capitalize() wrapping its result back in Markup -- Safe is
-// preserved, ground-truthed against a real Jinja render under
-// autoescape (unlike FilterTitle below, which drops it). Locale is a
-// Ginger-only extension beyond upstream, same reasoning as
-// FilterUpper/FilterLower above.
+// ADR-0029: mirrors upstream's str.capitalize() exactly -- Safe is
+// preserved (unlike FilterTitle below, which drops it). Locale is a
+// Ginger-only extension, same as FilterUpper/FilterLower above.
 function FilterCapitalize(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
   Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
@@ -690,13 +645,9 @@ begin
     Result := GingerStr(Utf8Capitalize(GingerToDisplayString(Value), Locale));
 end;
 
-// ADR-0029: mirrors upstream's do_title exactly, including dropping
-// Safe unconditionally -- upstream's own word-splitting regex returns
-// plain str pieces even for Markup input, so Safe never survives the
-// round trip regardless of the input, ground-truthed against a real
-// Jinja render under autoescape.
-// ADR-0031: TitlecaseWords is the one deliberate, opt-in divergence
-// from that upstream parity -- see Utf8Title's own doc comment.
+// ADR-0029: mirrors upstream's do_title exactly, including dropping Safe
+// unconditionally. ADR-0031: TitlecaseWords is the one deliberate,
+// opt-in divergence from that parity -- see Utf8Title's own doc comment.
 function FilterTitle(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
   Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
@@ -704,10 +655,9 @@ begin
   Result := GingerStr(Utf8Title(GingerToDisplayString(Value), Locale, TitlecaseWords));
 end;
 
-// ADR-0042: now goes through GingerBindFilterArgs, so "boolean" can be
-// given positionally (Args[1], e.g. "{{ false|default('no', true) }}")
-// as well as by keyword -- the original version only ever read it from
-// KwNames, ground-truthed as wrong against a real Jinja render.
+// ADR-0042: goes through GingerBindFilterArgs, so "boolean" can be given
+// positionally (e.g. "{{ false|default('no', true) }}") as well as by
+// keyword.
 function FilterDefault(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
@@ -729,10 +679,8 @@ begin
   Result := GingerSafeStr(GingerToDisplayString(Value));
 end;
 
-// ADR-0021: HTML-escapes Value explicitly, e.g. inside an expression
-// where autoescape alone wouldn't reach it. Idempotent on an already-
-// Safe string (matching markupsafe's own Markup.escape), so
-// {{ x|e|e }} never double-escapes.
+// ADR-0021: HTML-escapes Value explicitly. Idempotent on an already-Safe
+// string, so {{ x|e|e }} never double-escapes.
 function FilterEscape(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
@@ -754,19 +702,11 @@ begin
   end;
 end;
 
-// Upstream's sync_do_first is "next(iter(seq))" (filters.py) -- for a
-// string, Python's str.__iter__ (inherited unchanged by Markup, which
-// overrides __getitem__ but not __iter__/__reversed__ -- markupsafe.py)
-// always yields plain str characters, never Markup, regardless of
-// whether the input was Safe. Confirmed against a real Jinja render
-// (Environment(autoescape=True), '{{ ("<b>"|safe)|first }}' -> '&lt;',
-// escaped -- Safe genuinely dropped). Do NOT "fix" this to match
-// FilterLast below -- the asymmetry is upstream's, not a Ginger bug.
-// ADR-0025 closed-out gap: on a dict, both filters iterate by key
-// (insertion order, same as {% for k in d %} -- GingerRender.pas's
-// gvDict branch of TGingerTplFor confirms this) -- ground-truthed
-// against a real Jinja render, dict keys are always plain strings in
-// Ginger's model so there's no Safe to propagate either way.
+// Upstream's sync_do_first is "next(iter(seq))" -- a string always
+// yields plain str characters, never Markup (Safe genuinely dropped).
+// Do NOT "fix" this to match FilterLast below -- the asymmetry is
+// upstream's, not a Ginger bug. ADR-0025: on a dict, both filters
+// iterate by key (insertion order).
 function FilterFirst(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 begin
@@ -807,17 +747,11 @@ begin
     Result := GingerUndefined;
 end;
 
-// ADR-0022: registered as an eval-ctx filter (needs Autoescape) rather
-// than a plain one, matching upstream's sync_do_join:
-//   - autoescape off: plain join, never Safe (unchanged from before
-//     this ADR).
-//   - autoescape on, nothing Safe (not the separator, no item): still
-//     a plain join, not Safe -- {{ output }} escapes it anyway.
-//   - autoescape on, separator or any item Safe: every non-Safe part
-//     (separator included) gets HTML-escaped, the rest join as-is,
-//     result is Safe. Mirrors markupsafe's own Markup.join(), which
-//     maps Markup.escape (idempotent on an already-Safe part) over
-//     every item once the join is known to involve Markup at all.
+// ADR-0022: registered as an eval-ctx filter (needs Autoescape),
+// matching upstream's sync_do_join: autoescape off is always a plain
+// join; autoescape on with nothing Safe is still plain; autoescape on
+// with the separator or any item Safe HTML-escapes every non-Safe part
+// and returns Safe, mirroring markupsafe's Markup.join().
 function FilterJoin(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray;
   Autoescape: Boolean; const Locale: string; TitlecaseWords: Boolean): TGingerValue;
@@ -1309,13 +1243,10 @@ begin
   Result := GingerInt(Count);
 end;
 
-// ADR-0042: registered as an eval-ctx filter -- mirrors do_replace exactly,
-// including the real Markup.replace() auto-escaping semantics it relies
-// on (ground-truthed against a real Jinja render under autoescape, not
-// inferred from the source alone): the "old"/search text is always used
-// literally, never escaped; the "new"/replacement text gets HTML-escaped
-// only when the result is going to be Safe and "new" isn't already Safe
-// itself; "s" is forced through escape() (becoming Safe) when "old" is
+// ADR-0042: registered as an eval-ctx filter -- mirrors do_replace's
+// Markup.replace() auto-escaping: "old" is always used literally, never
+// escaped; "new" is HTML-escaped only when the result will be Safe and
+// "new" isn't already Safe; "s" is forced through escape() when "old" is
 // Safe, or "new" is Safe while "s" itself isn't -- otherwise s's own
 // Safe flag (and un-escaped text) just passes through.
 function FilterReplace(const Value: TGingerValue; const Args: TGingerValueArray;
@@ -1368,11 +1299,9 @@ begin
 end;
 
 // ADR-0043: group B (sum/min/max/unique/sort/dictsort/batch/slice/random).
-// Every one of these accepts an "attribute" argument upstream (sort by/
-// aggregate by an object's attribute or a dict's key); that needs the
-// shared attribute-getter infrastructure planned for group C, so each
-// filter below raises if "attribute" is actually given rather than
-// silently ignoring it or guessing at a partial implementation.
+// Each accepts an "attribute" argument upstream, needing group C's
+// attribute-getter infrastructure; until then each raises if "attribute"
+// is given, rather than silently ignoring it.
 
 function AddNumeric(const FilterName: string; const A, B: TGingerValue): TGingerValue;
 begin
@@ -1608,10 +1537,8 @@ begin
 end;
 
 // Same stable-insertion-sort shape as FilterSort, applied to an index
-// permutation of the dict's entries instead of a value array directly
-// (dict keys are always plain strings in Ginger's model, per ADR-0025).
-// Output pairs are 2-element lists, matching GingerCallDictMethod's own
-// ".items()" representation (GingerEval.pas) -- Ginger has no tuple kind.
+// permutation of the dict's entries (keys are always plain strings per
+// ADR-0025). Output pairs are 2-element lists -- Ginger has no tuple kind.
 function FilterDictSort(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
@@ -1811,22 +1738,14 @@ begin
   Result := GingerAttrOnlyLookup(Value, GingerToDisplayString(Bound[0]));
 end;
 
-// Group C only implements map's "attribute=" mode (prepare_map's other
-// branch) -- upstream's "pass a filter name" mode ("|map('lower')") is
-// deliberately deferred to group D alongside select/reject, which need the
-// same by-name filter dispatch. Ground-truthed: prepare_map picks the
-// attribute-mode branch only when NO positional args were given at all
-// (even if "attribute" was also passed by keyword, any positional arg
-// routes to filter-name mode instead) -- an empty "Args" is the same
-// discriminator Ginger uses here.
+// Group C only implements map's "attribute=" mode; upstream's "pass a
+// filter name" mode ("|map('lower')") is deferred to group D alongside
+// select/reject, which need the same by-name dispatch -- picked only
+// when no positional args were given at all.
 // Dispatches a filter by name the same way GingerEval.pas's TGingerFilter
-// AST node does: an Environment-registered filter (of either kind) wins
-// over a process-wide one of the same name -- ADR-0053 -- then eval-ctx
-// filters (which need Autoescape/Locale/TitlecaseWords) are tried before
-// the plain registry, then the env-aware registry itself (so
-// "{{ items | map('select', ...) }}" or the like dispatches correctly
-// too, however unusual in practice). Shared by FilterMap's filter-name
-// mode (the only caller today).
+// AST node does: an Environment-registered filter wins over a
+// process-wide one (ADR-0053), then eval-ctx, then plain, then the
+// env-aware registry itself.
 function GingerDispatchFilterByName(const Name: string; const V: TGingerValue;
   const Args: TGingerValueArray; const KwNames: array of string;
   const KwValues: TGingerValueArray; Autoescape: Boolean; const Locale: string;

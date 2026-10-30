@@ -37,7 +37,7 @@ type
     procedure TestUpstreamRecursiveForLookaround;
     // ADR-0033: a plain (non-recursive) "{% for %}" nested inside a
     // recursive one's body shadows the outer "loop" with its own, same
-    // as any other nested for -- ground-truthed: calling the INNER
+    // as any other nested for -- calling the INNER
     // loop(...) raises the non-recursive error (it shadows, it isn't
     // merged with the outer recursive one), and its own loop.depth is 1
     // regardless of how deep the outer recursion currently is.
@@ -51,19 +51,17 @@ type
     procedure TestUpstreamRecursiveForDepthCountsRecursionNotNesting;
     // ADR-0033: loop(x) on a *non-recursive* for's loop raises upstream's
     // exact message, not Ginger's generic "function calls are not
-    // supported yet" -- ground-truthed via E:\Python.
+    // supported yet".
     procedure TestCallingLoopOnNonRecursiveForRaisesUpstreamsMessage;
     // ADR-0033: an empty iterable at a leaf of the recursion triggers
     // *that level's* own else, same as a top-level empty for would --
-    // ground-truthed: loop([]) renders the else body, not "".
+    // loop([]) renders the else body, not "".
     procedure TestRecursiveForEmptyChildRendersElseAtThatLevel;
     // ADR-0033: the for-tag's own lexical position governs escaping at
     // every recursion depth, immune to what a nested, literal
     // "{% autoescape %}" wrapping only a loop(...) *call site* is doing --
-    // ground-truthed against real Jinja (two renders, outer true/wrap
-    // false and outer false/wrap true, both showed the call-site wrap only
-    // ever affects the *returned text*, never the deeper level's own
-    // {{ }} output).
+    // the call-site wrap only ever affects the *returned text*, never
+    // the deeper level's own {{ }} output.
     procedure TestRecursiveForAutoescapeFollowsForTagNotCallSite;
     // ADR-0033: the depth cap (ADR-0011/0014) must fire for unbounded
     // recursive-for recursion too, same as it already does for macros --
@@ -104,8 +102,8 @@ type
     procedure TestSetNormal;
     // TestSet.test_block
     procedure TestSetBlock;
-    // ADR-0050: tuple-target "{% set %}" -- ground-truthed against real
-    // Jinja for each RHS shape it accepts/rejects.
+    // ADR-0050: tuple-target "{% set %}" -- matches real Jinja for
+    // each RHS shape it accepts/rejects.
     procedure TestSetTupleTargetFromTupleLiteral;
     procedure TestSetTupleTargetFromListExpr;
     procedure TestSetTupleTargetTooManyValuesRaises;
@@ -208,9 +206,7 @@ type
     procedure TestWhitespaceControlInForLoopProducesNoStrayNewlines;
     // ADR-0016: a raising include/extends/import/macro/caller() path
     // must leave the shared Ctx exactly as it found it, so a reused
-    // Ctx (e.g. one globals Ctx shared across requests) never carries
-    // one failed render's stranded frames or loop/macro variables into
-    // the next one.
+    // Ctx never carries stranded frames or variables into the next render.
     procedure TestRaisingPathsLeaveCtxCleanForReuse;
     procedure TestTopLevelBindingsDoNotSurviveBetweenSeparateRenders;
     // ADR-0018: a child's own top-level macro/import/from-import/set
@@ -383,8 +379,7 @@ type
     procedure TestDutchLocaleCapitalizeAppliesIJRuleToo;
     procedure TestTitlecaseWordsFlagWithoutDutchLocaleDoesNotApplyIJRule;
     procedure TestLocalePropagatesTitlecaseWordsThroughImport;
-    // ADR-0038: globals (range/dict/cycler/joiner), ground-truthed
-    // against a real jinja2 3.1.6 via E:\Python.
+    // ADR-0038: globals (range/dict/cycler/joiner).
     procedure TestRangeTwoArgIteratesHalfOpenInterval;
     procedure TestRangeSingleArgStartsAtZero;
     procedure TestRangeNegativeStepCountsDown;
@@ -406,16 +401,12 @@ type
     procedure TestRangeRejectsAFloatArgument;
     // ADR-0038: a module-level cycler exported through {% import %}/
     // {% from import %} must keep working after the module's own
-    // throwaway render context is torn down -- caught by advisor before
-    // this shipped as a real use-after-free risk (TGingerGlobalBinder
-    // originally stored the Ctx live at cycler()-call time, which for a
-    // module-level cycler is the import's own ModuleCtx, freed right
-    // after rendering).
+    // throwaway render context is torn down (TGingerGlobalBinder
+    // originally stored that Ctx live, a real use-after-free risk).
     procedure TestImportedModuleLevelCyclerSurvivesModuleCtxBeingFreed;
     procedure TestFromImportedModuleLevelCyclerSurvivesModuleCtxBeingFreed;
     procedure TestImportedCyclerFactoryCalledByImporterStillWorks;
-    // ADR-0039: namespace() -- a real mutable-reference value, ground-
-    // truthed against a real jinja2 3.1.6 (not from memory).
+    // ADR-0039: namespace() -- a real mutable-reference value.
     procedure TestNamespaceSurvivesForLoop;
     procedure TestNamespaceSettingNewAttributeNotGivenAtConstruction;
     procedure TestNamespaceReadingUnsetAttributeIsUndefined;
@@ -434,12 +425,10 @@ type
     procedure TestNamespaceIndexingFallsBackToAttributeAccess;
     // ADR-0039: a cycler/joiner/namespace built inside a shorter-lived
     // frame (a {% for %}/{% with %} body) must survive being stored
-    // onto an outer namespace's attribute -- caught by advisor before
-    // this shipped as a real use-after-free risk (the ADR-0038 Binder
-    // was owned by whatever frame was innermost when cycler()/joiner()/
-    // namespace() was resolved, which dangles the moment that inner
-    // frame pops if the built object escapes onto something that
-    // outlives it).
+    // onto an outer namespace's attribute -- the ADR-0038 Binder was
+    // owned by whatever frame was innermost at resolution, which
+    // dangles once that frame pops if the object escapes onto something
+    // that outlives it.
     procedure TestNamespaceAttributeSurvivesCreatingForFramePopping;
     procedure TestCyclerAssignedOntoNamespaceSurvivesCreatingWithFramePopping;
     procedure TestNamespaceExportedThroughImportSurvivesModuleCtxBeingFreed;
@@ -447,9 +436,9 @@ type
     // ADR-0039: a Binder resolved during one render must NOT pile up
     // on a frame the CALLER pushed before that render even started
     // (Ctx.SetVar auto-pushes a persistent frame 0 the first time it's
-    // called on an empty Ctx) -- caught by advisor before this shipped:
-    // RenderOf always starts from a brand-new, frameless Ctx, so this
-    // regression was invisible to every other test in this file.
+    // called on an empty Ctx) -- RenderOf always starts from a
+    // brand-new, frameless Ctx, so this regression was invisible to
+    // every other test in this file.
     procedure TestGlobalBinderDoesNotAccumulateOnCallersPersistentFrame;
     procedure TestSelfReferentialNamespaceReprDoesNotRecurseForever;
     // ADR-0039: two more escape paths advisor found after the root-
@@ -1323,15 +1312,11 @@ procedure TTestGingerRender.TestSuperWrapFollowsCallSiteAutoescape;
 begin
   // ADR-0034: super()/self.a()'s wrap reads Ctx.Autoescape (the call
   // site's live, dynamic field), matching upstream's
-  // BlockReference.__call__ (ADR-0024). This particular shape does
-  // NOT by itself discriminate that from a BlockBaseline-pinned wrap:
-  // the call site is inside a nested {% autoescape false %}, so the
-  // output site never escapes regardless of the Safe flag either
-  // mechanism would produce. Its Mirror below (nested autoescape
-  // *true*, BlockBaseline False) does discriminate -- a pinned wrap
-  // would mark the result not-Safe and the true output site would
-  // re-escape it; see TestSelfBlockNameMacroCallDoubleEscapesLikeUpstream
-  // for a second, independent discriminator.
+  // BlockReference.__call__ (ADR-0024). This shape alone doesn't
+  // discriminate that from a BlockBaseline-pinned wrap, since the
+  // call site's nested {% autoescape false %} makes the output site
+  // never escape either way -- its Mirror below (nested true,
+  // BlockBaseline False) does discriminate.
   Ctx.Autoescape := True;
   Dict.SetTemplate('base.txt', '{% block a %}<b>{{ "<u>" }}{% endblock %}');
   Dict.SetTemplate('child.txt',
@@ -2865,17 +2850,14 @@ end;
 
 procedure TTestGingerRender.TestAutoescapeLiteralNestedInsideVolatileStaysVolatile;
 begin
-  // advisor-found real gap in the just-committed ADR-0024: a literal
-  // {% autoescape %} nested *inside* an already-volatile (non-literal
-  // Expr) one must not bake a concrete lexical value -- upstream's
-  // visit_EvalContextModifier only ever sets frame.eval_ctx.volatile =
-  // True, never clears it back on a later literal tag
-  // (compiler.py:1969-1981), so volatility is permanent for the rest
-  // of that lexical subtree. A macro defined inside the nested literal
-  // {% autoescape false %} here must still read the live Ctx.Autoescape
-  // at call time (laDefer), not a baked False -- confirmed against a
-  // real Jinja render (expected '&lt;b&gt;'); the pre-fix code baked
-  // laFalse and gave '<b>' instead.
+  // ADR-0024: a literal {% autoescape %} nested *inside* an already-
+  // volatile (non-literal Expr) one must not bake a concrete lexical
+  // value -- upstream's visit_EvalContextModifier only ever sets
+  // volatile=True, never clears it on a later literal tag, so
+  // volatility is permanent for the rest of that lexical subtree. A
+  // macro defined inside the nested literal {% autoescape false %}
+  // here must still read the live Ctx.Autoescape at call time
+  // (laDefer), not a baked False.
   Ctx.Autoescape := False;
   AssertEquals('&lt;b&gt;', RenderOf(
     '{% set flag = true %}{% autoescape flag %}' +
@@ -2908,14 +2890,11 @@ end;
 procedure TTestGingerRender.TestNestedBlockInsideAutoescapeOverriddenThroughExtendsCallsSuper;
 begin
   // Confirms RegisterOwnBlocks/CollectBlocks/CheckNoDuplicateBlockNames
-  // all walk into {% autoescape %}'s Body -- a block nested inside one,
-  // overridden through extends, calling super() -- the exact
-  // tree-walker-omission bug class that bit ADR-0012/ADR-0014.
-  // ADR-0024: the base's own {% autoescape true %} wrapper no longer
-  // reaches the block body at all -- every block body (primary render
-  // and super() alike) resets to the render-entry baseline (here,
-  // escaping off), matching upstream's independent per-block compiled
-  // function (compiler.py:911-933) exactly.
+  // all walk into {% autoescape %}'s Body -- the same tree-walker-
+  // omission bug class that bit ADR-0012/ADR-0014. ADR-0024: the
+  // base's own {% autoescape true %} wrapper no longer reaches the
+  // block body at all -- every block body (primary render and super()
+  // alike) resets to the render-entry baseline (here, escaping off).
   Dict.SetTemplate('base.txt',
     '{% autoescape true %}{% block body %}Base: {{ "<b>" }}{% endblock %}{% endautoescape %}');
   Dict.SetTemplate('child.txt',
@@ -2975,10 +2954,8 @@ begin
   // ADR-0024: {% include %} now resets to OutermostBaseline (here,
   // False -- no caller-explicit Ctx.Autoescape, no DefaultAutoescape)
   // rather than inheriting whatever {% autoescape %} region the
-  // {% include %} tag happens to sit inside dynamically -- matching
-  // upstream exactly: an included template compiles independently,
-  // under its own per-name eval_ctx, which main.txt's wrapping
-  // {% autoescape true %} tag can never reach.
+  // {% include %} tag happens to sit inside dynamically -- an included
+  // template compiles independently under its own per-name eval_ctx.
   Dict.SetTemplate('main.txt', '{% autoescape true %}{% include "p.txt" %}{% endautoescape %}');
   Dict.SetTemplate('p.txt', '{{ "<b>" }}');
   Ctx.Autoescape := False;
@@ -2998,16 +2975,13 @@ end;
 
 procedure TTestGingerRender.TestAutoescapeTagDefinedOutsideCalledInsideUsesDefinitionSiteEscaping;
 begin
-  // ADR-0024 (was "...EscapesUnlikeUpstream" pre-fix): a macro defined
-  // outside any {% autoescape %} tag renders unescaped when called
-  // inside {% autoescape true %} -- its body's own {{ }} statements use
-  // LexicalMode captured at definition (here, the escaping-off
-  // baseline), matching upstream's macro_body sharing frame.eval_ctx
-  // with its enclosing frame (compiler.py:614). The call's Safe-wrap
-  // still reads the call site's live Ctx.Autoescape (True here), so the
-  // unescaped "<b>" comes back marked Safe and is never re-escaped at
-  // the outer {{ m() }} either -- the two decisions no longer collide,
-  // so this is a full match to upstream now, not a kept deviation.
+  // ADR-0024: a macro defined outside any {% autoescape %} tag renders
+  // unescaped when called inside {% autoescape true %} -- its body's
+  // own {{ }} statements use LexicalMode captured at definition (here,
+  // escaping-off), matching upstream's macro_body sharing frame.eval_ctx
+  // with its enclosing frame. The call's Safe-wrap still reads the call
+  // site's live Ctx.Autoescape (True here), so the unescaped "<b>" is
+  // marked Safe and never re-escaped at the outer {{ m() }} either.
   Ctx.Autoescape := False;
   AssertEquals('<b>', RenderOf(
     '{% macro m() %}{{ "<b>" }}{% endmacro %}' +
@@ -3020,8 +2994,7 @@ begin
   // escaping-on baseline, a macro defined outside any {% autoescape %}
   // tag now still ESCAPES when called inside {% autoescape false %} --
   // its body's own {{ x }} uses LexicalMode captured at definition
-  // (escaping-on), unaffected by the {% autoescape false %} region it's
-  // merely called from inside, matching upstream exactly.
+  // (escaping-on), unaffected by the region it's merely called from.
   Ctx.Autoescape := True;
   AssertEquals('&lt;b&gt;', RenderOf(
     '{% macro m(x) %}{{ x }}{% endmacro %}' +
@@ -3034,8 +3007,7 @@ begin
   // an escaping-on Environment default, a child's block override now
   // still ESCAPES even though it executes while the base template's
   // {% autoescape false %} wrapper is active on Ctx -- every block body
-  // resets LexicalAutoescape to BlockBaseline (escaping-on here),
-  // matching upstream's independent per-block compiled function.
+  // resets LexicalAutoescape to BlockBaseline (escaping-on here).
   Env.DefaultAutoescape := True;
   Dict.SetTemplate('base.txt',
     '{% autoescape false %}{% block body %}{% endblock %}{% endautoescape %}');
@@ -3048,12 +3020,10 @@ procedure TTestGingerRender.TestAutoescapeTagClosedForCallerBodyInsideFalseRegio
 begin
   // ADR-0024 fix, for caller(): upstream compiles a {% call %} site's
   // caller body via the same frame.inner()-shares-eval_ctx mechanism as
-  // a macro body (compiler.py:1345-1348), so its escaping is fixed
-  // where the {% call %} tag itself is written -- here, outside any
-  // {% autoescape %} tag, at the escaping-on baseline. caller() now
-  // uses the {% call %} site's captured LexicalMode, not whatever's
-  // live inside the macro's own {% autoescape false %} region when it
-  // actually runs.
+  // a macro body, so its escaping is fixed where the {% call %} tag
+  // itself is written -- here, outside any {% autoescape %} tag, at
+  // the escaping-on baseline. caller() now uses the {% call %} site's
+  // captured LexicalMode, not whatever's live where it actually runs.
   Ctx.Autoescape := True;
   AssertEquals('&lt;b&gt;', RenderOf(
     '{% macro m() %}{% autoescape false %}{{ caller() }}{% endautoescape %}{% endmacro %}' +
@@ -3063,15 +3033,12 @@ end;
 procedure TTestGingerRender.TestAutoescapeTagClosedForIncludeInsideFalseRegion;
 begin
   // ADR-0024 fix, for {% include %}: upstream renders an included
-  // template via its OWN compiled root function
-  // (template.root_render_func), using that template's own per-name
-  // eval_ctx -- entirely independent of whatever {% autoescape %}
-  // region the {% include %} tag sits inside in the including
-  // template. {% include %} now resets to OutermostBaseline (the
-  // Environment's escaping-on default here), not whatever Ctx.Autoescape
-  // was just changed to by main.txt's own {% autoescape false %} tag.
-  // Arguably the most realistic case of the four: a trusted-HTML
-  // region that includes a partial rendering user data.
+  // template via its OWN compiled root function, using that template's
+  // own per-name eval_ctx -- entirely independent of whatever
+  // {% autoescape %} region the {% include %} tag sits inside in the
+  // including template. {% include %} now resets to OutermostBaseline
+  // (the Environment's escaping-on default here), not whatever
+  // Ctx.Autoescape was just changed to by main.txt's own tag.
   Env.DefaultAutoescape := True;
   Dict.SetTemplate('main.txt', '{% autoescape false %}{% include "p.txt" %}{% endautoescape %}');
   Dict.SetTemplate('p.txt', '{{ "<b>" }}');
@@ -3083,13 +3050,11 @@ begin
   // A text producer *inside* the included template must not be
   // double-escaped: {% include %} resets Ctx.Autoescape (runtime), not
   // only Ctx.LexicalAutoescape, to OutermostBaseline -- an included
-  // template gets a genuinely fresh runtime eval_ctx in upstream
-  // (runtime.py:176). With only the lexical field reset, p.txt's macro
-  // body would escape to "&lt;b&gt;" (lexical True) but
-  // GingerTextResult would read the includer's still-live runtime
-  // False and mark it not-Safe, so the outer {{ m(...) }} (lexical
-  // True, not Safe) would escape a second time into
-  // "&amp;lt;b&amp;gt;". Resetting both fields together avoids this.
+  // template gets a genuinely fresh runtime eval_ctx in upstream. With
+  // only the lexical field reset, p.txt's macro body would escape to
+  // "&lt;b&gt;" but GingerTextResult would read the includer's
+  // still-live runtime False and mark it not-Safe, double-escaping it
+  // at the outer {{ m(...) }}. Resetting both fields together avoids this.
   Env.DefaultAutoescape := True;
   Dict.SetTemplate('main.txt', '{% autoescape false %}{% include "p.txt" %}{% endautoescape %}');
   Dict.SetTemplate('p.txt', '{% macro m(x) %}{{ x }}{% endmacro %}{{ m("<b>") }}');
@@ -3308,8 +3273,7 @@ begin
   // ADR-0026's deviation (Ginger's 'ß'|upper left ß unchanged, where
   // real Jinja gives 'SS') is closed by ADR-0030 -- renamed from
   // TestUtf8UpperDoesNotApplySpecialCasingForSharpS, which pinned the
-  // old, now-incorrect behavior. See ADR-0030's own
-  // TestUpperExpandsSharpSToSS for the fuller regression coverage.
+  // old, now-incorrect behavior.
   Ctx.SetVar('x', GingerStr(SHARP_S));
   AssertEquals('SS', RenderOf('{{ x|upper }}'));
 end;
@@ -3318,10 +3282,8 @@ procedure TTestGingerRender.TestUtf8LowerAppliesSpecialCasingForDottedI;
 begin
   // ADR-0026's deviation (Ginger's 'İ'|lower gave plain 'i', where
   // real Jinja gives 'i' + a combining dot above, U+0307) is closed
-  // by ADR-0030 -- this is unconditional in SpecialCasing.txt (no
-  // locale on the line at all), unlike 'I'/'i' themselves. Renamed
-  // from TestUtf8LowerDoesNotApplySpecialCasingForDottedI, which
-  // pinned the old, now-incorrect behavior.
+  // by ADR-0030 -- unconditional in SpecialCasing.txt, unlike 'I'/'i'
+  // themselves. Renamed from TestUtf8LowerDoesNotApplySpecialCasingForDottedI.
   Ctx.SetVar('x', GingerStr(DOTTED_CAPITAL_I));
   AssertEquals('i' + #$CC#$87, RenderOf('{{ x|lower }}')); // i + combining dot above (U+0307)
 end;
@@ -3331,10 +3293,9 @@ begin
   // Under tr/az, İ|lower stays the single character 'i' -- the
   // SpecialCasing.txt line for İ under tr/az gives plain 'i' with no
   // extra combining dot, unlike the unconditional default line above.
-  // This already worked before ADR-0030 (the default simple mapping
-  // happened to coincide with the tr/az-correct answer); this test
-  // pins that ADR-0030's new unconditional expansion doesn't leak
-  // into the tr/az locale and add a stray dot where one shouldn't be.
+  // This already worked before ADR-0030 (default simple mapping
+  // happened to coincide with the tr/az-correct answer); pins that
+  // ADR-0030's new unconditional expansion doesn't leak into tr/az.
   Ctx.Locale := 'tr';
   Ctx.SetVar('x', GingerStr(DOTTED_CAPITAL_I));
   AssertEquals('i', RenderOf('{{ x|lower }}'));
@@ -3540,13 +3501,11 @@ end;
 procedure TTestGingerRender.TestUtf8InvalidByteIsPassedThroughAsOneUnit;
 const
   // 'a' + a lone UTF-8 continuation byte ($B5 on its own is never a
-  // valid lead byte) + 'b'. Python's str can never contain this --
-  // it's already-decoded Unicode by the time Jinja sees it -- so
+  // valid lead byte) + 'b'. Python's str can never contain this -- so
   // these expected values come from ADR-0025's own stated policy
   // (treat an invalid byte as its own one-byte unit, pass it through
-  // unchanged, never reinterpret it as some other codepoint -- see
-  // GingerUtf8.Utf8MapCase's comment for why that matters for
-  // |upper/|lower specifically), not from a harness run.
+  // unchanged, never reinterpret it as some other codepoint), not
+  // from a harness run.
   MIXED = 'a' + #$B5 + 'b';
 begin
   Ctx.SetVar('x', GingerStr(MIXED));
@@ -3602,10 +3561,9 @@ end;
 procedure TTestGingerRender.TestIndexingPreservesSafeLikeLast;
 begin
   // Found while harnessing ADR-0025's work, not part of it: s[i] goes
-  // through the same Markup.__getitem__ override (markupsafe.py:252-253)
-  // that makes |last keep Safe (ADR-0021's follow-up). Confirmed
-  // against a real Jinja render: ("<b>"|safe)[0] renders '<' under
-  // autoescape, "<b>"[0] renders '&lt;'.
+  // through the same Markup.__getitem__ override that makes |last
+  // keep Safe (ADR-0021's follow-up): ("<b>"|safe)[0] renders '<'
+  // under autoescape, "<b>"[0] renders '&lt;'.
   Ctx.Autoescape := True;
   AssertEquals('<', RenderOf('{{ ("<b>"|safe)[0] }}'));
   AssertEquals('&lt;', RenderOf('{{ "<b>"[0] }}'));
@@ -3765,12 +3723,10 @@ procedure TTestGingerRender.TestTurkishLocaleCapitalizeRemainderStillAppliesIBef
 begin
   // Regression guard (ADR-0030): an earlier version of the final-sigma
   // context fix re-ran the first codepoint through Utf8LowerCase to
-  // measure and strip it, which corrupted locale exceptions whose
-  // result depends on what FOLLOWS the first codepoint, not just its
-  // own value. Here, the Turkish 'I' + combining dot above (U+0307)
-  // in the REMAINDER must still collapse to a single plain 'i' (dot
-  // deleted), exactly as TestLithuanianLowerInsertsDotAboveBeforeAccent's
-  // sibling test family already pins for |lower directly.
+  // measure and strip it, which corrupted locale exceptions depending
+  // on what FOLLOWS the first codepoint. Here, the Turkish 'I' +
+  // combining dot above (U+0307) in the REMAINDER must still collapse
+  // to a single plain 'i' (dot deleted).
   Ctx.Locale := 'tr';
   Ctx.SetVar('x', GingerStr('x' + 'I' + #$CC#$87 + 'stanbul'));
   AssertEquals('Xistanbul', RenderOf('{{ x|capitalize }}'));
@@ -4328,8 +4284,7 @@ begin
   // The inner namespace() call resolves -- and, before the ADR-0039
   // fix, would have been OWNED -- inside the {% for %} body's own
   // frame, which pops at {% endfor %}. Reading ns.inner.x afterward
-  // only works if the inner namespace object's lifetime was actually
-  // tied to the whole render, not to that now-popped loop frame.
+  // only works if its lifetime was tied to the whole render.
   AssertEquals('1', RenderOf(
     '{% set ns = namespace() %}' +
     '{% for i in [1] %}{% set ns.inner = namespace(x=1) %}{% endfor %}' +
@@ -4352,9 +4307,8 @@ procedure TTestGingerRender.TestNamespaceExportedThroughImportSurvivesModuleCtxB
 begin
   // Same shape as ADR-0038's own import-boundary cycler tests: a
   // module-level namespace, exported via {% from import %}, must keep
-  // working after the module's own throwaway render context (where
-  // namespace() actually resolved and its Binder would have been
-  // owned, pre-fix) is torn down right after rendering.
+  // working after the module's own throwaway render context is torn
+  // down right after rendering.
   Dict.SetTemplate('mod.txt', '{% set ns = namespace(x=1) %}');
   Dict.SetTemplate('main.txt',
     '{% from "mod.txt" import ns %}{% set ns.x = 5 %}{{ ns.x }}');
@@ -4530,16 +4484,12 @@ begin
 end;
 
 // test_tests.py::TestTestsCase.test_in -- verbatim except for a space
-// before the closing "}}" on the two dict-literal cases. Ground-truthed
-// (ADR-0040) that upstream parses "{{ ... {"foo": 1}}}" (dict literal
-// immediately followed by "}}", no space) fine, but trying that exact
-// text against Ginger raises EGingerParseError ("expected \",\" but
-// found \"\"") -- a real pre-existing tag-lexer brace-depth gap, out of
-// this ADR's scope, logged in Consequences. Not pinned with its own
-// test here: the parse failure itself leaks (GingerParser's dict-
-// literal error path doesn't free the partially-built nodes before
-// the exception propagates) -- a second, separate pre-existing bug
-// that would otherwise make this ADR's own test run start leaking.
+// before the closing "}}" on the two dict-literal cases: upstream
+// parses "{"foo": 1}}}" (dict literal immediately followed by "}}", no
+// space) fine, but that exact text against Ginger raises
+// EGingerParseError -- a pre-existing tag-lexer brace-depth gap
+// (ADR-0040, logged in Consequences), not pinned with its own test
+// since the parse failure itself leaks (a second, separate bug).
 procedure TTestGingerRender.TestUpstreamInTest;
 begin
   AssertEquals('True|True|False|True|False|True|False|True|False', RenderOf(

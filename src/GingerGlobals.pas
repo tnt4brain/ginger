@@ -4,16 +4,13 @@ unit GingerGlobals;
 {$mode objfpc}{$H+}
 
 // ADR-0038/ADR-0039/ADR-0051: Jinja's default global namespace
-// (jinja2.defaults.DEFAULT_NAMESPACE, ground-truthed against a real jinja2
-// 3.1.6 via E:\Python, not from memory): range, dict, cycler, joiner,
+// (jinja2.defaults.DEFAULT_NAMESPACE): range, dict, cycler, joiner,
 // namespace, lipsum.
 //
 // Resolved as a fallback in name lookup (GingerEval.pas's TGingerNameNode
 // case), only when GingerContext.GetVar finds nothing bound in any frame --
 // this gives a context variable of the same spelling priority over the
-// global, exactly matching upstream's context-over-globals resolution order
-// (ground-truthed: render(range="shadowed") makes "{{ range }}" print
-// "shadowed", not the builtin).
+// global, matching upstream's context-over-globals resolution order.
 
 interface
 
@@ -27,16 +24,11 @@ implementation
 
 type
   // cycler(*args) -- ADR-0038. Owned by TGingerGlobalBinder (below),
-  // which is itself owned by the render's own ROOT frame
-  // (Ctx.OwnObjectAtRoot), not whatever frame "cycler"/"joiner" was
-  // resolved as a name in -- see ADR-0039: a cycler/joiner can be
-  // assigned onto a namespace attribute that outlives its own creating
-  // {% for %}/{% with %} frame, so tying its lifetime to that frame
-  // (as ADR-0038 originally did) would dangle the moment the frame
-  // pops. Tying it to the whole render instead costs nothing a
-  // realistic template would notice (ADR-0038's own macro-in-a-loop
-  // deviation, ADR-0009, is the one remaining case where an object's
-  // lifetime is still shorter than a reference to it might need).
+  // itself owned by the render's own ROOT frame (Ctx.OwnObjectAtRoot),
+  // not whatever frame "cycler"/"joiner" was resolved in -- a
+  // cycler/joiner can be assigned onto a namespace attribute that
+  // outlives its creating frame (ADR-0039), so tying lifetime to that
+  // frame would dangle on pop.
   TGingerCyclerObject = class
   private
     Items: TGingerValueArray;
@@ -50,12 +42,9 @@ type
   end;
 
   // joiner(sep=", ") -- ADR-0038. First call returns '' (plain, never
-  // Safe -- ground-truthed: joiner's own first-call output is never
-  // Markup upstream either way). Every later call returns Sep UNCHANGED
-  // (a whole TGingerValue, not a re-wrapped string) -- ground-truthed:
-  // joiner("<br>"|safe)'s separator stays Safe/unescaped
-  // (Joiner.__call__ returns self.sep verbatim, so a Markup separator
-  // passed in stays Markup all the way through).
+  // Safe). Every later call returns Sep UNCHANGED (a whole TGingerValue,
+  // not a re-wrapped string), so joiner("<br>"|safe)'s separator stays
+  // Safe/unescaped, matching Joiner.__call__ returning self.sep verbatim.
   TGingerJoinerObject = class
   private
     Sep: TGingerValue;
@@ -64,26 +53,16 @@ type
       const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
   end;
 
-  // Every global is a method of this one object, not a plain function --
-  // TGingerCallableFunc is declared "of object" (Code+Data: an "of
-  // object" call passes a hidden Self, which a plain function has
-  // nothing to supply), confirmed as a real compile error when
-  // RangeFn/DictFn were first written as plain functions, not just
-  // assumed. Owns every TGingerCyclerObject/TGingerJoinerObject it
-  // builds directly (FOwned, freed in its own destructor) rather than
-  // via the Ctx that was live when cycler()/joiner() was called --
-  // that Ctx can be a throwaway {% import %} ModuleCtx, destroyed right
-  // after rendering, which would otherwise leave a transferred-but-
-  // un-retargeted Binder holding a dangling Ctx reference (caught by
-  // advisor before this shipped: ImportModuleNamespace's
-  // TakeOwnedObjects re-owns a Binder under the real OwnerCtx but has
-  // no reason to know about this unit's private type, so it is never
-  // specially retargeted the way TGingerMacroCallable.Ctx is -- owning
-  // the built objects itself sidesteps needing that entirely). One
-  // Binder instance per name resolution, owned at the render's own
-  // root frame (Ctx.OwnObjectAtRoot in GingerLookupGlobal below) --
-  // see ADR-0039 for why that's the root frame and not whatever frame
-  // was innermost at resolution time.
+  // Every global is a method of this one object, not a plain function
+  // (TGingerCallableFunc is declared "of object", needing a hidden
+  // Self). Owns every TGingerCyclerObject/TGingerJoinerObject it builds
+  // directly (FOwned, freed in its own destructor) rather than via the
+  // Ctx live when cycler()/joiner() was called -- that Ctx can be a
+  // throwaway {% import %} ModuleCtx destroyed right after rendering,
+  // which would otherwise leave a dangling reference; owning the built
+  // objects itself sidesteps needing special retargeting. One Binder
+  // instance per name resolution, owned at the render's own root frame
+  // (ADR-0039), not whatever frame was innermost at resolution time.
   TGingerGlobalBinder = class
   private
     FOwned: array of TObject;
@@ -133,12 +112,9 @@ const
     'vestibulum vitae vivamus viverra volutpat vulputate';
 
 // ADR-0051: lipsum()'s RNG is seeded lazily, once, on first use -- not
-// at unit-init time (that would be a bigger, unrequested behavioral
-// change affecting every program that links this unit, whether or not
-// it ever calls lipsum()) and not left unseeded like the pre-existing
-// |random| filter (whose determinism is out of scope here; the user
-// explicitly asked that lipsum() specifically "should not be
-// deterministical").
+// at unit-init time (would affect every program linking this unit
+// whether or not it calls lipsum()), and not left unseeded like the
+// pre-existing |random| filter.
 var
   LipsumRandomized: Boolean = False;
 
@@ -243,10 +219,9 @@ begin
   Result := GingerCallable(@Obj.CallFn);
 end;
 
-// A range() argument must be a plain integer, never a float -- ground-
-// truthed: upstream's range(2.5) raises "'float' object cannot be
-// interpreted as an integer" (Python's range() does no numeric
-// coercion at all, unlike most of the rest of Jinja's arithmetic).
+// A range() argument must be a plain integer, never a float -- matches
+// upstream's range(2.5) raising "'float' object cannot be interpreted
+// as an integer" (no numeric coercion, unlike most of Jinja's arithmetic).
 function RangeArgToInt(const V: TGingerValue): Int64;
 begin
   if V.Kind <> gvInt then
@@ -255,12 +230,10 @@ begin
 end;
 
 // range([start,] stop[, step]) -- ADR-0038. Materialized eagerly into a
-// gvList (Ginger has no lazy-range value kind): a DELIBERATE, documented
-// display deviation -- upstream's range() is a real Python range object
-// whose repr prints as "range(0, 3)", so "{{ range(3) }}" differs from
-// Ginger's "[0, 1, 2]". Iterating it in a {% for %} and passing it to
-// |length/|first/|last etc. all behave identically either way, which is
-// what every realistic use of range() in a template actually needs.
+// gvList (no lazy-range value kind): a deliberate display deviation --
+// upstream's range() reprs as "range(0, 3)", so "{{ range(3) }}" differs
+// from Ginger's "[0, 1, 2]". Iterating/|length/|first/|last etc. behave
+// identically either way.
 function TGingerGlobalBinder.RangeFn(const Positional: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
@@ -306,12 +279,11 @@ begin
   Result := GingerList(Vals);
 end;
 
-// dict(**kwargs) / dict(mapping) -- ADR-0038. Ground-truthed: upstream's
-// dict() is the real Python builtin, supporting both forms; a single
-// positional dict argument copies it, kwargs build fresh entries (kwargs
-// win on a key collision, matching Python's own dict(mapping, **kwargs)).
-// A list-of-pairs argument (Python's dict([(k, v), ...])) is NOT
-// supported -- a known, narrower-than-upstream gap, logged in the ADR.
+// dict(**kwargs) / dict(mapping) -- ADR-0038. Matches upstream's dict()
+// builtin for both forms; a single positional dict argument copies it,
+// kwargs build fresh entries (kwargs win on collision, matching Python's
+// dict(mapping, **kwargs)). A list-of-pairs argument is NOT supported --
+// a known, narrower-than-upstream gap (logged in the ADR).
 function TGingerGlobalBinder.DictFn(const Positional: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
@@ -329,14 +301,12 @@ begin
     Result := GingerDictSet(Result, KwNames[I], KwValues[I]);
 end;
 
-// namespace([mapping, ]**kwargs) -- ADR-0039. Ground-truthed: upstream's
-// namespace() accepts an optional single positional mapping plus kwargs,
-// same merge order as dict() (kwargs win on a key collision). The returned
-// TGingerNamespaceObject is owned by this Binder (Own), exactly like
-// cycler()/joiner() -- it survives an {% import %} module boundary the
-// same way those do, via TakeOwnedObjects re-owning this Binder itself
-// (a plain TObject, no special retargeting needed) under the real
-// OwnerCtx.
+// namespace([mapping, ]**kwargs) -- ADR-0039. Matches upstream's
+// namespace(), accepting an optional single positional mapping plus
+// kwargs, same merge order as dict(). The returned TGingerNamespaceObject
+// is owned by this Binder (Own), exactly like cycler()/joiner() --
+// survives an {% import %} module boundary via TakeOwnedObjects
+// re-owning this Binder under the real OwnerCtx.
 function TGingerGlobalBinder.NamespaceFn(const Positional: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
@@ -360,20 +330,16 @@ begin
 end;
 
 // lipsum(n=5, html=True, min=20, max=100) -- ADR-0051. A faithful port of
-// jinja2.utils.generate_lorem_ipsum: ground-truthed per behavior (word
-// choice never repeats the immediately preceding word; a fresh word
-// count in [min, max) drawn once per paragraph, not once overall;
-// comma/period placement driven by the same idx-minus-randrange density
-// check, called unconditionally every word exactly like upstream, so the
-// RNG is consumed the same number of times per word; the first word of
-// a paragraph, and the word right after a "." capitalizes; a trailing
-// "," becomes "." and a paragraph with neither gets one appended).
-// html=True returns the Safe, pre-escaped "<p>...</p>"-wrapped form
-// (ground-truthed: upstream returns a markupsafe.Markup, never
-// re-escaped by autoescape); html=False returns a plain, unescaped
-// "\n\n"-joined string (autoescape still applies normally to a plain
-// string, though lorem ipsum text never contains an HTML-unsafe
-// character in practice).
+// jinja2.utils.generate_lorem_ipsum: word choice never repeats the
+// immediately preceding word; a fresh word count in [min, max) drawn
+// once per paragraph; comma/period placement driven by the same
+// idx-minus-randrange density check called unconditionally every word
+// (so the RNG is consumed the same number of times per word); the first
+// word of a paragraph and the word right after a "." capitalizes; a
+// trailing "," becomes "." and a paragraph with neither gets one
+// appended. html=True returns the Safe, pre-escaped "<p>...</p>"-wrapped
+// form (matching upstream's markupsafe.Markup); html=False returns a
+// plain "\n\n"-joined string.
 function TGingerGlobalBinder.LipsumFn(const Positional: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 const

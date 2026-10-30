@@ -53,23 +53,17 @@ type
     function FindCached(const Name: string; out Nodes: TGingerTplNodeArray): Boolean;
   public
     // Applied to Ctx.Autoescape for the duration of every RenderTemplate
-    // call through this environment (ADR-0023), restored to whatever it
-    // was before the call afterwards -- the environment's setting always
-    // wins for a render it drives directly, matching the Flask-style
-    // "set it once on the environment" story real Jinja's own
-    // Environment(autoescape=...) supports. A caller wanting a *nested*
-    // render to differ uses {% autoescape %} inside the template, or
-    // calls GingerRenderTemplate directly instead of going through here.
+    // call through this environment (ADR-0023), restored afterwards --
+    // matches real Jinja's Environment(autoescape=...). A caller wanting
+    // a *nested* render to differ uses {% autoescape %} inside the
+    // template, or calls GingerRenderTemplate directly.
     DefaultAutoescape: Boolean;
     // ADR-0037: real Jinja's trim_blocks/lstrip_blocks, applied at
     // *parse* time (GetTemplate's own GingerParseTemplate call) rather
-    // than per-render like DefaultAutoescape above -- matching
-    // upstream, where these are also construction-time-only Environment
-    // options. Since a template's parsed Nodes are cached by name on
-    // first GetTemplate, set these before the first render of any given
-    // template name; changing them afterwards has no effect on an
-    // already-cached template (same caveat real Jinja has for changing
-    // Environment options after templates have already been compiled).
+    // than per-render like DefaultAutoescape above. Since a template's
+    // parsed Nodes are cached by name on first GetTemplate, set these
+    // before the first render of any given template name -- changing
+    // them afterwards has no effect on an already-cached template.
     TrimBlocks: Boolean;
     LstripBlocks: Boolean;
     destructor Destroy; override;
@@ -280,28 +274,24 @@ begin
   Ctx.EnvFilters := FFilters;
   Ctx.EnvEvalCtxFilters := FEvalCtxFilters;
   Ctx.EnvTests := FTests;
-  // A render-scoped frame, popped (and anything it owns, e.g. a
-  // top-level macro, freed) when this call returns -- without it,
-  // every top-level {% set %}/{% macro %}/preamble binding from this
+  // A render-scoped frame, popped (and anything it owns freed) when
+  // this call returns -- without it, every top-level binding from this
   // render lands in Ctx's permanent frame 0 and outlives the call,
   // which is a real problem for a Ctx reused across many renders (a
-  // long-lived "globals" Ctx shared across requests, ADR-0016's
-  // stated case): unbounded growth, and a use-after-free the moment a
-  // later render invokes a macro callable whose body was already
-  // freed with the template Nodes that defined it (ADR-0016 amendment).
-  // GingerRenderTemplate itself stays frame-neutral -- {% include %}/
-  // {% import %} already push their own frame before calling it
-  // recursively, and import's ModuleCtx.DumpFrame(0)/
-  // TakeOwnedObjects(0) specifically depend on a module's top-level
-  // bindings landing in *that* frame, not one more level in.
+  // long-lived "globals" Ctx shared across requests, ADR-0016's stated
+  // case): unbounded growth, and a use-after-free once a later render
+  // invokes a macro callable whose body was already freed (ADR-0016
+  // amendment). GingerRenderTemplate itself stays frame-neutral --
+  // {% include %}/{% import %} already push their own frame, and
+  // import's ModuleCtx.DumpFrame(0)/TakeOwnedObjects(0) depend on a
+  // module's top-level bindings landing in *that* frame.
   SavedAutoescape := Ctx.Autoescape;
   Ctx.PushFrame;
   try
     // The environment's default can only turn escaping ON for this
     // render, never off -- an unset (False) DefaultAutoescape must
-    // never undo a caller's own Ctx.Autoescape := True (ADR-0021's own
-    // documented recipe), or a zero-valued Boolean would silently
-    // defeat an XSS-defense switch.
+    // never undo a caller's own Ctx.Autoescape := True (ADR-0021), or
+    // it would silently defeat an XSS-defense switch.
     Ctx.Autoescape := Ctx.Autoescape or DefaultAutoescape;
     Result := GingerRenderTemplate(GetTemplate(Name), Ctx, @GetTemplate);
   finally

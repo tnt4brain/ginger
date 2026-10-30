@@ -198,9 +198,9 @@ var
   end;
 
   // ADR-0051: "\xHH" (2 hex digits), "\uXXXX" (4 hex digits) and
-  // "\UXXXXXXXX" (8 hex digits), ground-truthed against real
-  // Python/Jinja string literals -- all three produce a Unicode
-  // CODEPOINT (not a raw byte for \x), appended via
+  // "\UXXXXXXXX" (8 hex digits), matching real Python/Jinja string
+  // literals -- all three produce a Unicode CODEPOINT (not a raw byte
+  // for \x), appended via
   // GingerUtf8.AppendUtf8Codepoint, which (unlike a WideChar) can
   // represent any codepoint up to $10FFFF, not just the BMP. StartPos
   // is the index of the first hex digit (right after the "x"/"u"/"U");

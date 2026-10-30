@@ -19,29 +19,23 @@ function GingerParseExpr(const Source: string): TGingerNode;
 // Same as GingerParseExpr, but over an already-tokenized slice. Used by
 // GingerTemplateParser wherever a tag header is tokenized once and a
 // sub-range of it (an already-isolated single expression, requiring the
-// whole slice to be consumed -- e.g. "{% set %}"'s Expr, a "{% with %}"
-// binding's value, a "{% call %}"'s callee) needs full, unrestricted
-// parsing. Does NOT handle "{% for %}"'s iterable -- see
-// GingerParseIterableTokens below, needed there specifically because the
-// iterable must not be required to consume the whole slice (an inline
-// "if"/"recursive" clause can follow it) and must disable ternary syntax
-// at its own top level (ADR-0032).
+// whole slice consumed -- "{% set %}"'s Expr, a "{% with %}" binding's
+// value, a "{% call %}"'s callee) needs full, unrestricted parsing. Does
+// NOT handle "{% for %}"'s iterable -- see GingerParseIterableTokens
+// below (ADR-0032).
 function GingerParseExprTokens(const Tokens: TGingerExprTokenArray): TGingerNode;
 
 // ADR-0032: parses a single expression (no bare top-level tuple) starting
-// at Tokens[0], WITHOUT requiring the whole array to be consumed, and
-// reports in EndPos the index of the first unconsumed token. WithCondExpr
-// mirrors Jinja's parse_expression(with_condexpr=...): False means a bare
-// "a if b [else c]" is not read as a ternary here, so the "if" is left for
-// the caller (a for-loop's inline filter clause) to see untouched -- a
-// nested ternary inside parens is unaffected, since that recurses into a
-// fresh ParseExpression call with the default True. Used by
-// GingerTemplateParser to split a "{% for %}" header's iterable/test/
-// recursive parts by genuinely parsing them left to right (like Jinja's own
-// recursive-descent parser does), instead of pre-scanning for the keywords
-// "if"/"recursive", which cannot tell "recursive" used as the structural
-// flag from "recursive" used as a plain test expression (e.g. a boolean
-// variable literally named "recursive").
+// at Tokens[0], WITHOUT requiring the whole array consumed, reporting in
+// EndPos the first unconsumed token's index. WithCondExpr mirrors Jinja's
+// parse_expression(with_condexpr=...): False leaves a bare "a if b
+// [else c]" unread as a ternary, so the "if" stays for the caller (a
+// for-loop's inline filter clause) -- a nested ternary inside parens is
+// unaffected (fresh ParseExpression call, default True). Lets
+// GingerTemplateParser split a "{% for %}" header's iterable/test/
+// recursive parts by genuinely parsing left to right, instead of
+// pre-scanning for "if"/"recursive" keywords, which can't tell the
+// structural "recursive" flag from a variable literally named that.
 function GingerParseExprTokensPartial(const Tokens: TGingerExprTokenArray;
   WithCondExpr: Boolean; out EndPos: Integer): TGingerNode;
 
@@ -54,18 +48,16 @@ function GingerParseIterableTokens(const Tokens: TGingerExprTokenArray;
 
 // ADR-0048: parses "{% filter %}"'s header -- a postfix filter chain with
 // no leading "|" and no left-hand operand of its own (e.g. "upper",
-// "upper|trim", "replace('a', 'b')") -- wrapping InputNode as the chain's
-// implicit first operand. On success, InputNode is owned by (nested
-// inside) the returned node; on failure, InputNode is freed before the
-// exception propagates, same ownership convention as GingerParseExprTokens.
+// "upper|trim") -- wrapping InputNode as the chain's implicit first
+// operand. Ownership matches GingerParseExprTokens: InputNode is nested
+// inside the result on success, freed before the exception on failure.
 function GingerParseFilterChain(const Source: string; InputNode: TGingerNode): TGingerNode;
 
 implementation
 
-// ADR-0041: frees each already-parsed node in Nodes and clears the array.
-// Used on the exception path of list/dict/tuple literal parsing, where a
-// later malformed item (a missing comma/colon, an unterminated nested
-// literal) must not leave the already-built earlier items orphaned.
+// ADR-0041: frees each already-parsed node in Nodes and clears the array,
+// used on the exception path of list/dict/tuple literal parsing so a
+// later malformed item doesn't leave earlier items orphaned.
 procedure FreeNodeArray(var Nodes: TGingerNodeArray);
 var
   I: Integer;
@@ -195,14 +187,11 @@ begin
   end;
 end;
 
-// ADR-0048: Node arrives as the chain's implicit first operand (no leading
-// "|" in the source -- that's what a filter *expression*'s continuation
-// looks like, not a filter *block* header). Parses exactly one filter name
-// (dotted, optional call args) unconditionally, then hands off to
-// ParseFilterExpr for any further "|name(...)" continuation, same as a
-// normal filter expression's own chaining. Ownership convention matches
-// ParseFilterExpr: Result always holds the one node currently owned, so
-// the single except below frees exactly the right thing on any failure.
+// ADR-0048: Node arrives as the chain's implicit first operand (no
+// leading "|" in the source -- a filter *block* header, not a filter
+// *expression*'s continuation). Parses exactly one filter name (dotted,
+// optional call args) unconditionally, then hands off to ParseFilterExpr
+// for any further "|name(...)" continuation.
 function TParser.ParseFilterChain(Node: TGingerNode): TGingerNode;
 var
   FName: string;
@@ -245,10 +234,8 @@ var
     else
       Result := CurIsOp(')');
     // ADR-0033: upstream's extra_end_rules (parse_tuple) is checked only
-    // right after a comma is consumed -- Length(Args) > 0 here means at
-    // least one comma already went by this loop. A bare "recursive" as
-    // the very first token (no comma yet) is never iterable-filter
-    // business; it would just be an ordinary (if odd) expression.
+    // right after a comma is consumed -- a bare "recursive" as the very
+    // first token (no comma yet) is just an ordinary expression.
     if not Result and (Length(Args) > 0) and (ExtraEndName <> '') and
        CurIsName(ExtraEndName) then
       Result := True;
@@ -1119,9 +1106,8 @@ begin
   try
     // ADR-0033: "recursive" stops the tuple right after a comma, same as
     // upstream's extra_end_rules=("name:recursive",) -- "if" is
-    // deliberately NOT in this list (ground-truthed: a trailing comma
-    // right before "if" is a real TemplateSyntaxError upstream, not a
-    // second valid stop point).
+    // deliberately not in this list (a trailing comma right before "if"
+    // is a real TemplateSyntaxError upstream, not a valid stop point).
     Result := P.ParseTupleOrExpr(False, True, False, 'recursive');
     EndPos := P.CurrentPos;
   finally

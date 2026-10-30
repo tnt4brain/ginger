@@ -41,8 +41,7 @@ type
 // touch a single line's worth.
 //
 // ADR-0037: TrimBlocks/LstripBlocks are real Jinja's environment-level
-// trim_blocks/lstrip_blocks, ground-truthed directly against a real
-// jinja2.Environment(). Both apply ONLY to "{%"/"{#" tags, never to
+// trim_blocks/lstrip_blocks. Both apply ONLY to "{%"/"{#" tags, never to
 // "{{" output tags.
 // - TrimBlocks removes exactly one newline (a lone "\n", never more)
 //   immediately after a "%}"/"#}" closer -- NOT after "}}". A "+"
@@ -60,22 +59,15 @@ type
 // - "+" as a delimiter marker is recognized and consumed from tag
 //   content UNCONDITIONALLY -- exactly like manual "-" control --
 //   regardless of TrimBlocks/LstripBlocks, and regardless of tag kind
-//   on the *open* side: "{{+"/"{%+"/"{#+" all swallow it (ground-
-//   truthed: "{{+ \"a\" }}" renders 'a', not a TypeError from unary-
-//   plus on a string, so it is never unary-plus/addition syntax, even
-//   for an output tag). It has no further effect on "{{" beyond being
-//   removed from the expression text, since lstrip never applies to
-//   output tags. On the *close* side it is recognized only for
-//   "+%}"/"+#}", never "+}}" (ground-truthed: "{{ 1 +}}" is a parse
-//   error -- the parser expects an operand after "+", not a closing
-//   delimiter).
-// TrimBlocks/LstripBlocks themselves default to False, matching every
-// existing call site exactly, but the "+" consumption above is NOT
-// gated by either default -- a bare "{%+ if true %}X{% endif %}" with
-// no flags set at all already renders "X", not "+if true" as the
-// statement's own content (ground-truthed against a plain
-// jinja2.Environment() too). Manual "-" control is unaffected either
-// way.
+//   on the *open* side: "{{+"/"{%+"/"{#+" all swallow it (never
+//   unary-plus/addition syntax, even for an output tag). On the
+//   *close* side it is recognized only for "+%}"/"+#}", never "+}}"
+//   ("{{ 1 +}}" is a parse error -- the parser expects an operand
+//   after "+", not a closing delimiter).
+// TrimBlocks/LstripBlocks default to False, but the "+" consumption
+// above is NOT gated by either default -- a bare "{%+ if true %}X
+// {% endif %}" with no flags set already renders "X". Manual "-"
+// control is unaffected either way.
 function GingerLex(const Source: string; TrimBlocks: Boolean = False;
   LstripBlocks: Boolean = False): TGingerTokenArray;
 
@@ -192,11 +184,10 @@ var
   end;
 
   // ADR-0037 TrimBlocks: CurPos sits right after a "%}"/"#}" closer.
-  // Consumes exactly one newline there -- a lone "\n" or a "\r\n"
-  // pair, counted as a single unit either way -- and nothing more;
-  // consecutive blank lines after the tag are deliberately left
-  // alone (ground-truthed: real Jinja's trim_blocks removes only the
-  // *first* newline, never a whole run of blank lines).
+  // Consumes exactly one newline there (a lone "\n" or a "\r\n" pair,
+  // one unit either way) and nothing more; consecutive blank lines
+  // after the tag are deliberately left alone, matching real Jinja's
+  // trim_blocks (removes only the *first* newline).
   procedure SkipOneTrimBlocksNewline;
   begin
     if MatchesAt(CurPos, #13#10) then
@@ -216,13 +207,10 @@ var
   // backward in the raw source, reaches a newline or the start of the
   // source without hitting anything else -- i.e. the tag is the only
   // non-whitespace thing since the start of its line -- and WsFrom is
-  // then the position that run starts at (1-based, so the caller's
-  // FlushText should stop there instead of at CurPos). Scanning the
-  // raw source directly, not whatever has or hasn't been flushed yet,
-  // is what correctly makes "{{ 1 }}    {% if %}" NOT qualify (the
-  // scan meets the output tag's own "}}" before any newline) while
-  // "    {% if %}" at true line-start does -- ground-truthed both
-  // ways against a real jinja2.Environment().
+  // the position that run starts at (caller's FlushText should stop
+  // there instead of at CurPos). Scanning the raw source directly is
+  // what makes "{{ 1 }}    {% if %}" NOT qualify (scan meets "}}"
+  // before any newline) while "    {% if %}" at true line-start does.
   function FindLstripBlocksSpan(out WsFrom: Integer): Boolean;
   var
     P: Integer;
@@ -237,14 +225,12 @@ var
   // real Jinja scans for the literal "endraw" keyword directly (its lexer
   // never re-enters normal tag scanning inside a raw block), so a "{{"/
   // "{%" that merely LOOKS like a tag anywhere inside stays literal text.
-  // Ground-truthed character-by-character against lexer.py's own
-  // raw_begin/raw_end regex, not guessed: the earliest position where a
-  // literal "{%" is immediately followed by (optional "-"/"+", whitespace,
-  // "endraw", whitespace, then one of "-%}"/"+%}"/"%}") wins. A "{%" that
-  // doesn't match this exact shape at that position is NOT skipped as a
-  // whole unit -- the search resumes one character later, exactly
-  // mirroring the regex engine's own non-greedy backtracking (matters for
-  // a pathological "{%{%...endraw %}" input, not realistic templates).
+  // Matches lexer.py's raw_begin/raw_end regex: the earliest position
+  // where a literal "{%" is immediately followed by (optional "-"/"+",
+  // whitespace, "endraw", whitespace, then one of "-%}"/"+%}"/"%}") wins.
+  // A non-matching "{%" is not skipped as a whole unit -- the search
+  // resumes one character later, mirroring the regex engine's own
+  // non-greedy backtracking.
   function TryMatchEndRaw(P: Integer; out EStripBefore, EPlusBefore,
     EStripAfter, EPlusAfter: Boolean; out EAfterCloser: Integer): Boolean;
   var
@@ -359,9 +345,9 @@ begin
       if Trim(Inner) = 'raw' then
       begin
         // ADR-0048: {% raw %}'s own closer deliberately does NOT get
-        // TrimBlocks' one-newline-eat (ground-truthed against lexer.py's
-        // root_raw_re, which has no block_suffix_re on its plain-"%}"
-        // branch at all, unlike every ordinary tag) -- manual "-" still
+        // TrimBlocks' one-newline-eat (lexer.py's root_raw_re has no
+        // block_suffix_re on its plain-"%}" branch, unlike every
+        // ordinary tag) -- manual "-" still
         // strips greedily, same as any tag's StripAfter.
         CurPos := AfterCloser;
         if StripAfter then SkipLeadingWhitespace;

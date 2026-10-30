@@ -63,21 +63,17 @@ type
     VarNames: array of string;
     Iterable: TGingerNode;
     // ADR-0032: "{% for x in y if Test %}" -- nil when absent. Filters the
-    // iterable eagerly, before loop.* is built, so index/first/last/etc.
-    // reflect the filtered sequence, not the original one. Evaluated with
-    // only the loop target(s) bound -- "loop" itself is not available here,
-    // matching upstream's separate test_frame -- except Ginger's Undefined
-    // is lenient everywhere (no raising "Undefined" variant exists in this
-    // project at all), so referencing "loop" in Test evaluates to Undefined
-    // rather than upstream's UndefinedError; documented deviation, not a bug.
+    // iterable eagerly, before loop.* is built. Evaluated with only the
+    // loop target(s) bound -- "loop" is not available here (matches
+    // upstream's separate test_frame), but referencing it evaluates to
+    // Undefined rather than raising, since Ginger's Undefined is always
+    // lenient; a documented deviation, not a bug.
     Test: TGingerNode;
     // ADR-0033: "{% for ... recursive %}" -- when True, "loop" is itself
     // callable (loop(iterable) re-enters this same for-tag one level
-    // deeper) and Body/ElseBody are rendered through the same Safe-wrap/
-    // output-escaping path as any other {{ }} expression, not appended
-    // to the surrounding text directly (matches upstream: even the
-    // outermost invocation of a recursive for compiles to a loop(...)
-    // call fed through the normal write/escape machinery).
+    // deeper) and Body/ElseBody render through the normal Safe-wrap/
+    // output-escaping path, not appended to the surrounding text
+    // directly, matching upstream.
     Recursive: Boolean;
     Body: TGingerTplNodeArray;
     ElseBody: TGingerTplNodeArray;
@@ -87,16 +83,13 @@ type
 
   // {% set VarName = Expr %}               (Body empty, Expr assigned)
   // {% set VarName %} Body {% endset %}    (Expr nil, Body the rendered source)
-  // ADR-0039: {% set VarName.AttrName = Expr %} / {% set VarName.AttrName %}
-  // Body {% endset %} -- AttrName empty means a plain set (the two forms
-  // above); non-empty means VarName must hold a gvNamespace at render
-  // time (GingerRender.pas raises otherwise), and the result mutates
-  // that namespace object's own attribute rather than binding a new
-  // name in the current frame -- the entire point of namespace().
+  // ADR-0039: {% set VarName.AttrName = Expr %} -- AttrName empty means
+  // a plain set; non-empty means VarName must hold a gvNamespace at
+  // render time, and the result mutates that namespace's own attribute
+  // rather than binding a new name.
   // ADR-0050: {% set A, B, ... = Expr %} -- VarNames has more than one
-  // entry for tuple-target unpacking (inline form only; AttrName must
-  // be empty and Body nil whenever Length(VarNames) > 1 -- the parser
-  // never builds a node violating that, see ParseSet).
+  // entry for tuple-target unpacking (inline form only; AttrName empty
+  // and Body nil whenever Length(VarNames) > 1, enforced by ParseSet).
   TGingerTplSet = class(TGingerTplNode)
   public
     VarNames: array of string;
@@ -118,12 +111,9 @@ type
   end;
 
   // {% autoescape Expr %} Body {% endautoescape %} (ADR-0023). Expr need
-  // not be a literal -- it's evaluated fresh at render time, same as any
-  // other expression ({% autoescape foo %} is upstream's "volatile" case,
-  // free in a tree-walking interpreter that never bakes escaping into a
-  // compiled form). Scoped like {% with %}: a {% set %} inside doesn't
-  // leak out, matching upstream's parse_autoescape wrapping its body in
-  // nodes.Scope.
+  // not be a literal -- evaluated fresh at render time (upstream's
+  // "volatile" case). Scoped like {% with %}: a {% set %} inside
+  // doesn't leak out.
   TGingerTplAutoescape = class(TGingerTplNode)
   public
     Expr: TGingerNode;
@@ -164,9 +154,8 @@ type
     // This template's own top-level {% macro %}/{% import %}/
     // {% from import %}/{% set %} nodes -- the only non-block content
     // that survives {% extends %} discarding everything else, run
-    // against the live Ctx (child-first) before the resolved base
-    // template renders (ADR-0018). Anything *nested* inside if/for/
-    // with here is still discarded, matching BlockBodies' own scope.
+    // against the live Ctx (child-first) before the base template
+    // renders (ADR-0018). Nested if/for/with content is still discarded.
     Preamble: TGingerTplNodeArray;
     destructor Destroy; override;
     function ToSExpr: string; override;
@@ -217,12 +206,9 @@ type
   // The implicit operand is a reserved-name TGingerNameNode ("$filter",
   // never producible from real template source) nested inside Chain by
   // the parser; GingerRender.pas binds that name to Body's own rendered
-  // text, as a fresh TGingerValue, in a throwaway frame right before
-  // evaluating Chain, then pops the frame. Ground-truthed against
+  // text in a throwaway frame right before evaluating Chain. Matches
   // compiler.py's visit_FilterBlock: the filtered result is always
-  // written raw, never re-escaped, regardless of autoescape -- only
-  // expressions inside Body go through the ordinary {{ }} escaping path,
-  // same as any other nested body.
+  // written raw, never re-escaped, regardless of autoescape.
   TGingerTplFilterBlock = class(TGingerTplNode)
   public
     FilterChain: TGingerNode;

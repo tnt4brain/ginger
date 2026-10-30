@@ -29,10 +29,9 @@ type
     procedure TestForInlineIfParsesAsFilterClause;
     // ADR-0032: with_condexpr=False for the iterable means a bare,
     // unparenthesized "if" always introduces the filter clause above --
-    // never a ternary, even though the general expression grammar allows
-    // "a if b [else c]". Regression test: before this ADR, Ginger's parser
-    // had no such restriction and silently (mis)parsed this whole template
-    // as one ternary iterable with no loop filter at all.
+    // never a ternary. Regression test: before this ADR, Ginger's parser
+    // silently (mis)parsed this whole template as one ternary iterable
+    // with no loop filter at all.
     procedure TestForBareIfInIterableIsAlwaysAFilterNotATernary;
     // ADR-0032: a parenthesized ternary is unambiguous and still works as
     // the iterable, since it recurses into a fresh, unrestricted parse.
@@ -43,22 +42,20 @@ type
     // ADR-0033: "if"/"recursive" compose in the one order upstream allows --
     // iterable, then an optional "if test", then an optional "recursive".
     procedure TestForRecursiveWithInlineFilterParsesBoth;
-    // ADR-0033: upstream's extra_end_rules=("name:recursive",) is checked
-    // only right after a comma -- "{% for x in 1, 2, recursive %}" stops the
-    // tuple at (1, 2) and reads "recursive" as the structural flag, not a
-    // third (undefined-name) tuple item.
+    // ADR-0033: extra_end_rules is checked only right after a comma --
+    // "{% for x in 1, 2, recursive %}" stops the tuple at (1, 2) and
+    // reads "recursive" as the structural flag, not a third tuple item.
     procedure TestForRecursiveTrailingCommaStopsTupleAtRecursive;
     // ADR-0033 Consequences: "if" is deliberately NOT in extra_end_rules --
-    // ground-truthed against real Jinja, "{% for x in 1, 2, if x %}" is a
-    // genuine TemplateSyntaxError upstream, not "iter=(1,2), test=x". Ginger
-    // must raise here too, not treat the trailing comma as ending the tuple.
+    // "{% for x in 1, 2, if x %}" is a genuine TemplateSyntaxError
+    // upstream, not "iter=(1,2), test=x". Ginger must raise here too.
     procedure TestForIfTrailingCommaIsAParseErrorNotATupleStop;
     // TestSet.test_normal
     procedure TestInlineSet;
     // TestSet.test_block
     procedure TestBlockSet;
     // ADR-0050: "{% set a, b = 1, 2 %}" -- tuple-target unpacking at an
-    // inline set, ground-truthed against real Jinja.
+    // inline set.
     procedure TestInlineSetTupleTargetTwoNames;
     procedure TestPrintSingleExpression;
     procedure TestPrintMultipleCommaSeparatedExpressions;
@@ -98,10 +95,9 @@ type
     procedure TestPlainTextAndOutputMixedIn;
     procedure TestUnclosedIfIsAnError;
     procedure TestStrayEndforIsAnError;
-    // ADR-0041: the expression-level sweep (TestGingerParser.pas) found a
-    // whole leak class that code reading missed. This is the same sweep at
-    // the template layer, which the expression one never reaches (it only
-    // goes through GingerParseExpr/ParseTop) -- for/macro/call/from-import/
+    // ADR-0041: same dense-prefix leak sweep as TestGingerParser.pas, but
+    // at the template layer (which the expression-level sweep never
+    // reaches) -- for/macro/call/from-import/
     // set/with header parsing, each of which builds a node across several
     // sub-parses before handing it to Nodes, has the same shape of risk.
     procedure TestEveryPrefixOfADenseTemplateParsesOrRaisesCleanly;
@@ -210,9 +206,8 @@ begin
   Raised := False;
   try
     // Before ADR-0032, Ginger parsed the iterable with full ternary
-    // support, so this silently became one condexpr iterable ("seq if
-    // item else other") with no loop filter at all -- the same bug class
-    // real Jinja's with_condexpr=False exists to prevent. Now "if"
+    // support, so this silently became one condexpr iterable with no
+    // loop filter at all. Now "if"
     // unconditionally introduces the filter clause, whose own test
     // expression is "item" alone; the trailing "else other" has nothing
     // to attach to and is a parse error, matching real Jinja's own
@@ -363,9 +358,9 @@ procedure TTestGingerTemplateParser.TestPrintMultipleCommaSeparatedExpressions;
 var
   Nodes: TGingerTplNodeArray;
 begin
-  // {% print a, b %} -- ADR-0051, ground-truthed: two independent Output
-  // nodes, not a tuple -- "{% print a, b %}" renders exactly like
-  // "{{ a }}{{ b }}" with no separator, unlike "{{ (a, b) }}".
+  // {% print a, b %} -- ADR-0051: two independent Output nodes, not a
+  // tuple -- renders like "{{ a }}{{ b }}" with no separator, unlike
+  // "{{ (a, b) }}".
   Nodes := GingerParseTemplate('{% print a, b %}');
   try
     AssertEquals(2, Length(Nodes));

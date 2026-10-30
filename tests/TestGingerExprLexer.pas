@@ -100,8 +100,8 @@ procedure TTestGingerExprLexer.TestExtendedStringEscapesHexUnicodeAndWide;
 var
   T: TGingerExprTokenArray;
 begin
-  // ADR-0051, ground-truthed: "\xHH" is a codepoint (not a raw byte),
-  // "\uXXXX" a BMP codepoint, "\UXXXXXXXX" any codepoint up to $10FFFF.
+  // ADR-0051: "\xHH" is a codepoint (not a raw byte), "\uXXXX" a BMP
+  // codepoint, "\UXXXXXXXX" any codepoint up to $10FFFF.
   T := GingerLexExpr('''\x41''');
   AssertEquals('A', T[0].Text);
 

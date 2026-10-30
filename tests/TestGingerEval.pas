@@ -212,21 +212,14 @@ begin
   AssertEquals('3', EvalStr('7 // 2'));
 end;
 
-// ADR-0040: found while hardening even/odd/divisibleby -- the old
-// PyFloorDiv (`Floor(A / B)`) silently wrapped for any quotient at or
-// beyond 2^31 (Math.Floor's result lands in a 32-bit Integer in objfpc
-// mode): "10000000000 // 3" came back -961633963, exactly 2^32 off from
-// the correct 3333333333.
-//
-// This test does NOT pin either of ADR-0040's two related fixes on its
-// own, for two separate reasons (each mutation-confirmed): both
-// operands are int, so this routes through the BothInt/PyFloorDivInt
-// path and never reaches PyFloorDiv at all -- see
-// TestFloorDivAndModOnFloatOperandsStayExact for that pin; and
-// 10000000000 happens to be exactly representable as a Double, so even
-// reverting BothInt itself to route through Double leaves this one
-// green -- see TestLargeIntFloorDivAndModBothIntPathStaysExact for that
-// pin, which uses 9007199254740993 (2^53+1) instead.
+// ADR-0040: the old PyFloorDiv (`Floor(A / B)`) silently wrapped for
+// any quotient at or beyond 2^31 (Math.Floor lands in a 32-bit Integer
+// in objfpc mode): "10000000000 // 3" came back -961633963, exactly
+// 2^32 off. Both operands here are int, routing through BothInt/
+// PyFloorDivInt, not PyFloorDiv itself (see
+// TestFloorDivAndModOnFloatOperandsStayExact for that pin) --
+// TestLargeIntFloorDivAndModBothIntPathStaysExact pins the BothInt
+// path with a value too large for Double (9007199254740993).
 procedure TTestGingerEval.TestLargeFloorDivAndModStayExact;
 begin
   AssertEquals('3333333333', EvalStr('10000000000 // 3'));
@@ -359,9 +352,9 @@ begin
   AssertEquals('True', EvalStr('3.0 is odd'));
 end;
 
-// Mutation-confirmed (ADR-0040): routing this through Double (as PyMod
-// would) loses precision above 2^53 and flips this to "False" -- must
-// stay on exact Int64 "mod" when both operands are int/bool.
+// ADR-0040: routing this through Double (as PyMod would) loses
+// precision above 2^53 and flips this to "False" -- must stay on
+// exact Int64 "mod" when both operands are int/bool.
 procedure TTestGingerEval.TestOddExactAboveDoublePrecisionLimit;
 begin
   AssertEquals('True', EvalStr('9007199254740993 is odd'));
@@ -386,10 +379,9 @@ begin
   AssertEquals('False', EvalStr('10 is divisibleby 3'));
 end;
 
-// Mutation-confirmed (ADR-0040): without the hoisted zero check, a
-// float-operand divisor of zero still raises, but as EZeroDivide (from
-// PyFloorDiv's own division), not EGingerEvalError -- callers expect the
-// same exception class every other "is"/filter error in this unit uses.
+// ADR-0040: without the hoisted zero check, a float-operand divisor of
+// zero still raises, but as EZeroDivide, not EGingerEvalError -- callers
+// expect the same exception class every other error here uses.
 procedure TTestGingerEval.TestDivisibleByZeroRaises;
 begin
   try
@@ -443,8 +435,8 @@ begin
   AssertEquals('False', EvalStr('3 is string'));
 end;
 
-// Ground-truthed (ADR-0039): Namespace has no Mapping base, so "is
-// mapping" is False for it, same as for a list.
+// ADR-0039: Namespace has no Mapping base, so "is mapping" is False
+// for it, same as for a list.
 procedure TTestGingerEval.TestMappingTestExcludesNamespaceAndList;
 begin
   AssertEquals('True', EvalStr('{"a": 1} is mapping'));
@@ -507,16 +499,14 @@ begin
 end;
 
 // ADR-0040's documented deviation: Ginger has no real object identity
-// for scalars, so "sameas" falls back to value equality there -- which
-// already matches upstream exactly for the canonical doc examples
-// (none/true/false, each a single value per Kind+content in Ginger).
-// Namespace (ADR-0039's one true-reference kind) gets real identity.
-// Mutation-confirmed (ADR-0040): dropping the "Value.Kind <> Args[0].Kind"
-// guard and falling straight through to GingerValuesEqual (which
-// cross-compares int/float/bool numerically) makes every one of the
-// three negative cases below wrongly True -- ground-truthed against
-// real Jinja, all three are False upstream ("foo is sameas false"
-// exists precisely to tell False apart from 0).
+// for scalars, so "sameas" falls back to value equality there, matching
+// upstream for the canonical doc examples (none/true/false). Namespace
+// (ADR-0039's one true-reference kind) gets real identity. Dropping the
+// "Value.Kind <> Args[0].Kind" guard and falling straight through to
+// GingerValuesEqual (which cross-compares int/float/bool numerically)
+// makes every one of the three negative cases below wrongly True --
+// all three are False upstream ("foo is sameas false" exists
+// precisely to tell False apart from 0).
 procedure TTestGingerEval.TestSameAsForSingletonsAndNamespaceIdentity;
 begin
   AssertEquals('True', EvalStr('none is sameas none'));
@@ -560,17 +550,16 @@ begin
   AssertEquals('True', EvalStr('"a" is in "abc"'));
 end;
 
-// Ground-truthed (ADR-0040): "3.5 is odd" and "3.5 is even" are BOTH False
-// upstream -- test_odd is literally "value % 2 == 1", not "not even", and
-// 3.5 % 2 == 1.5 (neither 0 nor 1). Mutation-confirmed: reverting TestOdd
-// to "not IsModZero(...)" flips the first assertion to True.
+// ADR-0040: "3.5 is odd" and "3.5 is even" are BOTH False upstream --
+// test_odd is literally "value % 2 == 1", not "not even", and
+// 3.5 % 2 == 1.5 (neither 0 nor 1).
 procedure TTestGingerEval.TestOddOnNonIntegralFloatIsNeitherOddNorEven;
 begin
   AssertEquals('False', EvalStr('3.5 is odd'));
   AssertEquals('False', EvalStr('3.5 is even'));
 end;
 
-// Ground-truthed (ADR-0040): "10000000000.0 // 3" == 3333333333.0 and
+// ADR-0040: "10000000000.0 // 3" == 3333333333.0 and
 // "10000000000.0 % 3" == 1.0 upstream. Pins PyFloorDiv's Double path
 // specifically -- unlike TestLargeFloorDivAndModStayExact above, whose
 // int operands route through the separate PyFloorDivInt/PyModInt path
@@ -582,10 +571,9 @@ begin
   AssertEquals('True', EvalStr('(10000000000.0 % 3) == 1'));
 end;
 
-// Ground-truthed (ADR-0040): "[1,2,3,4]|select('>', 2)|list" works
-// upstream, meaning select()/selectattr() look up tests by these symbol
-// names too, not just the word aliases (gt/greaterthan/etc). Ginger has
-// no select()/selectattr() filter yet (a future ADR), so this exercises
+// ADR-0040: "[1,2,3,4]|select('>', 2)|list" works upstream, meaning
+// select()/selectattr() look up tests by these symbol names too, not
+// just the word aliases (gt/greaterthan/etc). This exercises
 // the registry directly via GingerLookupTest, the same lookup select()
 // will eventually use.
 procedure TTestGingerEval.TestComparisonSymbolAliasesMatchOperators;
@@ -607,10 +595,10 @@ begin
   CheckSymbol('<=', 3, 3, True);
 end;
 
-// Ground-truthed (ADR-0040): "9 // 0", "9 % 0" and "9 / 0" all raise
-// ZeroDivisionError upstream (as does "9.0 // 0") -- left to FPC's own
-// zero-divide behavior these would raise EZeroDivide/EDivByZero instead,
-// the wrong exception class for callers expecting EGingerEvalError.
+// ADR-0040: "9 // 0", "9 % 0" and "9 / 0" all raise ZeroDivisionError
+// upstream (as does "9.0 // 0") -- left to FPC's own zero-divide
+// behavior these would raise EZeroDivide/EDivByZero instead, the
+// wrong exception class for callers expecting EGingerEvalError.
 procedure TTestGingerEval.TestDivisionByZeroRaisesOnAllThreeOperators;
 begin
   try
@@ -633,20 +621,19 @@ begin
   end;
 end;
 
-// Ground-truthed (ADR-0040): "9007199254740993 == 9007199254740992" is
-// False upstream (exact Python int comparison) even though both values
-// round to the same Double -- GingerValuesEqual/GingerCompareNumeric must
-// compare two int/bool operands via exact Int64, not via Double.
+// ADR-0040: "9007199254740993 == 9007199254740992" is False upstream
+// (exact Python int comparison) even though both values round to the
+// same Double -- GingerValuesEqual/GingerCompareNumeric must compare
+// int/bool operands via exact Int64, not via Double.
 procedure TTestGingerEval.TestLargeIntEqualityAndOrderingStayExact;
 begin
   AssertEquals('False', EvalStr('9007199254740993 == 9007199254740992'));
   AssertEquals('True', EvalStr('9007199254740993 > 9007199254740992'));
 end;
 
-// Ground-truthed (ADR-0040, advisor-flagged gap in the original
-// TestLargeFloorDivAndModStayExact above): "9007199254740993 // 1" ==
-// 9007199254740993 and "9007199254740993 % 2" == 1 upstream. Unlike
-// 10000000000 (exactly representable as a Double), 9007199254740993 is
+// ADR-0040: "9007199254740993 // 1" == 9007199254740993 and
+// "9007199254740993 % 2" == 1 upstream. Unlike 10000000000 (exactly
+// representable as a Double), 9007199254740993 is
 // 2^53+1 and is NOT exactly representable as a Double, so this pins
 // the BothInt/PyFloorDivInt/PyModInt path in GingerEval.pas's EvalBinary
 // specifically -- the older test above stays green even if that path
@@ -658,19 +645,19 @@ begin
   AssertEquals('1', EvalStr('9007199254740993 % 2'));
 end;
 
-// Ground-truthed (ADR-0040 bug #4 correction): "-3 is odd" is True
-// upstream (-3 % 2 == 1, sign of divisor) -- pins that ModEquals' exact-
-// Int64 path uses PyModInt (Python modulo semantics), not Pascal's
-// native "mod" (-3 mod 2 == -1 in Pascal, which would make this False).
+// ADR-0040: "-3 is odd" is True upstream (-3 % 2 == 1, sign of
+// divisor) -- pins that ModEquals' exact-Int64 path uses PyModInt
+// (Python modulo semantics), not Pascal's native "mod" (-3 mod 2 ==
+// -1 in Pascal, which would make this False).
 procedure TTestGingerEval.TestOddWorksOnNegativeIntegers;
 begin
   AssertEquals('True', EvalStr('-3 is odd'));
   AssertEquals('False', EvalStr('-3 is even'));
 end;
 
-// ADR-0042: ground-truthed -- "false|default('no', true)" must be 'no'.
-// The original FilterDefault only ever read "boolean" by keyword, so this
-// failed before the GingerBindFilterArgs fix.
+// ADR-0042: "false|default('no', true)" must be 'no'. The original
+// FilterDefault only ever read "boolean" by keyword, so this failed
+// before the GingerBindFilterArgs fix.
 procedure TTestGingerEval.TestFilterDefaultBooleanAcceptedPositionally;
 begin
   AssertEquals('no', EvalStr('false|default("no", true)'));

@@ -64,8 +64,8 @@ type
     procedure TestImplicitSubscriptedTuple;
     // ADR-0041: every character-prefix of a handful of dense
     // expressions must either parse cleanly or raise a clean
-    // lex/parse error -- never crash (AV/EInvalidPointer), which is
-    // what a double-free or an orphaned-node leak's evil twin looks
+    // lex/parse error -- never crash, which is what a double-free
+    // or an orphaned-node leak's evil twin looks
     // like when memory happens to get reused before the leak shows up.
     procedure TestEveryPrefixOfDenseExpressionsParsesOrRaisesCleanly;
   end;
@@ -525,13 +525,11 @@ const
     // expressions exercise, where ThenExpr/TestExpr must each be nil'd
     // fresh every iteration or a failing second ParseOr double-frees.
     'a if b if c else d',
-    // ADR-0049: every truncation of a *args/**kwargs call-arg list,
-    // including mid-DynArgs/mid-DynKwargs-expression cuts, must free
-    // cleanly (heaptrc-checked) rather than leak Result.DynArgs/DynKwargs.
+    // ADR-0049: every truncation of a *args/**kwargs call-arg list
+    // must free cleanly rather than leak Result.DynArgs/DynKwargs.
     'f(1, *a, k=2, **kw)',
-    // ADR-0051: every truncation of "\x"/"\u"/"\U" string escapes --
-    // including mid-hex-digit cuts -- must raise EGingerLexError
-    // cleanly rather than read past the string's end.
+    // ADR-0051: every truncation of "\x"/"\u"/"\U" string escapes must
+    // raise EGingerLexError cleanly rather than read past the end.
     '"\x41Ж\U0001F600"');
 var
   I, N: Integer;

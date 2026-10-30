@@ -28,7 +28,7 @@ type
     procedure TestWhitespaceControlBothSidesOfOutputTag;
     procedure TestWhitespaceControlOnCommentTag;
     procedure TestDashWithSpaceIsNotWhitespaceControl;
-    // ADR-0037: TrimBlocks/LstripBlocks (ground-truthed against real Jinja).
+    // ADR-0037: TrimBlocks/LstripBlocks.
     procedure TestTrimBlocksRemovesOneNewlineAfterStatement;
     procedure TestTrimBlocksDoesNotAffectOutputTag;
     procedure TestTrimBlocksRemovesOnlyFirstNewlineOfARun;
@@ -53,8 +53,8 @@ type
     procedure TestCommentClosingDelimiterInsideQuotesEndsCommentAnyway;
     procedure TestOutputTagImmediatelyFollowedByOpeningBraceOfDictLiteral;
     procedure TestOutputTagDashWhitespaceControlAfterDictLiteralCloserStillRecognized;
-    // ADR-0048: {% raw %}...{% endraw %} (lexer-level, ground-truthed
-    // against lexer.py's own root_raw_re/raw_end rule, not guessed).
+    // ADR-0048: {% raw %}...{% endraw %} (lexer-level, matching
+    // lexer.py's own root_raw_re/raw_end rule).
     procedure TestRawTagEmitsBodyAsLiteralTextToken;
     procedure TestRawTagDoesNotNest;
     procedure TestRawTagManualWhitespaceControlStripsGreedily;
@@ -134,9 +134,8 @@ procedure TTestGingerLexer.TestUnterminatedOutput;
 begin
   // Jinja raises TemplateSyntaxError for "{{ foo" (no closing "}}").
   // ADR-0041: pins the typed exception class (EGingerTagLexError, not
-  // a bare Exception) -- GingerTemplateParser.pas imports both this
-  // unit and GingerExprLexer.pas, which has its own identically-named
-  // EGingerLexError, so the two must stay distinct classes.
+  // a bare Exception) -- distinct from GingerExprLexer.pas's own
+  // identically-named EGingerLexError.
   try
     GingerLex('{{ foo');
     Fail('expected an exception for an unterminated "{{"');
@@ -151,8 +150,8 @@ procedure TTestGingerLexer.TestUnterminatedStringInsideOutputTagRaisesUnterminat
 begin
   // ADR-0041: the brace-aware closer search tracks quote state to find
   // the real "}}" -- while still inside an unclosed quote, it never
-  // finds one and the tag itself is reported unterminated, rather than
-  // the string (the message GingerExprLexer's own unterminated-string
+  // finds one, so the tag itself is reported unterminated, not the
+  // string (the message GingerExprLexer's own unterminated-string
   // check would have given, were the tag-level scan ever to hand it a
   // range that reaches the expression lexer at all).
   try
@@ -489,10 +488,9 @@ procedure TTestGingerLexer.TestOutputTagImmediatelyFollowedByOpeningBraceOfDictL
 var
   Tokens: TGingerTokenArray;
 begin
-  // Ground-truthed: jinja2 '{{{"a":1}}}'.render() == "{'a': 1}" --
-  // the real ADR-0041 bug: a dict literal's own closing "}" sitting one
-  // character away from the tag's "}}" used to make the lexer stop one
-  // character too early.
+  // ADR-0041: a dict literal's own closing "}" sitting one character
+  // away from the tag's "}}" used to make the lexer stop one
+  // character too early (jinja2 '{{{"a":1}}}'.render() == "{'a': 1}").
   Tokens := GingerLex('{{{"a":1}}}');
   AssertEquals('token count', 2, Length(Tokens));
   AssertTrue('kind 0', Tokens[0].Kind = tkOutput);

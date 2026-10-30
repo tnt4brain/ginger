@@ -34,10 +34,8 @@ type
     procedure TestUnknownTemplateRaises;
     procedure TestUnassignedLoaderRaises;
     procedure TestRenderTemplateByName;
-    // ADR-0037: TrimBlocks/LstripBlocks are environment-level, applied at
-    // GetTemplate's own parse time -- this must reach an included
-    // template too, since {% include %} re-enters GetTemplate rather
-    // than parsing its child directly.
+    // ADR-0037: TrimBlocks/LstripBlocks must reach an included template
+    // too, since {% include %} re-enters GetTemplate.
     procedure TestEnvironmentTrimBlocksAppliesToIncludedTemplateToo;
     procedure TestEnvironmentTrimBlocksViaIncludeMatchesSourceLevelStrip;
     procedure TestFileSystemLoaderRoundTrip;

@@ -98,7 +98,7 @@ function RenderForLevel(ForNode: TGingerTplFor; const Items: TGingerValueArray;
 // Shared by the "{% for %}" tag's own Iterable evaluation and (ADR-0033)
 // loop(iterable)'s re-entry argument -- a list/string/dict's keys/list
 // coerced into one TGingerValueArray of items; anything else iterates
-// as empty, same as before this ADR. ADR-0054 also reuses this from
+// as empty, same as before this ADR. ADR-0050 also reuses this from
 // BindForLoopTargets below, to give a string/dict RHS the same
 // per-character/per-key unpacking a list already has.
 function GingerIterableToItems(const V: TGingerValue): TGingerValueArray;
@@ -140,7 +140,7 @@ begin
     Ctx.SetVar(VarNames[0], Item)
   else
   begin
-    // ADR-0054: a string or dict unpacks the same way GingerIterableToItems
+    // ADR-0050: a string or dict unpacks the same way GingerIterableToItems
     // already turns one into a "{% for %}" iterable -- per Unicode
     // character, or per dict key in insertion order -- ground-truthed
     // against real Jinja, which unpacks any Python iterable this way, not

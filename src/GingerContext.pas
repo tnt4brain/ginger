@@ -25,7 +25,7 @@ type
   // TGingerEnvironment.RegisterFilter/RegisterEvalCtxFilter/RegisterTest
   // (GingerLoader.pas) close over TGingerEnvFilterArray/
   // TGingerEnvEvalCtxFilterArray/TGingerEnvTestArray -- declared in
-  // GingerFilters.pas (ADR-0055), not here, since
+  // GingerFilters.pas (ADR-0053), not here, since
   // TGingerEnvAwareFilterFunc there needs to reference these same array
   // types without a unit-dependency cycle (GingerContext depends on
   // GingerFilters, not the other way round). This unit's own uses

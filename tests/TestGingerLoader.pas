@@ -64,10 +64,9 @@ type
     procedure TestRegisterFilterOverwritesPreviousValueForSameName;
     procedure TestRegisterFilterIsVisibleInsideImportedModule;
     procedure TestRegisterFilterIsNotSharedBetweenTwoEnvironments;
-    // ADR-0055: map('name')/select('name') (GingerDispatchFilterByName/
+    // ADR-0053: map('name')/select('name') (GingerDispatchFilterByName/
     // SelectOrReject's by-name dispatch) must see an Environment-
-    // registered filter/test too, not just a process-wide one --
-    // the gap ADR-0053 left open.
+    // registered filter/test too, not just a process-wide one.
     procedure TestMapByFilterNameSeesAnEnvironmentRegisteredFilter;
     procedure TestSelectByTestNameSeesAnEnvironmentRegisteredTest;
   end;

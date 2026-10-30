@@ -255,7 +255,7 @@ earlier value, same as `RegisterGlobal`.
 `|map('name')`/`|select(...)`/`|reject(...)`/`|selectattr(...)`/
 `|rejectattr(...)`'s by-name filter/test dispatch also sees
 Environment-registered filters/tests, same precedence as above (see
-ADR-0055).
+ADR-0053).
 
 ### Custom globals
 

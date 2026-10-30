@@ -535,7 +535,7 @@ begin
       Exit(EvalCtxFilterFunc(V, Positional, KwNames, KwValues, Ctx.Autoescape, Ctx.Locale, Ctx.TitlecaseWords));
     if GingerLookupFilter(TGingerFilter(Node).FilterName, FilterFunc) then
       Exit(FilterFunc(V, Positional, KwNames, KwValues));
-    // ADR-0055: the env-aware registry (map/select/reject/selectattr/
+    // ADR-0053: the env-aware registry (map/select/reject/selectattr/
     // rejectattr -- the only filters that need to look another
     // filter/test up by name) is checked last, same tier as the plain
     // registry above it would otherwise occupy; it is always

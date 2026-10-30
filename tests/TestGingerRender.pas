@@ -111,7 +111,7 @@ type
     procedure TestSetTupleTargetTooManyValuesRaises;
     procedure TestSetTupleTargetTooFewValuesRaises;
     procedure TestSetTupleTargetOnNonIterableRaises;
-    // ADR-0054: a string or dict RHS unpacks per-character/per-key, the
+    // ADR-0050: a string or dict RHS unpacks per-character/per-key, the
     // same way GingerIterableToItems already coerces one for "{% for %}".
     procedure TestSetTupleTargetFromStringRhsUnpacksPerCharacter;
     procedure TestSetTupleTargetFromDictRhsUnpacksPerKeyInInsertionOrder;

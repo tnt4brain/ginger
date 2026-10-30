@@ -36,7 +36,7 @@ type
   TGingerTestFunc = function(const Value: TGingerValue;
     const Args: TGingerValueArray): Boolean;
 
-  // ADR-0055: entries for TGingerEnvironment.RegisterFilter/
+  // ADR-0053: entries for TGingerEnvironment.RegisterFilter/
   // RegisterEvalCtxFilter/RegisterTest (GingerLoader.pas) -- moved here
   // from GingerContext.pas (which still owns the Ctx.EnvFilters/
   // EnvEvalCtxFilters/EnvTests fields and the Ctx-aware
@@ -60,7 +60,7 @@ type
   end;
   TGingerEnvTestArray = array of TGingerEnvTestEntry;
 
-  // ADR-0055: a third filter kind, for the handful of built-ins that
+  // ADR-0053: a third filter kind, for the handful of built-ins that
   // look another filter/test up BY NAME at call time -- map's
   // filter-name mode (GingerDispatchFilterByName) and select/reject/
   // selectattr/rejectattr's test-name argument. These are the only
@@ -1821,7 +1821,7 @@ end;
 // discriminator Ginger uses here.
 // Dispatches a filter by name the same way GingerEval.pas's TGingerFilter
 // AST node does: an Environment-registered filter (of either kind) wins
-// over a process-wide one of the same name -- ADR-0055 -- then eval-ctx
+// over a process-wide one of the same name -- ADR-0053 -- then eval-ctx
 // filters (which need Autoescape/Locale/TitlecaseWords) are tried before
 // the plain registry, then the env-aware registry itself (so
 // "{{ items | map('select', ...) }}" or the like dispatches correctly
@@ -1942,7 +1942,7 @@ begin
   if HasTest then
   begin
     TestName := GingerToDisplayString(Args[1]);
-    // ADR-0055: an Environment-registered test (Ctx.EnvTests) shadows a
+    // ADR-0053: an Environment-registered test (Ctx.EnvTests) shadows a
     // process-wide one of the same name, same precedence rule
     // GingerEval.pas's own TGingerTest dispatch already uses.
     FoundTest := False;

@@ -112,6 +112,9 @@ type
     procedure TestFilterDictSortByKeyAscending;
     procedure TestFilterDictSortByValueAscending;
     procedure TestFilterDictSortByKeyReverse;
+    procedure TestFilterItemsOnDict;
+    procedure TestFilterItemsOnUndefinedIsEmpty;
+    procedure TestFilterItemsOnNonDictRaises;
     procedure TestFilterBatchWithAndWithoutFill;
     procedure TestFilterSliceWithAndWithoutFill;
     procedure TestFilterRandomOnEmptyListIsUndefined;
@@ -956,6 +959,30 @@ end;
 procedure TTestGingerEval.TestFilterDictSortByKeyReverse;
 begin
   AssertEquals('[[''b'', 2], [''a'', 1]]', EvalStr('{"b": 2, "a": 1}|dictsort(false, "key", true)'));
+end;
+
+// ADR-0054: `|items`, distinct from the `.items()` method ADR-0043
+// mistook it for. Ground-truthed against real jinja2 3.1.6.
+procedure TTestGingerEval.TestFilterItemsOnDict;
+begin
+  AssertEquals('[[''a'', 1], [''b'', 2]]', EvalStr('{"a": 1, "b": 2}|items'));
+end;
+
+// Ground-truthed: Undefined|items yields an empty list, not an error.
+procedure TTestGingerEval.TestFilterItemsOnUndefinedIsEmpty;
+begin
+  AssertEquals('[]', EvalStr('nosuchvar|items'));
+end;
+
+// Ground-truthed: a non-mapping raises TypeError upstream.
+procedure TTestGingerEval.TestFilterItemsOnNonDictRaises;
+begin
+  try
+    EvalStr('5|items');
+    Fail('expected EGingerEvalError');
+  except
+    on E: EGingerEvalError do ;
+  end;
 end;
 
 procedure TTestGingerEval.TestFilterBatchWithAndWithoutFill;

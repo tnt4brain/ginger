@@ -1615,6 +1615,30 @@ begin
   Result := GingerList(Items);
 end;
 
+// ADR-0054: `|items`, distinct from the pre-existing `.items()` dict
+// method (GingerCallDictMethod) -- ADR-0043 wrongly treated the method
+// as satisfying this filter and skipped it. Ground-truthed: Undefined
+// yields an empty list (not an error), any other non-dict raises.
+function FilterItems(const Value: TGingerValue; const Args: TGingerValueArray;
+  const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
+var
+  Pair, Items: TGingerValueArray;
+  I: Integer;
+begin
+  if Value.Kind = gvUndefined then Exit(GingerList([]));
+  if Value.Kind <> gvDict then
+    raise EGingerEvalError.Create('Ginger: "items" requires a dict');
+  SetLength(Items, Length(Value.DictKeys));
+  for I := 0 to High(Value.DictKeys) do
+  begin
+    SetLength(Pair, 2);
+    Pair[0] := GingerStr(Value.DictKeys[I]);
+    Pair[1] := Value.DictVals[I];
+    Items[I] := GingerList(Pair);
+  end;
+  Result := GingerList(Items);
+end;
+
 // Exact port of do_batch's accumulate-and-flush loop.
 function FilterBatch(const Value: TGingerValue; const Args: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
@@ -3234,6 +3258,7 @@ begin
   GingerRegisterFilter('unique', @FilterUnique);
   GingerRegisterFilter('sort', @FilterSort);
   GingerRegisterFilter('dictsort', @FilterDictSort);
+  GingerRegisterFilter('items', @FilterItems);
   GingerRegisterFilter('batch', @FilterBatch);
   GingerRegisterFilter('slice', @FilterSlice);
   GingerRegisterFilter('random', @FilterRandom);

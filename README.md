@@ -15,7 +15,7 @@ through a fast, native, memory-checked library.
 ## Status
 
 Pre-1.0, unpublished, no external users yet. The engine itself is
-solid: 634 automated tests, 0 unfreed memory blocks on every run, and
+solid: 648 automated tests, 0 unfreed memory blocks on every run, and
 every feature is implemented against a ground-truthed reading of real
 Jinja2's own source (not guessed from documentation) — see
 `docs/adr/` for the full, numbered design history, including every

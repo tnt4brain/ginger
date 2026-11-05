@@ -10,7 +10,7 @@ interface
 uses
   GingerLexer, GingerExprLexer, GingerAst, GingerParser, GingerTemplateAst, 
   GingerTemplateParser, GingerValue, GingerContext, GingerFilters, GingerEval, 
-  GingerRender, GingerLoader, GingerUtf8, GingerGlobals;
+  GingerRender, GingerLoader, GingerUtf8, GingerGlobals, GingerRtti;
 
 implementation
 

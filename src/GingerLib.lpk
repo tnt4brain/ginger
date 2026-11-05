@@ -68,6 +68,10 @@
         <Filename Value="GingerGlobals.pas"/>
         <UnitName Value="GingerGlobals"/>
       </Item>
+      <Item>
+        <Filename Value="GingerRtti.pas"/>
+        <UnitName Value="GingerRtti"/>
+      </Item>
     </Files>
     <RequiredPkgs>
       <Item>

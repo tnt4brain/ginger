@@ -15,7 +15,7 @@ through a fast, native, memory-checked library.
 ## Status
 
 Pre-1.0, unpublished, no external users yet. The engine itself is
-solid: 648 automated tests, 0 unfreed memory blocks on every run, and
+solid: 658 automated tests, 0 unfreed memory blocks on every run, and
 every feature is implemented against a ground-truthed reading of real
 Jinja2's own source (not guessed from documentation) — see
 `docs/adr/` for the full, numbered design history, including every
@@ -289,6 +289,37 @@ Two precedence rules, both matching real Jinja:
 
 Registering the same name twice overwrites the earlier value, matching
 a dict's own semantics — there is no separate "unregister" call.
+
+### Binding an existing Pascal object
+
+`GingerRtti.GingerFromObject` converts a real Pascal object's published
+properties into a plain `gvDict`, via RTTI, so an object your
+application already has can go straight into a template's context with
+no manual per-field `GingerDictSet` call:
+
+```pascal
+uses GingerRtti;
+
+Ctx.SetVar('user', GingerFromObject(CurrentUser));
+```
+
+```
+Hello, {{ user.Name }}! Your city: {{ user.Address.City }}.
+```
+
+A nested object property recurses the same way (up to a configurable
+depth, default 3); a `TStrings`-descended property converts to a
+`gvList` so it's immediately usable with `{% for %}`/`|length`; a nil
+object property reads back as Ginger's `None`.
+
+This is a **snapshot taken at the moment you call it**, not a live
+view — mutating the Pascal object afterward doesn't change an
+already-converted value. Call `GingerFromObject` again to pick up new
+state. It also only ever reads data: calling a method from a template
+still means registering it with `Env.RegisterFilter`/a global callable,
+same as any other custom behavior. See ADR-0055 for the full design
+rationale, including why a live-reference alternative (`gvObject`) was
+considered and not built.
 
 ## Integrating with a web framework: mORMot2 / Brook
 

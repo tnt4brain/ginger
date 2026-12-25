@@ -4,6 +4,20 @@ Pre-1.0: any version may change behavior without a deprecation cycle.
 Each entry is a release's `git tag -n` summary; see `docs/adr/` for
 the full design history behind any item.
 
+## v0.11.0
+
+- `GingerFromObject` (new `GingerRtti.pas` unit) — snapshots a Pascal
+  object's published properties into a `gvDict` via `TypInfo` RTTI
+  (scalars, enums, nested objects, `TStrings`-as-list), so an existing
+  application object can go straight into a template's context with no
+  manual `GingerDictSet` boilerplate (ADR-0055). A deliberate
+  Ginger-only extension, not a Jinja2 parity item: it's a snapshot, not
+  a live view, and calling a method still requires registering it as
+  a `GingerCallable` — checked against both FPC 3.2.2 and FPC 3.3.1
+  trunk, neither can generically invoke an ordinary class method via
+  extended RTTI yet.
+- 658 tests, 0 unfreed memory blocks.
+
 ## v0.10.0
 
 - `Environment.RegisterGlobal` — Ginger's `env.globals` equivalent,

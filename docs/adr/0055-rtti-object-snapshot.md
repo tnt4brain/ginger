@@ -61,6 +61,39 @@ worth the closed-enum blast radius. `gvObject` is left as a possible
 future ADR if a concrete need for mutation-visible context values
 shows up.
 
+### Addendum: checked whether FPC's extended RTTI closes the method-call
+gap generically, instead of via a hand-written `GingerCallable` per
+method. It doesn't, on either FPC generation actually tested:
+
+- **FPC 3.2.2** (this project's compiler): the `Rtti` unit's
+  `TRttiMethod.Invoke` exists, but `TRttiMethod.GetHasExtendedInfo` is
+  hardcoded `False` and is only overridden by `TRttiIntfMethod`
+  (interface-dispatched methods, e.g. for `TVirtualInterface`
+  duck-typing) — never for an ordinary class's methods. Confirmed by
+  compiling a real class with `{$RTTI EXPLICIT METHODS([vcPublic])}`:
+  `TRttiType.GetMethod('Name')` returns `nil`.
+- **FPC 3.3.1 trunk** (built from source at
+  `D:\Projects\Pascal\fpc-trunk-build`, the vintage bundled with the
+  Lazarus 5.0RC1 install found alongside it): the RTL side moved —
+  `TRttiInstanceMethod` now exists specifically for class methods, with
+  `HasExtendedInfo` hardcoded `True` — but the compiler's class-RTTI
+  codegen (`objectdef_extended_rtti_class` in `ncgrtti.pas`) only ever
+  emits the extended *properties* table, never a method table, for
+  classes. Confirmed empirically: `GetMethods` on a real compiled class
+  returns an empty array. Records do have a codegen call site for an
+  extended method table, but testing a record with a public method
+  still returned zero methods from `GetMethods`, while `GetFields` on
+  the same record correctly found its field — so the method path is
+  unfinished/non-functional end to end on this snapshot, for classes
+  and records alike.
+
+No action taken as a result (the point was to check for a cheaper
+alternative to the status quo, not to build one): `GingerCallable`
+wrapper functions remain the only working way to expose a method to a
+template. Worth re-checking on a future stable FPC release if extended
+method RTTI lands and actually round-trips through `GetMethods`/
+`Invoke`.
+
 ## Decision
 
 ### `GingerFromObject(Obj: TObject; MaxDepth: Integer = 3): TGingerValue` in new unit `GingerRtti.pas`
@@ -118,7 +151,11 @@ suite: 658 tests, 0 unfreed memory blocks.
   in the unit's own comments so it's never assumed to be live.
 - Calling a method from a template still requires registering it as a
   `GingerCallable` — `GingerFromObject` only ever reads data, matching
-  its name; it never wires up behavior.
+  its name; it never wires up behavior. Checked, not just assumed:
+  neither FPC 3.2.2 nor FPC 3.3.1 trunk can generically invoke an
+  ordinary class method via extended RTTI today (see the addendum
+  above), so there is currently no cheaper alternative to the manual
+  wrapper.
 - `gvObject` (live, reference-based binding) remains unimplemented. If
   a real need for mutation-visible context values surfaces later, it
   gets its own ADR measuring the actual `case Kind of` blast radius

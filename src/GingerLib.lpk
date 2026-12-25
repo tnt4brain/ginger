@@ -3,6 +3,7 @@
   <Package Version="5">
     <Name Value="GingerLib"/>
     <Author Value="Sergey Pechenko"/>
+    <Version Major="0" Minor="11"/>
     <CompilerOptions>
       <Version Value="11"/>
       <SearchPaths>

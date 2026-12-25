@@ -2,8 +2,7 @@
 <CONFIG>
   <Package Version="5">
     <Name Value="GingerLib"/>
-    <Author Value="Sergey Pechenko"/>
-    <Version Major="0" Minor="11"/>
+    <Author Value="Sergei Pechenko"/>
     <CompilerOptions>
       <Version Value="11"/>
       <SearchPaths>
@@ -12,6 +11,7 @@
     </CompilerOptions>
     <Description Value="Jinja-syntax-compatible template engine for FPC/Lazarus"/>
     <License Value="BSD-3-Clause"/>
+    <Version Minor="11"/>
     <Files>
       <Item>
         <Filename Value="GingerLexer.pas"/>
@@ -74,11 +74,6 @@
         <UnitName Value="GingerRtti"/>
       </Item>
     </Files>
-    <RequiredPkgs>
-      <Item>
-        <PackageName Value="FCL"/>
-      </Item>
-    </RequiredPkgs>
     <UsageOptions>
       <UnitPath Value="$(PkgOutDir)"/>
     </UsageOptions>

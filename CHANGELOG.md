@@ -4,6 +4,13 @@ Pre-1.0: any version may change behavior without a deprecation cycle.
 Each entry is a release's `git tag -n` summary; see `docs/adr/` for
 the full design history behind any item.
 
+## Unreleased
+
+- Fixed a build failure on FPC 3.2.4 and newer (`identifier idents no
+  member "CCC"`): FPC's `unicodedata` unit renamed that field to `C3`
+  partway between the 3.2.2 and 3.2.4 releases. `GingerUtf8.pas` now
+  reads whichever name the installed FPC actually has (ADR-0056).
+
 ## v0.11.0
 
 - `GingerFromObject` (new `GingerRtti.pas` unit) — snapshots a Pascal

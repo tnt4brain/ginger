@@ -348,13 +348,26 @@ begin
   end;
 end;
 
+{ unicodedata's TUC_Prop renamed its Canonical Combining Class field
+  from CCC to C3 in FPC commit 551f2676 (2022-03-26, "short field
+  names"), which landed before the 3.2.4 release but after 3.2.2's --
+  so the two shipped names split cleanly along FPC_FULLVERSION. }
+function CanonicalCombiningClassOf(C: WideChar): Byte; inline;
+begin
+  {$if FPC_FULLVERSION >= 30204}
+  Result := GetProps(Cardinal(Ord(C)))^.C3;
+  {$else}
+  Result := GetProps(Cardinal(Ord(C)))^.CCC;
+  {$endif}
+end;
+
 { True for a combining mark whose canonical combining class is 230
-  (Above), read from unicodedata's own per-codepoint table (TUC_Prop.CCC)
+  (Above), read from unicodedata's own per-codepoint table
   rather than a hardcoded accent list -- so this covers every accent
   with that class, not just the common ones a test happens to try. }
 function IsAboveCombiningMark(C: WideChar): Boolean;
 begin
-  Result := GetProps(Cardinal(Ord(C)))^.CCC = 230;
+  Result := CanonicalCombiningClassOf(C) = 230;
 end;
 
 { Soft_Dotted base letters ADR-0027's Lithuanian rules are defined

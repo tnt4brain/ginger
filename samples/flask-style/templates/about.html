@@ -1,0 +1,13 @@
+{% extends "layout.html" %}
+
+{% block title %}About - My Site{% endblock %}
+
+{% block content %}
+<h1>About</h1>
+<p>{{ about_text }}</p>
+{% endblock %}
+
+{% block footer %}
+{{ super() }}
+<p><small>Built with Ginger, a Jinja2-syntax template engine for Free Pascal.</small></p>
+{% endblock %}

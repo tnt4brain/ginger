@@ -8,6 +8,7 @@ backup/
 *.compiled
 *.a
 *.rsj
+*.res
 *.bak
 *.dbg
 *.lps

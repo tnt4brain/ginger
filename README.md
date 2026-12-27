@@ -321,6 +321,18 @@ same as any other custom behavior. See ADR-0055 for the full design
 rationale, including why a live-reference alternative (`gvObject`) was
 considered and not built.
 
+## Sample: a Flask-shaped template layout
+
+`samples/flask-style/` is a runnable example of the composition
+features above used together the way a real site would: a
+`templates/` directory with a base `layout.html` (blocks for
+`title`/`content`/`footer`), a shared `_nav.html` pulled in via
+`{% include %}`, and two pages (`index.html`, `about.html`) that
+`{% extends %}` the layout — `about.html`'s `footer` block also calls
+`{{ super() }}` to keep the base's copyright line. `lazbuild
+flasksite.lpi && ./flasksite.exe` builds the context in Pascal and
+prints both rendered pages. See that directory's own `README.md`.
+
 ## Integrating with a web framework: mORMot2 / Brook
 
 Ginger renders a template to a `string`. It has no dependency on any

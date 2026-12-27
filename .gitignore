@@ -9,6 +9,12 @@ backup/
 *.a
 *.rsj
 *.res
+*.ico
 *.bak
 *.dbg
 *.lps
+
+# Local/machine-specific, not project source
+/.mcp.json
+/Ginger.json
+/Ginger.zip

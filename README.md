@@ -321,9 +321,9 @@ same as any other custom behavior. See ADR-0055 for the full design
 rationale, including why a live-reference alternative (`gvObject`) was
 considered and not built.
 
-## Sample: a Flask-shaped template layout
+## Example: a Flask-shaped template layout
 
-`samples/flask-style/` is a runnable example of the composition
+`examples/flask-style/` is a runnable example of the composition
 features above used together the way a real site would: a
 `templates/` directory with a base `layout.html` (blocks for
 `title`/`content`/`footer`), a shared `_nav.html` pulled in via

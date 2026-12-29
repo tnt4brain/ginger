@@ -420,6 +420,31 @@ and review. `docs/adr/` is the dated record of that process.
   (lexer → parser → AST → evaluator → renderer), plus `GingerLoader`
   (template sources) and `GingerLib.lpk` (the installable package).
 - `tests/` — the full automated test suite.
+- `examples/` — runnable usage examples, e.g. `examples/flask-style/`.
+- `fpmake.pp` — installs Ginger via `fppkg` (FPC's own package
+  manager), as an alternative to the Lazarus OPM/`.lpk` route above.
+  See "Building via fppkg" below for a gotcha on Windows.
 - `docs/adr/` — Architecture Decision Records: every non-trivial
   design choice, ground-truthed against real Jinja2 where applicable,
   numbered and dated.
+
+## Building via fppkg
+
+`fpmake.pp` mirrors `GingerLib.lpk`'s unit list, for installing via
+`fppkg` instead of (or alongside) the Lazarus OPM:
+
+```
+fpc fpmake.pp
+./fpmake build --searchpath="<fpc install root>"
+./fpmake install --searchpath="<fpc install root>"
+```
+
+The `--searchpath` is needed because `fpmkunit` resolves the `rtl`
+dependency by looking for a legacy `Package.fpc` marker file at
+`<searchpath>/units/<target>/rtl/` — not every FPC install has one.
+Point it at an install whose RTL was registered the old
+(Makefile-based) way; the common `--globalunitdir` flag you'll see
+suggested online does not fix this, since `fpmkunit` never consults it
+for dependency resolution. A full Lazarus-bundled FPC (e.g.
+`<lazarus>/fpc/<version>`) has the marker; a bare fpcupdeluxe-built
+compiler may not.

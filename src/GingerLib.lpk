@@ -11,7 +11,7 @@
     </CompilerOptions>
     <Description Value="Jinja-syntax-compatible template engine for FPC/Lazarus"/>
     <License Value="BSD-3-Clause"/>
-    <Version Minor="11"/>
+    <Version Minor="11" Release="1"/>
     <Files>
       <Item>
         <Filename Value="GingerLexer.pas"/>

@@ -16,7 +16,7 @@ begin
   with Installer do
   begin
     P := AddPackage('ginger');
-    P.Version := '0.11.0';
+    P.Version := '0.11.1';
     P.Author := 'Sergei Pechenko';
     P.License := 'BSD-3-Clause';
     P.HomepageURL := 'https://github.com/tnt4brain/ginger';

@@ -238,6 +238,7 @@ function TGingerGlobalBinder.RangeFn(const Positional: TGingerValueArray;
   const KwNames: array of string; const KwValues: TGingerValueArray): TGingerValue;
 var
   StartV, StopV, StepV, I, Count: Int64;
+  J: Integer;
   Vals: TGingerValueArray;
 begin
   case Length(Positional) of
@@ -271,9 +272,9 @@ begin
   if Count < 0 then Count := 0;
   SetLength(Vals, Count);
   I := StartV;
-  for Count := 0 to High(Vals) do
+  for J := 0 to High(Vals) do
   begin
-    Vals[Count] := GingerInt(I);
+    Vals[J] := GingerInt(I);
     Inc(I, StepV);
   end;
   Result := GingerList(Vals);

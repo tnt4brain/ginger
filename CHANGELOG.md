@@ -4,6 +4,15 @@ Pre-1.0: any version may change behavior without a deprecation cycle.
 Each entry is a release's `git tag -n` summary; see `docs/adr/` for
 the full design history behind any item.
 
+## Unreleased
+
+- Fixed a compile failure in the 32-bit IDE: two `for` loops used an
+  `Int64` control variable, which FPC doesn't support as a loop
+  counter on 32-bit targets. `RangeFn` (the `range()` builtin) and
+  `EvalBinary`'s integer-power loop now use a plain `Integer` counter,
+  with the genuinely 64-bit value kept in a separate variable
+  (ADR-0057).
+
 ## v0.11.1
 
 - Fixed a build failure on FPC 3.2.4 and newer (`identifier idents no

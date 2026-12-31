@@ -136,7 +136,8 @@ function EvalBinary(const Op: string; const L, R: TGingerValue; Autoescape: Bool
 var
   BothInt: Boolean;
   LF, RF: Double;
-  I, N: Int64;
+  I: Integer;
+  N: Int64;
   Items: TGingerValueArray;
   LStr, RStr: string;
   LSafe, RSafe: Boolean;

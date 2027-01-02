@@ -144,27 +144,44 @@ variables' values.
 
 ### What's supported
 
-Expressions (arithmetic, comparisons, `and`/`or`/`not`, string
-concatenation with `~`, attribute/index access, ternary `a if b else
-c`), the standard control-flow tags (`if`/`elif`/`else`, `for`/`else`,
-`set`, both inline and block forms, `with`, `autoescape`), template
-composition (`extends`/`block`/`super()`, `include`, `import`/`from
-import`), macros (including the catch-all `varargs`/`kwargs`
-parameters and `*args`/`**kwargs` unpacking at any call site — a plain
-call, a `|filter(...)`, or an `is test(...)`), tuple-target
-`{% set a, b = ... %}`/`{% for a, b in ... %}` (a string or dict RHS
-unpacks per-character/per-key, same as a list), plain `{% print %}`, a library of built-in
-filters and tests, globals including `range`/`dict`/`cycler`/`joiner`/
-`namespace`/`lipsum`, `{% raw %}`, and whitespace control (`-`/`+`
-markers, `trim_blocks`/`lstrip_blocks`). String literals support
-`\n`/`\t`/`\r`/`\a`/`\b`/`\f`/`\v`, `\'`/`\"`/`\\`, 1-3-digit `\ooo`
-octal escapes, and `\xHH`/`\uXXXX`/`\UXXXXXXXX` Unicode escapes; any
-other `\` is kept literally (`\q` stays `\q`, matching upstream).
+- **Expressions** — arithmetic, comparisons, `and`/`or`/`not`, string
+  concatenation with `~`, attribute/index access, ternary
+  `a if b else c`.
+- **Control flow** — `if`/`elif`/`else`, `for`/`else`, `set` (inline
+  and block forms), `with`, `autoescape`.
+- **Template composition** — `extends`/`block`/`super()`, `include`,
+  `import`/`from import`.
+- **Macros** — including the catch-all `varargs`/`kwargs` parameters
+  and `*args`/`**kwargs` unpacking at any call site: a plain call, a
+  `|filter(...)`, or an `is test(...)`.
+- **Assignment** — tuple-target `{% set a, b = ... %}` /
+  `{% for a, b in ... %}` (a string or dict RHS unpacks
+  per-character/per-key, same as a list); plain `{% print %}`.
+- **Built-ins** — a library of filters and tests, plus globals
+  `range`/`dict`/`cycler`/`joiner`/`namespace`/`lipsum`.
+- **Whitespace control** — `{% raw %}`, `-`/`+` trim markers,
+  `trim_blocks`/`lstrip_blocks`.
+- **String literals** — `\n`/`\t`/`\r`/`\a`/`\b`/`\f`/`\v`,
+  `\'`/`\"`/`\\`, 1-3-digit `\ooo` octal escapes, and
+  `\xHH`/`\uXXXX`/`\UXXXXXXXX` Unicode escapes; any other `\` is kept
+  literally (`\q` stays `\q`, matching upstream).
 
 Every accepted gap versus real Jinja2 — what's deliberately not
 implemented yet, and why — is listed in the "Consequences" section of
 the relevant ADR under `docs/adr/`; nothing is silently missing
 without a documented reason.
+
+## Example: a Flask-shaped template layout
+
+`examples/flask-style/` is a runnable example of the composition
+features above used together the way a real site would: a
+`templates/` directory with a base `layout.html` (blocks for
+`title`/`content`/`footer`), a shared `_nav.html` pulled in via
+`{% include %}`, and two pages (`index.html`, `about.html`) that
+`{% extends %}` the layout — `about.html`'s `footer` block also calls
+`{{ super() }}` to keep the base's copyright line. `lazbuild
+flasksite.lpi && ./flasksite.exe` builds the context in Pascal and
+prints both rendered pages. See that directory's own `README.md`.
 
 ### Deliberate divergences (opt-in)
 
@@ -321,18 +338,6 @@ same as any other custom behavior. See ADR-0055 for the full design
 rationale, including why a live-reference alternative (`gvObject`) was
 considered and not built.
 
-## Example: a Flask-shaped template layout
-
-`examples/flask-style/` is a runnable example of the composition
-features above used together the way a real site would: a
-`templates/` directory with a base `layout.html` (blocks for
-`title`/`content`/`footer`), a shared `_nav.html` pulled in via
-`{% include %}`, and two pages (`index.html`, `about.html`) that
-`{% extends %}` the layout — `about.html`'s `footer` block also calls
-`{{ super() }}` to keep the base's copyright line. `lazbuild
-flasksite.lpi && ./flasksite.exe` builds the context in Pascal and
-prints both rendered pages. See that directory's own `README.md`.
-
 ## Integrating with a web framework: mORMot2 / Brook
 
 Ginger renders a template to a `string`. It has no dependency on any
@@ -403,6 +408,44 @@ rendered string written to. If there's real appetite for a
 ready-made adapter unit for either framework, that's a natural
 follow-up contribution — see `docs/adr/` for the project's design
 process if you're considering one.
+
+## Notes for library consumers
+
+A few things that are easy to assume wrongly, confirmed by reading
+the actual implementation rather than guessing:
+
+- **Autoescaping is opt-in, not inferred from context.** Set
+  `Env.DefaultAutoescape := True` explicitly if you're rendering HTML;
+  Ginger never guesses this from a template name's extension.
+- **`TGingerEnvironment`'s template cache is not thread-safe.**
+  `RenderTemplate` populates the cache (`GingerLoader.pas`) with an
+  unsynchronized read-then-append on each template name's first use.
+  Both framework sketches above assume one long-lived `Env` shared
+  across requests — if your server is multi-threaded, guard
+  concurrent `RenderTemplate` calls with your own lock (at minimum
+  around each template's first render), or render every template once,
+  single-threaded, at startup to warm the cache before serving traffic.
+- **There is no common Ginger exception base class.** Lexing, parsing,
+  and evaluation each raise their own class descended directly from
+  `Exception`: `EGingerLexError`, `EGingerTagLexError`,
+  `EGingerParseError`, `EGingerTemplateParseError`, `EGingerEvalError`,
+  `EGingerTemplateNotFound`. Catching "any Ginger error" in one handler
+  means catching `Exception` itself (or all six explicitly), not a
+  single `EGinger`-rooted type.
+- **`GingerRegisterFilter`/`GingerRegisterTest` are process-wide**, not
+  scoped to one `Environment` — see "Per-Environment filters and
+  tests" above if you need two `Environment`s with different filter
+  sets in the same process.
+- **`GingerRtti.GingerFromObject` takes a snapshot**, not a live view
+  — mutating the source object afterward doesn't change an
+  already-converted value; call it again to pick up new state.
+- **No bundled web-framework adapter ships today.** Ginger only
+  renders a `string`; wiring it into mORMot2/Brook/anything else is
+  the small amount of glue sketched above, not a ready-made unit.
+- **A behavior gap from real Jinja2 may be deliberate, not a bug** —
+  check the "Consequences" section of the relevant ADR under
+  `docs/adr/` before working around something that might already be
+  an intentional, documented divergence.
 
 ## Authorship / provenance
 

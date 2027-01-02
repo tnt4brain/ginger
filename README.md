@@ -157,6 +157,9 @@ Arithmetic, comparisons, `and`/`or`/`not`, string concatenation with
 {{ "yes" if cond else "no" }}   {# ternary #}
 ```
 
+Source: `GingerExprLexer.pas` (lexing), `GingerParser.pas` (parsing),
+`GingerEval.pas`/`GingerValue.pas` (evaluation).
+
 #### Control flow
 
 `if`/`elif`/`else`, `for`/`else`, `set` (inline and block forms),
@@ -181,6 +184,9 @@ Arithmetic, comparisons, `and`/`or`/`not`, string concatenation with
 {% with x = 1 %}{{ x }}{% endwith %}
 ```
 
+Source: `GingerTemplateParser.pas` (parsing), `GingerRender.pas`
+(execution).
+
 #### Template composition
 
 `extends`/`block`/`super()`, `include`, `import`/`from import`.
@@ -195,6 +201,9 @@ Arithmetic, comparisons, `and`/`or`/`not`, string concatenation with
 {% include "_nav.html" %}
 {% from "macros.html" import greet %}
 ```
+
+Source: `GingerTemplateParser.pas` (parsing), `GingerRender.pas`
+(execution, including `extends`'s block-resolution and `super()`).
 
 #### Macros
 
@@ -211,6 +220,9 @@ Including the catch-all `varargs`/`kwargs` parameters and
 {{ greet(*names, **opts) }}
 ```
 
+Source: `GingerRender.pas` (macro definition, argument binding, and
+`varargs`/`kwargs`/unpacking at call sites).
+
 #### Assignment
 
 Tuple-target `{% set a, b = ... %}` / `{% for a, b in ... %}` (a
@@ -222,6 +234,9 @@ plain `{% print %}`.
 {% for key, value in mydict.items() %}{{ key }}={{ value }}{% endfor %}
 {% print "debug: " ~ value %}
 ```
+
+Source: `GingerRender.pas` (tuple/string/dict unpacking for `set` and
+`for`).
 
 #### Built-ins
 
@@ -235,6 +250,9 @@ A library of filters and tests, plus globals `range`/`dict`/
 {{ dict(a=1, b=2) }}
 ```
 
+Source: `GingerFilters.pas` (filters and tests), `GingerGlobals.pas`
+(`range`/`dict`/`cycler`/`joiner`/`namespace`/`lipsum`).
+
 #### Whitespace control
 
 `{% raw %}`, `-`/`+` trim markers, `trim_blocks`/`lstrip_blocks`.
@@ -247,6 +265,9 @@ trimmed
 {%- endif -%}
 ```
 
+Source: `GingerLexer.pas` (`{% raw %}`, `-`/`+` markers,
+`TrimBlocks`/`LstripBlocks` — ADR-0037, ADR-0048).
+
 #### String literals
 
 `\n`/`\t`/`\r`/`\a`/`\b`/`\f`/`\v`, `\'`/`\"`/`\\`, 1-3-digit `\ooo`
@@ -256,6 +277,8 @@ other `\` is kept literally (`\q` stays `\q`, matching upstream).
 ```
 {{ "line1\nline2\t\x41\u00e9" }}
 ```
+
+Source: `GingerExprLexer.pas` (string-literal escape handling).
 
 Every accepted gap versus real Jinja2 — what's deliberately not
 implemented yet, and why — is listed in the "Consequences" section of

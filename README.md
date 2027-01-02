@@ -144,27 +144,118 @@ variables' values.
 
 ### What's supported
 
-- **Expressions** — arithmetic, comparisons, `and`/`or`/`not`, string
-  concatenation with `~`, attribute/index access, ternary
-  `a if b else c`.
-- **Control flow** — `if`/`elif`/`else`, `for`/`else`, `set` (inline
-  and block forms), `with`, `autoescape`.
-- **Template composition** — `extends`/`block`/`super()`, `include`,
-  `import`/`from import`.
-- **Macros** — including the catch-all `varargs`/`kwargs` parameters
-  and `*args`/`**kwargs` unpacking at any call site: a plain call, a
-  `|filter(...)`, or an `is test(...)`.
-- **Assignment** — tuple-target `{% set a, b = ... %}` /
-  `{% for a, b in ... %}` (a string or dict RHS unpacks
-  per-character/per-key, same as a list); plain `{% print %}`.
-- **Built-ins** — a library of filters and tests, plus globals
-  `range`/`dict`/`cycler`/`joiner`/`namespace`/`lipsum`.
-- **Whitespace control** — `{% raw %}`, `-`/`+` trim markers,
-  `trim_blocks`/`lstrip_blocks`.
-- **String literals** — `\n`/`\t`/`\r`/`\a`/`\b`/`\f`/`\v`,
-  `\'`/`\"`/`\\`, 1-3-digit `\ooo` octal escapes, and
-  `\xHH`/`\uXXXX`/`\UXXXXXXXX` Unicode escapes; any other `\` is kept
-  literally (`\q` stays `\q`, matching upstream).
+#### Expressions
+
+Arithmetic, comparisons, `and`/`or`/`not`, string concatenation with
+`~`, attribute/index access, ternary `a if b else c`.
+
+```
+{{ 1 + 2 * 3 }}                 {# arithmetic #}
+{{ a == b and not c }}          {# comparisons, and/or/not #}
+{{ "foo" ~ bar }}                {# string concatenation #}
+{{ user.name }}  {{ items[0] }} {# attribute / index access #}
+{{ "yes" if cond else "no" }}   {# ternary #}
+```
+
+#### Control flow
+
+`if`/`elif`/`else`, `for`/`else`, `set` (inline and block forms),
+`with`, `autoescape`.
+
+```
+{% if user %}
+  Hello, {{ user.name }}!
+{% elif guest %}
+  Hello, guest!
+{% else %}
+  Please log in.
+{% endif %}
+
+{% for item in items %}
+  {{ item }}
+{% else %}
+  No items.
+{% endfor %}
+
+{% set total = price * qty %}
+{% with x = 1 %}{{ x }}{% endwith %}
+```
+
+#### Template composition
+
+`extends`/`block`/`super()`, `include`, `import`/`from import`.
+
+```
+{# layout.html #}
+<title>{% block title %}Default title{% endblock %}</title>
+
+{# page.html #}
+{% extends "layout.html" %}
+{% block title %}{{ super() }} - Page{% endblock %}
+{% include "_nav.html" %}
+{% from "macros.html" import greet %}
+```
+
+#### Macros
+
+Including the catch-all `varargs`/`kwargs` parameters and
+`*args`/`**kwargs` unpacking at any call site: a plain call, a
+`|filter(...)`, or an `is test(...)`.
+
+```
+{% macro greet(name, greeting="Hello") %}
+  {{ greeting }}, {{ name }}!
+{% endmacro %}
+
+{{ greet("World") }}
+{{ greet(*names, **opts) }}
+```
+
+#### Assignment
+
+Tuple-target `{% set a, b = ... %}` / `{% for a, b in ... %}` (a
+string or dict RHS unpacks per-character/per-key, same as a list);
+plain `{% print %}`.
+
+```
+{% set a, b = 1, 2 %}
+{% for key, value in mydict.items() %}{{ key }}={{ value }}{% endfor %}
+{% print "debug: " ~ value %}
+```
+
+#### Built-ins
+
+A library of filters and tests, plus globals `range`/`dict`/
+`cycler`/`joiner`/`namespace`/`lipsum`.
+
+```
+{{ name | upper | truncate(10) }}
+{% if x is even %}even{% endif %}
+{% for i in range(5) %}{{ i }}{% endfor %}
+{{ dict(a=1, b=2) }}
+```
+
+#### Whitespace control
+
+`{% raw %}`, `-`/`+` trim markers, `trim_blocks`/`lstrip_blocks`.
+
+```
+{% raw %}{{ not evaluated here }}{% endraw %}
+
+{%- if x -%}
+trimmed
+{%- endif -%}
+```
+
+#### String literals
+
+`\n`/`\t`/`\r`/`\a`/`\b`/`\f`/`\v`, `\'`/`\"`/`\\`, 1-3-digit `\ooo`
+octal escapes, and `\xHH`/`\uXXXX`/`\UXXXXXXXX` Unicode escapes; any
+other `\` is kept literally (`\q` stays `\q`, matching upstream).
+
+```
+{{ "line1\nline2\t\x41\u00e9" }}
+```
 
 Every accepted gap versus real Jinja2 — what's deliberately not
 implemented yet, and why — is listed in the "Consequences" section of
